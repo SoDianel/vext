@@ -1,0 +1,6 @@
+# Static CRT: the driver DLL must not depend on the VC++ runtime being installed in whatever process loads it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

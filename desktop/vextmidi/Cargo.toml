@@ -1,0 +1,23 @@
+# VEXT virtual MIDI port: user-mode WinMM driver + host + elevated installer.
+# Isolated workspace: NOT referenced by desktop/src-tauri. See docs/VIRTUAL_MIDI_DESIGN.md and
+# docs/VIRTUAL_MIDI_WORKPACKAGES.md.
+[workspace]
+resolver = "2"
+members = ["proto", "host", "driver", "installer"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+windows = { version = "0.62" }
+
+# The driver DLL is loaded into other people's processes: smallest possible, no unwinding across the ABI.
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
