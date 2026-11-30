@@ -5,7 +5,7 @@
 // so when an installed plugin's data is among them. Same look as Configuration › Storage (css/config-storage.css);
 // the order selector is the Scan tab's .browse-sort.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || V.dbMetadata) return;
 
   const FILTERS = [
@@ -30,7 +30,7 @@
     vendor: (i) => (i.vendor ? String(i.vendor) : null),
     status: (i) => (STATUS_RANK.has(i.status) ? STATUS_RANK.get(i.status) : null),
     date: (i) => {
-      const t = i.date ? Date.parse(i.date) : NaN;
+      const t = i.date ? Date.parse(i.date) : Number.NaN;
       return Number.isNaN(t) ? null : t;
     },
   };
@@ -79,7 +79,7 @@
   const shown = () => visibleItems(data.items, view.query, view.status, view.sortKey, view.sortDir);
 
   function prune() {
-    for (const id of [...picked]) if (!byId(id)) picked.delete(id);
+    for (const id of picked) if (!byId(id)) picked.delete(id);
   }
 
   // The confirm text: a warning first when any item belongs to an installed plugin (orphan === false).
@@ -264,7 +264,7 @@
 
   function onChange(ev) {
     const c = ev.target;
-    if (!c || !c.matches) return;
+    if (!c?.matches) return;
     if (c.matches('input[data-pick]')) {
       if (c.checked) picked.add(c.dataset.pick); else picked.delete(c.dataset.pick);
     } else if (c.matches('input[data-role="all"]')) {
@@ -280,7 +280,7 @@
   }
 
   function onInput(ev) {
-    if (!ev.target.matches || !ev.target.matches('input[data-role="search"]')) return;
+    if (!ev.target.matches?.('input[data-role="search"]')) return;
     view.query = ev.target.value;
     paint();
   }

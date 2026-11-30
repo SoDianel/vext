@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest import mock
 from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -76,6 +77,10 @@ def case_snapshot_refused_when_unsure():
 
 
 def case_snapshot_saved_as_picture():
+    from app import db  # the snapshot is saved through pictures.set_picture, which records it in the catalog
+    from app.config import DB_PATH
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    db.init_db(DB_PATH)
     path = bundle("saved", {f"{UID_A}_snapshot.png": (320, 240)})
     result = ph._use_snapshot(row(1, "Acme", path=path))
     target = Path(ph.image_path(path))
@@ -306,7 +311,9 @@ def main() -> int:
     try:
         for name, case in CASES:
             try:
-                passed, detail = case()
+                with mock.patch.object(ph.capture_capacity, 'plan', return_value={'lanes': 2}), \
+                        mock.patch.object(ph.capture_capacity, 'available_memory', return_value=16 * 1024**3):
+                    passed, detail = case()
             except Exception as e:  # noqa: BLE001 - a crash is a failed case, the rest still run
                 passed, detail = False, f"exception: {type(e).__name__}: {e}"
             results.append(bool(passed))

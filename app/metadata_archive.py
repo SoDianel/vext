@@ -21,6 +21,9 @@ from pathlib import Path
 
 from app import db, plugin_host
 
+SELECT_PLUGINS_SQL = "SELECT * FROM plugins"
+
+
 # Plain columns copied as they are. The *_source columns travel with the value they protect.
 _PLUGIN_FIELDS = [
     "description", "description_es",
@@ -95,7 +98,7 @@ def archive_missing_plugins(conn, keep_paths: set) -> int:
     ensure_table(conn)
     keep = {p.lower() for p in keep_paths}
     kept = 0
-    for row in conn.execute("SELECT * FROM plugins").fetchall():
+    for row in conn.execute(SELECT_PLUGINS_SQL).fetchall():
         if row["host_path"].lower() in keep:
             continue
         data = _plugin_data(conn, row)
@@ -112,6 +115,15 @@ def archive_missing_plugins(conn, keep_paths: set) -> int:
     return kept
 
 
+def _restore_manual_fields(data, cols, sets, args):
+    for values, source in _MANUAL_FIELDS:
+        if data.get(source) == "manual" and source in cols:
+            for v in values:
+                sets.append(f"{v}=?")
+                args.append(data.get(v))
+            sets.append(f"{source}='manual'")
+
+
 def _restore_into(conn, plugin, data: dict) -> None:
     sets, args = [], []
     cols = plugin.keys()
@@ -119,12 +131,7 @@ def _restore_into(conn, plugin, data: dict) -> None:
         if f in data and f in cols and plugin[f] in (None, "", 0):
             sets.append(f"{f}=?")
             args.append(data[f])
-    for values, source in _MANUAL_FIELDS:
-        if data.get(source) == "manual" and source in cols:
-            for v in values:
-                sets.append(f"{v}=?")
-                args.append(data.get(v))
-            sets.append(f"{source}='manual'")
+    _restore_manual_fields(data, cols, sets, args)
     if sets:
         conn.execute(f"UPDATE plugins SET {', '.join(sets)} WHERE id=?", (*args, plugin["id"]))
     if data.get("secondary_vendors") and not db.list_secondary_vendors(conn, plugin["id"]):
@@ -143,7 +150,7 @@ def restore_plugins(conn) -> int:
         "SELECT * FROM metadata_archive WHERE kind='plugin' ORDER BY archived_at DESC").fetchall()
     if not entries:
         return 0
-    by_path = {r["host_path"].lower(): r for r in conn.execute("SELECT * FROM plugins").fetchall()}
+    by_path = {r["host_path"].lower(): r for r in conn.execute(SELECT_PLUGINS_SQL).fetchall()}
     restored = 0
     taken = set()
     for e in entries:
@@ -304,23 +311,7 @@ def _item(id, kind, status, name, vendor=None, format=None, path=None, fields=()
             "bytes": size, "data": data or {}}
 
 
-def listing(conn) -> dict:
-    """Every row of Database > Metadata: installed plugins with researched data (or a picture), what is kept
-    with no installed plugin behind it (no_plugin), pictures nothing owns (image_only), and stale marks."""
-    ensure_table(conn)
-    pictures = _picture_files()
-    plugin_keys = {_picture_key(r[0]) for r in conn.execute("SELECT host_path FROM plugins")}
-    items = []
-    claimed = set()  # picture keys shown with an archived plugin
-    for row in conn.execute("SELECT * FROM plugins").fetchall():
-        data = _plugin_data(conn, row)
-        pic = pictures.get(_picture_key(row["host_path"]))
-        if not data and pic is None:
-            continue
-        items.append(_item(
-            id=f"installed:{row['id']}", kind="plugin", status="installed", name=row["name"], vendor=row["vendor"],
-            format=row["format"], path=row["host_path"], fields=_summary(data) + (["picture"] if pic else []),
-            date=row["scanned_at"], data=data))
+def _append_archived_items(conn, pictures, plugin_keys, claimed, items):
     for e in conn.execute("SELECT * FROM metadata_archive ORDER BY kind, name COLLATE NOCASE").fetchall():
         data = json.loads(e["data"])
         fields = _summary(data)
@@ -332,6 +323,26 @@ def listing(conn) -> dict:
         items.append(_item(
             id=f"{e['kind']}:{e['key']}", kind=e["kind"], status="no_plugin", name=e["name"], vendor=e["vendor"],
             format=e["format"], path=e["host_path"], fields=fields, date=e["archived_at"], data=data))
+
+
+def listing(conn) -> dict:
+    """Every row of Database > Metadata: installed plugins with researched data (or a picture), what is kept
+    with no installed plugin behind it (no_plugin), pictures nothing owns (image_only), and stale marks."""
+    ensure_table(conn)
+    pictures = _picture_files()
+    plugin_keys = {_picture_key(r[0]) for r in conn.execute("SELECT host_path FROM plugins")}
+    items = []
+    claimed = set()  # picture keys shown with an archived plugin
+    for row in conn.execute(SELECT_PLUGINS_SQL).fetchall():
+        data = _plugin_data(conn, row)
+        pic = pictures.get(_picture_key(row["host_path"]))
+        if not data and pic is None:
+            continue
+        items.append(_item(
+            id=f"installed:{row['id']}", kind="plugin", status="installed", name=row["name"], vendor=row["vendor"],
+            format=row["format"], path=row["host_path"], fields=_summary(data) + (["picture"] if pic else []),
+            date=row["scanned_at"], data=data))
+    _append_archived_items(conn, pictures, plugin_keys, claimed, items)
     for key, p in sorted(pictures.items()):
         if key in plugin_keys or key in claimed:
             continue
@@ -401,6 +412,11 @@ def _clear_installed(conn, plugin_id: str) -> bool:
     return True
 
 
+def _clear_installed_item(conn, key, done):
+    if _clear_installed(conn, key):
+        done["installed"] += 1
+
+
 def clear(conn, ids: list[str]) -> dict:
     """Clears the listed items. An archived plugin takes its leftover picture with it."""
     ensure_table(conn)
@@ -410,31 +426,18 @@ def clear(conn, ids: list[str]) -> dict:
     for item in ids:
         kind, _, key = item.partition(":")
         if kind == "installed":
-            if _clear_installed(conn, key):
-                done["installed"] += 1
+            _clear_installed_item(conn, key, done)
         elif kind in ("plugin", "vendor", "category"):
             row = conn.execute("SELECT host_path FROM metadata_archive WHERE kind=? AND key=?", (kind, key)).fetchone()
             if row is None:
                 continue
-            conn.execute("DELETE FROM metadata_archive WHERE kind=? AND key=?", (kind, key))
-            done[kind] += 1
-            if kind == "plugin" and row[0]:
-                k = _picture_key(row[0])
-                if k in pictures and k not in plugin_keys:
-                    _remove_picture(conn, pictures[k], k)
-                    done["picture"] += 1
+            _clear_archived_item(conn, kind, key, row, pictures, plugin_keys, done)
         elif kind == "picture":
             if key in pictures and key not in plugin_keys:
                 _remove_picture(conn, pictures[key], key)
                 done["picture"] += 1
         elif kind == "attempts":
-            ids_now = {str(r[0]) for r in conn.execute("SELECT id FROM plugins")}
-            vendors = {r[0].lower() for r in conn.execute("SELECT name FROM vendors")}
-            for r in conn.execute("SELECT target, item_key FROM investigation_attempts").fetchall():
-                gone = r[1].lower() not in vendors if r[0] == "vendors" else r[1] not in ids_now
-                if gone:
-                    conn.execute("DELETE FROM investigation_attempts WHERE target=? AND item_key=?", (r[0], r[1]))
-                    done["attempts"] += 1
+            _clear_stale_attempts(conn, done)
         else:
             raise ValueError(f"unknown item: {item}")
     return done
@@ -446,3 +449,23 @@ def _remove_picture(conn, path: Path, key: str) -> None:
     except FileNotFoundError:
         pass
     conn.execute("DELETE FROM picture_meta WHERE key=?", (key,)) if "picture_meta" in _tables(conn) else None
+
+
+def _clear_stale_attempts(conn, done):
+    ids_now = {str(r[0]) for r in conn.execute("SELECT id FROM plugins")}
+    vendors = {r[0].lower() for r in conn.execute("SELECT name FROM vendors")}
+    for r in conn.execute("SELECT target, item_key FROM investigation_attempts").fetchall():
+        gone = r[1].lower() not in vendors if r[0] == "vendors" else r[1] not in ids_now
+        if gone:
+            conn.execute("DELETE FROM investigation_attempts WHERE target=? AND item_key=?", (r[0], r[1]))
+            done["attempts"] += 1
+
+
+def _clear_archived_item(conn, kind, key, row, pictures, plugin_keys, done):
+    conn.execute("DELETE FROM metadata_archive WHERE kind=? AND key=?", (kind, key))
+    done[kind] += 1
+    if kind == "plugin" and row[0]:
+        k = _picture_key(row[0])
+        if k in pictures and k not in plugin_keys:
+            _remove_picture(conn, pictures[k], k)
+            done["picture"] += 1
