@@ -1,8 +1,13 @@
 """SQLite storage: schema, upserts, and simple queries."""
 
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timezone
+
+ENABLE_FOREIGN_KEYS_SQL = "PRAGMA foreign_keys = ON"
+INTEGER_DEFAULT_ZERO_SQL = "INTEGER NOT NULL DEFAULT 0"
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS plugins (
@@ -10,7 +15,7 @@ CREATE TABLE IF NOT EXISTS plugins (
     name            TEXT NOT NULL,
     normalized_name TEXT NOT NULL,
     vendor          TEXT,
-    vendor_source   TEXT,                         -- moduleinfo / binary / installer / inferred / default / NULL
+    vendor_source   TEXT,                         -- moduleinfo / vst3_factory / binary / installer / inferred / default / NULL
     vendor_note     TEXT,                         -- e.g. why 'inferred', or an unresolved-ambiguity explanation
     version         TEXT,
     format          TEXT NOT NULL,
@@ -30,12 +35,19 @@ CREATE TABLE IF NOT EXISTS plugins (
     description     TEXT,
     description_es  TEXT,                         -- short Spanish description, shown on browse-table row hover
     scanned_at      TEXT NOT NULL,
-    name_source     TEXT NOT NULL DEFAULT 'scan'   -- scan / manual — protects a manual name edit from rescans
+    name_source     TEXT NOT NULL DEFAULT 'scan'   -- scan / vst3_factory / manual — protects a manual name edit from rescans
 );
 
 CREATE INDEX IF NOT EXISTS idx_plugins_normalized_name ON plugins(normalized_name);
 CREATE INDEX IF NOT EXISTS idx_plugins_format ON plugins(format);
 CREATE INDEX IF NOT EXISTS idx_plugins_status ON plugins(status);
+
+-- Successful user-initiated Playground loads. Kept by path so catalog rescans do not erase history.
+CREATE TABLE IF NOT EXISTS plugin_loads (
+    host_path TEXT NOT NULL,
+    loaded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_plugin_loads_time ON plugin_loads(loaded_at);
 
 CREATE TABLE IF NOT EXISTS categories (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,7 +86,7 @@ CREATE TABLE IF NOT EXISTS plugin_categories (
 
 CREATE TABLE IF NOT EXISTS scan_roots (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    host_path           TEXT NOT NULL UNIQUE,
+    host_path           TEXT NOT NULL,
     format              TEXT NOT NULL,          -- VST3 / VST2 / CLAP / AAX / WAVES / FL-NATIVE
     default_type        TEXT NOT NULL DEFAULT 'unknown',
     extensions          TEXT NOT NULL DEFAULT '',   -- comma-joined, e.g. ".vst3" ("" for folder-per-plugin formats)
@@ -172,8 +184,12 @@ CREATE TABLE IF NOT EXISTS action_log (
 
 @contextmanager
 def connect(db_path: str):
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA foreign_keys = ON")
+    # Several threads write (requests, the folder and Waves watchers, background scans): wait for a
+    # lock rather than failing after sqlite's default 5 s.
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.execute(ENABLE_FOREIGN_KEYS_SQL)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA temp_store = MEMORY")
     try:
         yield conn
         conn.commit()
@@ -188,21 +204,25 @@ def connect(db_path: str):
 _PLUGIN_COLUMNS_ADDED_LATER = [
     ("vendor_status_note", "TEXT"),
     ("plugin_type_source", "TEXT NOT NULL DEFAULT 'scan'"),
-    ("fl_detected", "INTEGER NOT NULL DEFAULT 0"),
+    ("fl_detected", INTEGER_DEFAULT_ZERO_SQL),
     ("fl_name", "TEXT"),
     ("fl_type", "TEXT"),
     ("bitness", "INTEGER"),        # 32 / 64, read from the PE header; NULL when unknown (Waves/FL-native/unparsed)
     ("link_group", "TEXT"),        # manual "same plugin" link, survives rescans (upsert never touches it)
-    ("fl_cloud", "INTEGER NOT NULL DEFAULT 0"),  # 1 = FL Cloud plugin: pinned in place, excluded from dedup/organize/actions
-    ("name_source", "TEXT NOT NULL DEFAULT 'scan'"),  # scan / manual — protects a manual name edit from rescans
+    ("fl_cloud", INTEGER_DEFAULT_ZERO_SQL),  # 1 = FL Cloud plugin: pinned in place, excluded from dedup/organize/actions
+    ("name_source", "TEXT NOT NULL DEFAULT 'scan'"),  # scan / vst3_factory / manual — protects a manual name edit from rescans
     ("store_url", "TEXT"),  # this plugin's own store/product page (not the vendor's site)
     ("kvr_url", "TEXT"),        # this plugin's page in the KVR Audio database
     ("equipboard_url", "TEXT"),  # this plugin's page in the Equipboard database
     # 1 = looked for it and that site has no page for this plugin. Different from a link that was
     # never looked for (NULL url, flag 0): the first is settled, the second still needs investigating.
-    ("no_store", "INTEGER NOT NULL DEFAULT 0"),
-    ("no_kvr", "INTEGER NOT NULL DEFAULT 0"),
-    ("no_equipboard", "INTEGER NOT NULL DEFAULT 0"),
+    ("no_store", INTEGER_DEFAULT_ZERO_SQL),
+    ("no_kvr", INTEGER_DEFAULT_ZERO_SQL),
+    ("no_equipboard", INTEGER_DEFAULT_ZERO_SQL),
+    # What the plugin's type was decided from: moduleinfo / fl_folder / root_default / categories / manual.
+    # NULL while the type is unknown. Metadata > Type tells guessed types from sure ones with it.
+    ("plugin_type_basis", "TEXT"),
+    ("fl_vendor", "TEXT"),   # the vendor FL Studio's own record names (ps_file_vendorname_0)
 ]
 _ACTION_LOG_COLUMNS_ADDED_LATER = [
     ("resolution", "TEXT"),
@@ -256,7 +276,7 @@ def _ensure_action_log_cascade(conn) -> None:
     common = [c for c in ("id", "ts", "plugin_id", "action", "reason", "dry_run", "applied", "resolution") if c in old_cols]
     conn.execute(f"INSERT INTO action_log ({','.join(common)}) SELECT {','.join(common)} FROM action_log_old")
     conn.execute("DROP TABLE action_log_old")
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute(ENABLE_FOREIGN_KEYS_SQL)
 
 
 def _migrate_custom_scan_roots(conn) -> None:
@@ -275,14 +295,33 @@ def _migrate_custom_scan_roots(conn) -> None:
             """
             INSERT INTO scan_roots (host_path, format, default_type, extensions, recurse_vendor_dirs, source, enabled, added_at)
             VALUES (?, ?, 'unknown', ?, 1, 'custom', 1, ?)
-            ON CONFLICT(host_path) DO NOTHING
+            ON CONFLICT DO NOTHING
             """,
             (host_path, fmt, extensions_by_format.get(fmt, ""), added_at),
         )
     conn.execute("DROP TABLE custom_scan_roots")
 
 
+def _migrate_shared_scan_roots(conn) -> None:
+    """One-time: scan_roots.host_path used to be UNIQUE, but the VST and VST2 format
+    folders share one path per architecture. Rebuild the table without the constraint
+    (rows and ids carry over); the scanner reads a shared folder only once."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='scan_roots'").fetchone()
+    if row is None or not re.search(r"host_path\s+TEXT\s+NOT\s+NULL\s+UNIQUE", row[0]):
+        return
+    cols = ",".join(r[1] for r in conn.execute("PRAGMA table_info(scan_roots)"))
+    new_sql = re.sub(r"(host_path\s+TEXT\s+NOT\s+NULL)\s+UNIQUE", r"\1", row[0], count=1)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute(new_sql.replace("scan_roots", "scan_roots_new", 1))
+    conn.execute(f"INSERT INTO scan_roots_new ({cols}) SELECT {cols} FROM scan_roots")
+    conn.execute("DROP TABLE scan_roots")
+    conn.execute("ALTER TABLE scan_roots_new RENAME TO scan_roots")
+    conn.execute(ENABLE_FOREIGN_KEYS_SQL)
+
+
 def _migrate(conn) -> None:
+    from app import plugin_locations
+    plugin_locations.ensure_table(conn)
     _add_missing_columns(conn, "plugins", _PLUGIN_COLUMNS_ADDED_LATER)
     _ensure_investigation_tables(conn)
     _ensure_picture_tables(conn)
@@ -295,19 +334,36 @@ def _migrate(conn) -> None:
     _add_missing_columns(conn, "enrichment_suggestions", [("store_url", "TEXT")])
     _add_missing_columns(conn, "enrichment_suggestions", [("kvr_url", "TEXT"), ("equipboard_url", "TEXT")])
     _add_missing_columns(conn, "vendors", [("kvr_url", "TEXT"), ("equipboard_url", "TEXT"),
-                                           ("no_url", "INTEGER NOT NULL DEFAULT 0"),
-                                           ("no_kvr", "INTEGER NOT NULL DEFAULT 0"),
-                                           ("no_equipboard", "INTEGER NOT NULL DEFAULT 0")])
+                                           ("no_url", INTEGER_DEFAULT_ZERO_SQL),
+                                           ("no_kvr", INTEGER_DEFAULT_ZERO_SQL),
+                                           ("no_equipboard", INTEGER_DEFAULT_ZERO_SQL)])
     # 1 = a links investigation produced this row, so a link left empty in it means "none found"
-    _add_missing_columns(conn, "enrichment_suggestions", [("links_checked", "INTEGER NOT NULL DEFAULT 0")])
+    _add_missing_columns(conn, "enrichment_suggestions", [("links_checked", INTEGER_DEFAULT_ZERO_SQL)])
     _add_missing_columns(conn, "vendor_suggestions", [("kvr_url", "TEXT"), ("equipboard_url", "TEXT")])
-    # Standard location keys were renamed when the fixed format folders were
-    # reorganized (the classic VstPlugins folder is "vst_*" now; "vst2_*" is
-    # Common Files\VST2). Carry the existing rows over to their new keys.
-    for old_key, new_key in (("vst2_x64", "vst_x64"), ("vst2_x86", "vst_x32")):
-        conn.execute("UPDATE scan_roots SET location_key=? WHERE location_key=?", (new_key, old_key))
+    _migrate_shared_scan_roots(conn)
     _ensure_action_log_cascade(conn)
     _migrate_custom_scan_roots(conn)
+    _ensure_metadata_jobs_table(conn)
+    backfill_waves_sizes(conn)
+    backfill_picture_provenance(conn)
+    backfill_type_basis(conn)
+    backfill_normalized_names(conn)
+
+
+def backfill_normalized_names(conn) -> int:
+    """Refresh derived search/grouping keys once; display names and owner metadata are untouched."""
+    version = '2'
+    if get_setting(conn, 'normalized_name_rules', '') == version:
+        return 0
+    from app.scanner import normalize_name
+    changed = []
+    for plugin_id, name, previous in conn.execute('SELECT id,name,normalized_name FROM plugins'):
+        key = normalize_name(name or '')
+        if key != previous:
+            changed.append((key, plugin_id))
+    conn.executemany('UPDATE plugins SET normalized_name=? WHERE id=?', changed)
+    set_setting(conn, 'normalized_name_rules', version)
+    return len(changed)
 
 
 def init_db(db_path: str) -> None:
@@ -399,7 +455,9 @@ def upsert_vendor_reference(conn, name: str, url: str | None, status: str | None
     if no_url:
         url = None
     def flag(v):
-        return None if v is None else (1 if v else 0)
+        if v is None:
+            return None
+        return 1 if v else 0
     conn.execute(
         """
         INSERT INTO vendors (name, url, status, status_note, source, kvr_url, equipboard_url,
@@ -509,6 +567,17 @@ def delete_category_reference(conn, slug: str) -> None:
     conn.execute("DELETE FROM categories WHERE slug=?", (slug,))
 
 
+def _manual_link_updates(fields, sets):
+    # A link and its "none" mark exclude each other: setting a URL clears the mark, and marking
+    # "none" empties the URL (unless a URL is given in the same edit, which then wins).
+    for url_field, flag in (("store_url", "no_store"), ("kvr_url", "no_kvr"), ("equipboard_url", "no_equipboard")):
+        if fields.get(url_field):
+            if flag not in fields:
+                sets.append(f"{flag}=0")
+        elif fields.get(flag) and url_field not in fields:
+            sets.append(f"{url_field}=NULL")
+
+
 def update_plugin_manual(conn, plugin_id: int, fields: dict) -> None:
     """Manual edits from the plugin-detail editor. Setting `vendor` marks
     vendor_source='manual' so the scan pipeline's vendor-resolution passes
@@ -531,21 +600,19 @@ def update_plugin_manual(conn, plugin_id: int, fields: dict) -> None:
         if key not in allowed:
             continue
         sets.append(f"{key}=?")
-        params.append((1 if value else 0) if key.startswith("no_") else value)
-    # A link and its "none" mark exclude each other: setting a URL clears the mark, and marking
-    # "none" empties the URL (unless a URL is given in the same edit, which then wins).
-    for url_field, flag in (("store_url", "no_store"), ("kvr_url", "no_kvr"), ("equipboard_url", "no_equipboard")):
-        if fields.get(url_field):
-            if flag not in fields:
-                sets.append(f"{flag}=0")
-        elif fields.get(flag):
-            if url_field not in fields:
-                sets.append(f"{url_field}=NULL")
+        if key.startswith("no_"):
+            value = 1 if value else 0
+        params.append(value)
+    _manual_link_updates(fields, sets)
     if vendor_fields & fields.keys():
         sets.append("vendor_source='manual'")
     if "plugin_type" in fields:
         sets.append("plugin_type_source='manual'")
-    if "name" in fields:
+        sets.append("plugin_type_basis='manual'")
+    # A form that saves every field (e.g. only the vendor changed) sends the unchanged name back:
+    # that is not a rename, so it must not pin the name against later scans.
+    current = conn.execute("SELECT name FROM plugins WHERE id=?", (plugin_id,)).fetchone()
+    if "name" in fields and not (current and current[0] == fields["name"]):
         from app.scanner import normalize_name
         sets.append("normalized_name=?")
         params.append(normalize_name(fields["name"]))
@@ -678,6 +745,7 @@ def remove_stale_plugins(conn, seen_host_paths: set) -> int:
 
 
 def upsert_plugin(conn, record: dict) -> int:
+    record = {"plugin_type_basis": None, "name_source": "scan", **record}
     # vendor*/plugin_type are protected on UPDATE when the existing row was
     # manually edited (vendor_source/plugin_type_source='manual') — otherwise a
     # rescan would silently overwrite a manual correction right at the first
@@ -688,12 +756,13 @@ def upsert_plugin(conn, record: dict) -> int:
         """
         INSERT INTO plugins
             (name, normalized_name, vendor, vendor_source, version, format, plugin_type, plugin_type_source, categories,
-             host_path, size_bytes, status, status_reason, scanned_at, bitness)
+             host_path, size_bytes, status, status_reason, scanned_at, bitness, plugin_type_basis, name_source)
         VALUES (:name, :normalized_name, :vendor, :vendor_source, :version, :format, :plugin_type, 'scan', :categories,
-                :host_path, :size_bytes, :status, :status_reason, :scanned_at, :bitness)
+                :host_path, :size_bytes, :status, :status_reason, :scanned_at, :bitness, :plugin_type_basis, :name_source)
         ON CONFLICT(host_path) DO UPDATE SET
             name = CASE WHEN plugins.name_source='manual' THEN plugins.name ELSE excluded.name END,
             normalized_name = CASE WHEN plugins.name_source='manual' THEN plugins.normalized_name ELSE excluded.normalized_name END,
+            name_source = CASE WHEN plugins.name_source='manual' THEN 'manual' ELSE excluded.name_source END,
             vendor = CASE WHEN plugins.vendor_source='manual' THEN plugins.vendor ELSE excluded.vendor END,
             vendor_source = CASE WHEN plugins.vendor_source='manual' THEN plugins.vendor_source ELSE excluded.vendor_source END,
             -- Reset on every non-manual rescan rather than leaving a stale note from a
@@ -706,6 +775,7 @@ def upsert_plugin(conn, record: dict) -> int:
             vendor_note = CASE WHEN plugins.vendor_source='manual' THEN plugins.vendor_note ELSE NULL END,
             version=excluded.version, format=excluded.format,
             plugin_type = CASE WHEN plugins.plugin_type_source='manual' THEN plugins.plugin_type ELSE excluded.plugin_type END,
+            plugin_type_basis = CASE WHEN plugins.plugin_type_source='manual' THEN plugins.plugin_type_basis ELSE excluded.plugin_type_basis END,
             categories=excluded.categories, size_bytes=excluded.size_bytes, status=excluded.status,
             status_reason=excluded.status_reason, scanned_at=excluded.scanned_at,
             bitness=excluded.bitness
@@ -741,14 +811,15 @@ def unlink_plugin(conn, plugin_id: int) -> None:
             conn.execute("UPDATE plugins SET link_group=NULL WHERE id=?", (left[0][0],))
 
 
-def set_fl_info(conn, plugin_id: int, detected: bool, fl_name: str | None, fl_type: str | None = None) -> None:
+def set_fl_info(conn, plugin_id: int, detected: bool, fl_name: str | None, fl_type: str | None = None,
+                fl_vendor: str | None = None) -> None:
     """Records whether FL Studio's own plugin database also knows this plugin,
     its resolved name there, and its effect/synth type (app/fl_database.py) —
     kept even when it matches ours, so the UI can show a "confirmed by FL
     Studio" signal, not just a correction flag."""
     conn.execute(
-        "UPDATE plugins SET fl_detected=?, fl_name=?, fl_type=? WHERE id=?",
-        (1 if detected else 0, fl_name, fl_type, plugin_id),
+        "UPDATE plugins SET fl_detected=?, fl_name=?, fl_type=?, fl_vendor=? WHERE id=?",
+        (1 if detected else 0, fl_name, fl_type, fl_vendor, plugin_id),
     )
 
 
@@ -794,7 +865,7 @@ def set_fl_link(conn, name: str, plugin_id: int | None) -> None:
 
 
 def fl_ignored(conn) -> set[str]:
-    """FL plugin names (lowercased .fst stems) the owner chose to ignore in FL Studio Sync's check."""
+    """FL plugin names (lowercased .fst stems) the owner chose to ignore in optional FL Database tools's check."""
     return {name.lower() for (name,) in conn.execute("SELECT name FROM fl_ignored")}
 
 
@@ -809,9 +880,65 @@ def set_fl_ignored(conn, name: str, ignored: bool) -> None:
 
 def set_plugin_type_manual(conn, plugin_id: int, plugin_type: str) -> None:
     conn.execute(
-        "UPDATE plugins SET plugin_type=?, plugin_type_source='manual' WHERE id=?",
+        "UPDATE plugins SET plugin_type=?, plugin_type_source='manual', plugin_type_basis='manual' WHERE id=?",
         (plugin_type, plugin_id),
     )
+
+
+def _insert_scan_location(conn, loc, now: str) -> None:
+    try:
+        conn.execute(
+            """
+            INSERT INTO scan_roots (host_path, format, default_type, extensions, recurse_vendor_dirs,
+                                    source, enabled, added_at, location_key, detected_path, label)
+            VALUES (?, ?, ?, ?, ?, 'builtin', 1, ?, ?, ?, ?)
+            """,
+            (loc.host_path, loc.format, loc.default_type, ",".join(loc.extensions),
+             1 if loc.recurse_vendor_dirs else 0, now, loc.key, loc.host_path, loc.label),
+        )
+    except sqlite3.IntegrityError:
+        pass
+
+
+def _refresh_scan_location(conn, loc, root_id: int, source: str) -> None:
+    conn.execute("UPDATE scan_roots SET detected_path=?, label=? WHERE id=?", (loc.host_path, loc.label, root_id))
+    if source == "builtin":
+        try:
+            conn.execute(
+                """
+                UPDATE scan_roots SET host_path=?, format=?, default_type=?, extensions=?,
+                                      recurse_vendor_dirs=?
+                WHERE id=?
+                """,
+                (loc.host_path, loc.format, loc.default_type, ",".join(loc.extensions),
+                 1 if loc.recurse_vendor_dirs else 0, root_id),
+            )
+        except sqlite3.IntegrityError:
+            pass
+
+
+def _seed_scan_location(conn, loc, removed: set[str], now: str) -> None:
+    row = conn.execute(
+        "SELECT id, host_path, source FROM scan_roots WHERE location_key=? ORDER BY id", (loc.key,)
+    ).fetchone()
+    if row is None:
+        if loc.host_path not in removed:
+            _insert_scan_location(conn, loc, now)
+        return
+    root_id, _, source = row
+    _refresh_scan_location(conn, loc, root_id, source)
+
+
+def _retire_scan_locations(conn, current_keys: set[str]) -> None:
+    for root_id, key, source in conn.execute(
+        "SELECT id, location_key, source FROM scan_roots WHERE location_key IS NOT NULL"
+    ).fetchall():
+        if key in current_keys:
+            continue
+        if source == "builtin":
+            conn.execute("DELETE FROM scan_roots WHERE id=?", (root_id,))
+        else:
+            conn.execute("UPDATE scan_roots SET location_key=NULL WHERE id=?", (root_id,))
 
 
 def seed_scan_roots(conn) -> None:
@@ -841,64 +968,14 @@ def seed_scan_roots(conn) -> None:
             "WHERE location_key IS NULL AND host_path=?",
             (loc.key, loc.label, loc.host_path),
         )
+    # An older key rename could leave two built-in rows with one key; keep the first.
+    conn.execute(
+        "DELETE FROM scan_roots WHERE source='builtin' AND location_key IS NOT NULL AND id NOT IN "
+        "(SELECT MIN(id) FROM scan_roots WHERE location_key IS NOT NULL GROUP BY location_key)"
+    )
     for loc in locations:
-        row = conn.execute(
-            "SELECT id, host_path, source FROM scan_roots WHERE location_key=?", (loc.key,)
-        ).fetchone()
-        if row is None:
-            if loc.host_path in removed:
-                continue
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO scan_roots (host_path, format, default_type, extensions, recurse_vendor_dirs,
-                                            source, enabled, added_at, location_key, detected_path, label)
-                    VALUES (?, ?, ?, ?, ?, 'builtin', 1, ?, ?, ?, ?)
-                    """,
-                    (loc.host_path, loc.format, loc.default_type, ",".join(loc.extensions),
-                     1 if loc.recurse_vendor_dirs else 0, now, loc.key, loc.host_path, loc.label),
-                )
-            except sqlite3.IntegrityError:
-                # The same folder is already a custom or edited row. Leave that
-                # one alone; the owner's own entry wins over detection.
-                continue
-            continue
-
-        root_id, current_path, source = row
-        # Always refresh what detection found, so Reset can return to it.
-        conn.execute(
-            "UPDATE scan_roots SET detected_path=?, label=? WHERE id=?",
-            (loc.host_path, loc.label, root_id),
-        )
-        # Built-in rows follow detection (e.g. FL Studio updated to a new
-        # version). Edited rows keep the owner's path.
-        if source == "builtin":
-            try:
-                conn.execute(
-                    """
-                    UPDATE scan_roots SET host_path=?, format=?, default_type=?, extensions=?,
-                                          recurse_vendor_dirs=?
-                    WHERE id=?
-                    """,
-                    (loc.host_path, loc.format, loc.default_type, ",".join(loc.extensions),
-                     1 if loc.recurse_vendor_dirs else 0, root_id),
-                )
-            except sqlite3.IntegrityError:
-                pass
-
-    # Standard rows whose location no longer exists (e.g. a retired format folder).
-    # Built-in ones go away; ones the owner edited become plain custom paths,
-    # so their path is never lost.
-    current_keys = {loc.key for loc in locations}
-    for root_id, key, source in conn.execute(
-        "SELECT id, location_key, source FROM scan_roots WHERE location_key IS NOT NULL"
-    ).fetchall():
-        if key in current_keys:
-            continue
-        if source == "builtin":
-            conn.execute("DELETE FROM scan_roots WHERE id=?", (root_id,))
-        else:
-            conn.execute("UPDATE scan_roots SET location_key=NULL WHERE id=?", (root_id,))
+        _seed_scan_location(conn, loc, removed, now)
+    _retire_scan_locations(conn, {loc.key for loc in locations})
 
 
 def reset_scan_root(conn, root_id: int) -> None:
@@ -932,8 +1009,14 @@ def scan_roots_as_objects(conn) -> list:
     from app.config import ScanRoot
 
     out = []
+    seen = set()
     for row in list_scan_roots(conn, enabled_only=True):
         ext = tuple(e for e in (row["extensions"] or "").split(",") if e)
+        # The VST and VST2 rows share a folder: it is read once, not once per row.
+        key = (row["host_path"].lower(), row["format"], ext)
+        if key in seen:
+            continue
+        seen.add(key)
         out.append(ScanRoot(
             container_path=row["host_path"],
             host_path=row["host_path"],
@@ -1198,11 +1281,12 @@ def set_setting(conn, key: str, value: str) -> None:
     )
 
 
-def set_plugin_type_derived(conn, plugin_id: int, plugin_type: str) -> None:
-    """Sets plugin_type without marking it manual, so a rescan can re-derive it."""
+def set_plugin_type_derived(conn, plugin_id: int, plugin_type: str, basis: str = "categories") -> None:
+    """Sets plugin_type without marking it manual, so a rescan can re-derive it. `basis` says what
+    it was derived from (plugins.plugin_type_basis)."""
     conn.execute(
-        "UPDATE plugins SET plugin_type=? WHERE id=? AND plugin_type_source != 'manual'",
-        (plugin_type, plugin_id),
+        "UPDATE plugins SET plugin_type=?, plugin_type_basis=? WHERE id=? AND COALESCE(plugin_type_source, '') != 'manual'",
+        (plugin_type, basis, plugin_id),
     )
 
 
@@ -1304,6 +1388,14 @@ def mark_vendor_ambiguous(conn, plugin_id: int, note: str) -> None:
     )
 
 
+def catalog_plugins(conn, include_aax: bool | None = None) -> list[sqlite3.Row]:
+    """Visible library. AAX stays stored and is included automatically with Pro Tools."""
+    if include_aax is None:
+        from app.scan_service import pro_tools_present
+        include_aax = pro_tools_present(conn)
+    return [row for row in all_plugins(conn) if include_aax or row['format'] != 'AAX']
+
+
 def all_plugins(conn) -> list[sqlite3.Row]:
     conn.row_factory = sqlite3.Row
     return conn.execute(
@@ -1376,8 +1468,8 @@ def mark_action_applied(conn, action_id: int, new_host_path: str | None) -> None
         # Dropping the stale row first (cascades to its plugin_categories/
         # action_log/etc. via ON DELETE CASCADE) makes the destination path
         # free again before this plugin claims it.
-        conn.execute("DELETE FROM plugins WHERE host_path=? AND id!=?", (new_host_path, plugin_id))
-        conn.execute("UPDATE plugins SET host_path=? WHERE id=?", (new_host_path, plugin_id))
+        from app import plugin_locations
+        plugin_locations.relocate(conn, plugin_id, new_host_path)
 
 
 def active_action_for_plugin(conn, plugin_id: int):
@@ -1486,16 +1578,19 @@ def category_tags_by_plugin(conn) -> dict[int, list[tuple[str, str, str]]]:
     return result
 
 
-def category_slugs_by_plugin(conn) -> dict[int, list[str]]:
+def category_slugs_by_plugin(conn, sources: tuple | None = None) -> dict[int, list[str]]:
     """plugin_id -> [category slug, ...] — for logic that needs to re-apply the same
-    tags elsewhere (e.g. propagating to a format-sibling), as opposed to display."""
+    tags elsewhere (e.g. propagating to a format-sibling), as opposed to display. `sources`
+    keeps only tags of those sources (moduleinfo / curated / manual are the sure ones)."""
     conn.row_factory = sqlite3.Row
     result: dict[int, list[str]] = {}
+    where = f"WHERE pc.source IN ({','.join('?' for _ in sources)})" if sources else ""
     for row in conn.execute(
-        """
+        f"""
         SELECT pc.plugin_id, c.slug
-        FROM plugin_categories pc JOIN categories c ON c.id = pc.category_id
-        """
+        FROM plugin_categories pc JOIN categories c ON c.id = pc.category_id {where}
+        """,
+        tuple(sources or ()),
     ):
         result.setdefault(row["plugin_id"], []).append(row["slug"])
     return result
@@ -1599,6 +1694,200 @@ def _ensure_picture_tables(conn) -> None:
     # (ai / page: read by VEXT itself); which pages the last search read, and the agent that answered.
     _add_missing_columns(conn, "picture_suggestions", [("tier", "TEXT"), ("origin", "TEXT")])
     _add_missing_columns(conn, "picture_searches", [("pages", "TEXT"), ("ai_used", "TEXT")])
+    # Where a picture's file came from, for Metadata > Pictures: own (made for this plugin) / bundle (a Waves
+    # plugin that was given its bundle's picture) / layout (shared with its Mono or Stereo sibling);
+    # owner_set 1 = the owner chose it, so no scan or re-capture replaces it without asking.
+    _add_missing_columns(conn, "picture_meta", [
+        ("provenance", "TEXT NOT NULL DEFAULT 'own'"), ("copied_from", "TEXT"),
+        ("owner_set", INTEGER_DEFAULT_ZERO_SQL), ("sha1", "TEXT"),
+    ])
+    # The pictures a write replaced (kept in PROJECT_ROOT/backups/pictures, never under IMAGES_DIR),
+    # so a replaced picture can be put back.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS picture_history (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            key         TEXT NOT NULL,
+            plugin_id   INTEGER,
+            file        TEXT NOT NULL,
+            source      TEXT, provenance TEXT, owner_set INTEGER, sha1 TEXT, url TEXT, page_url TEXT,
+            width       INTEGER, height INTEGER, bytes INTEGER,
+            reason      TEXT NOT NULL,
+            replaced_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_picture_history_key ON picture_history(key, replaced_at)")
+    _add_missing_columns(conn, "picture_history", [("copied_from", "TEXT")])   # undo restores the record whole
+
+
+def _ensure_metadata_jobs_table(conn) -> None:
+    """Metadata investigations and re-do jobs, saved so a restart can show what was interrupted."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS metadata_jobs (
+            id          TEXT PRIMARY KEY,
+            kind        TEXT NOT NULL,
+            verb        TEXT NOT NULL,
+            section     TEXT,
+            target      TEXT,
+            agent       TEXT,
+            options     TEXT NOT NULL DEFAULT '{}',
+            items       TEXT NOT NULL,
+            state       TEXT NOT NULL,
+            created_at  TEXT NOT NULL,
+            finished_at TEXT
+        )
+        """
+    )
+
+
+def disk_key(row) -> str:
+    """What a plugin occupies on disk: its file, or for a Waves plugin the bundle it belongs to
+    (every plugin of a bundle shares it; see app/hosting/waves.py)."""
+    from app.hosting import waves
+    path = row["host_path"] or ""
+    return (waves.bundle_path(path) if row["format"] == "WAVES" else path).lower()
+
+
+def unique_size(rows) -> int:
+    """Disk space of these plugins, each file (or Waves bundle) counted once."""
+    sizes: dict[str, int] = {}
+    for row in rows:
+        key = disk_key(row)
+        sizes[key] = max(sizes.get(key, 0), row["size_bytes"] or 0)
+    return sum(sizes.values())
+
+
+def size_shared_counts(rows) -> dict[str, int]:
+    """disk key -> how many of these plugins share it (1 for a plugin with its own file)."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        key = disk_key(row)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def backfill_type_basis(conn) -> int:
+    """Gives every plugin that has a type a plugin_type_basis (what it was decided from), once."""
+    if get_setting(conn, "backfill_type_basis") == "1":
+        return 0
+    roots = [(r[0].lower().rstrip("\\/") + "\\", r[1]) for r in
+             conn.execute("SELECT host_path, default_type FROM scan_roots ORDER BY length(host_path) DESC")]
+    with_cats = {r[0] for r in conn.execute(
+        "SELECT DISTINCT plugin_id FROM plugin_categories WHERE source != 'manual'")}
+    done = 0
+    for pid, path, fmt, ptype, source, cats in conn.execute(
+            "SELECT id, host_path, format, plugin_type, plugin_type_source, categories FROM plugins "
+            "WHERE plugin_type_basis IS NULL").fetchall():
+        if ptype in (None, "", "unknown"):
+            continue
+        blank = not (cats or "").strip()
+        if source == "manual":
+            basis = "manual"
+        elif not blank:
+            basis = "moduleinfo"
+        elif fmt == "FL-NATIVE":
+            basis = "fl_folder"
+        else:
+            default = next((d for prefix, d in roots if (path or "").lower().startswith(prefix)), "unknown")
+            basis = "categories" if pid in with_cats and default in (None, "", "unknown") else "root_default"
+        conn.execute("UPDATE plugins SET plugin_type_basis=? WHERE id=?", (basis, pid))
+        done += 1
+    set_setting(conn, "backfill_type_basis", "1")
+    return done
+
+
+def backfill_waves_sizes(conn) -> int:
+    """Waves plugins used to carry their bundle's size on the first plugin only: give every plugin
+    of a bundle that size. Once (settings key)."""
+    from app.hosting import waves
+    if get_setting(conn, "backfill_waves_size") == "1":
+        return 0
+    rows = conn.execute("SELECT id, host_path, size_bytes FROM plugins WHERE format='WAVES'").fetchall()
+    biggest: dict[str, int] = {}
+    for _id, path, size in rows:
+        key = waves.bundle_path(path).lower()
+        biggest[key] = max(biggest.get(key, 0), size or 0)
+    fixed = 0
+    for pid, path, size in rows:
+        want = biggest[waves.bundle_path(path).lower()]
+        if (size or 0) != want and want:
+            conn.execute("UPDATE plugins SET size_bytes=? WHERE id=?", (want, pid))
+            fixed += 1
+    set_setting(conn, "backfill_waves_size", "1")
+    return fixed
+
+
+def backfill_picture_provenance(conn) -> dict:
+    """Once (settings key): marks where each existing picture came from, from the files themselves.
+    1. A Waves plugin's picture byte-identical to its bundle's old picture -> provenance 'bundle'.
+    2. Waves plugins of one bundle with byte-identical pictures while their layout bases differ, the
+       bundle's picture gone -> all 'bundle'.
+    3. A picture with no record: 'auto-capture' (owner_set 0) if the capture job saved it, else
+       'capture' (owner_set 1: a hand capture, protected).
+    4. 'web' / 'capture' records not marked above -> owner_set 1; 'auto-capture' / 'vst3-snapshot' -> 0.
+    Every record written carries the file's current mtime. Returns the counts."""
+    import hashlib
+    import os
+    import time as _time
+
+    counts = {"bundle": 0, "auto": 0, "owner": 0}
+    if get_setting(conn, "backfill_picture_provenance") == "1":
+        return counts
+    from app.config import IMAGES_DIR
+    try:
+        names = {n[:-4] for n in os.listdir(IMAGES_DIR) if n.endswith(".png") and not n.endswith((".thumb.png",))}
+    except OSError:
+        names = set()
+    if names:
+        from pathlib import Path
+        from app import plugin_host
+        from app.hosting import waves
+
+        def key_of(path: str) -> str:
+            return Path(plugin_host.image_path(path)).stem
+
+        def mtime_of(key: str):
+            try:
+                return os.path.getmtime(Path(IMAGES_DIR) / f"{key}.png")
+            except OSError:
+                return None
+
+        def read(key: str):
+            try:
+                return (Path(IMAGES_DIR) / f"{key}.png").read_bytes()
+            except OSError:
+                return None
+
+        have = {}     # picture key -> host_path, for the catalog rows that have a picture file
+        for (path,) in conn.execute("SELECT host_path FROM plugins"):
+            k = key_of(path)
+            if k in names:
+                have[k] = path
+        meta = {r[0]: r for r in conn.execute("SELECT key, source, url, page_url, mtime, set_at FROM picture_meta")}
+        marked: dict[str, str] = {}      # picture key -> the bundle picture key it was copied from
+
+        # 1: a copy of the bundle's own picture.
+        variants = _mark_bundle_copies(have, waves, key_of, names, read, marked)
+        # 2: copies of a bundle picture that was cleared since: the same bytes under different plugins.
+        _mark_missing_bundle_copies(variants, waves, key_of, marked, names, read, hashlib)
+
+        def write(k, source, url, page_url, set_at, provenance, copied_from, owner_set):
+            conn.execute(
+                """INSERT INTO picture_meta (key, source, url, page_url, mtime, set_at, provenance, copied_from,
+                                             owner_set)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET source=excluded.source, url=excluded.url,
+                       page_url=excluded.page_url, mtime=excluded.mtime, provenance=excluded.provenance,
+                       copied_from=excluded.copied_from, owner_set=excluded.owner_set""",
+                (k, source, url, page_url, mtime_of(k), set_at, provenance, copied_from, owner_set))
+
+        now = _time.strftime("%Y-%m-%dT%H:%M:%S+00:00", _time.gmtime())
+        results = None
+        _backfill_picture_records(have, meta, mtime_of, marked, write, now, counts, plugin_host, results)
+    set_setting(conn, "backfill_picture_provenance", "1")
+    return counts
 
 
 def _ensure_fl_ignored_table(conn) -> None:
@@ -1740,3 +2029,68 @@ def attempts_for(conn, target: str) -> dict:
     """item_key -> attempted_at"""
     return {r[0]: r[1] for r in conn.execute(
         "SELECT item_key, attempted_at FROM investigation_attempts WHERE target=?", (target,))}
+
+
+def _backfill_picture_records(have, meta, mtime_of, marked, write, now, counts, plugin_host, results):
+    for k, path in have.items():
+        m = meta.get(k)
+        valid = bool(m and m[4] is not None and mtime_of(k) is not None and abs(m[4] - mtime_of(k)) < 1)
+        if k in marked:
+            _write_bundle_provenance(write, k, m, now, marked, counts)
+        elif m is None or (not valid and m[1] != "web"):
+            results = _write_missing_provenance(results, plugin_host, path, write, k, now, counts)
+        elif not valid:   # a 'web' record whose file was replaced since: the owner's own picture
+            write(k, "capture", None, None, now, "own", None, 1)
+            counts["owner"] += 1
+        elif m[1] in ("auto-capture", "vst3-snapshot"):
+            write(k, m[1], m[2], m[3], m[5], "own", None, 0)
+        else:   # web / link / capture
+            write(k, m[1], m[2], m[3], m[5], "own", None, 1)
+            counts["owner"] += 1
+
+
+def _mark_missing_bundle_copies(variants, waves, key_of, marked, names, read, hashlib):
+    groups: dict[tuple, list] = {}
+    for k, path in variants.items():
+        kb = key_of(waves.bundle_path(path))
+        if k not in marked and kb not in names:
+            data = read(k)
+            if data is not None:
+                groups.setdefault((waves.bundle_path(path).lower(), len(data), hashlib.sha1(data, usedforsecurity=False).hexdigest()),
+                                  []).append((k, path, kb))
+    for members in groups.values():
+        bases = {waves._split(waves.split_variant(p)[1] or "")[0] for _k, p, _kb in members}
+        if len(members) > 1 and len(bases) > 1:
+            for k, _p, kb in members:
+                marked[k] = kb
+
+
+def _mark_bundle_copies(have, waves, key_of, names, read, marked):
+    variants = {k: p for k, p in have.items() if waves.is_variant(p)}
+    for k, path in variants.items():
+        kb = key_of(waves.bundle_path(path))
+        if kb != k and kb in names:
+            a, b = read(k), read(kb)
+            if a is not None and a == b:
+                marked[k] = kb
+    return variants
+
+
+
+
+def _write_missing_provenance(results, plugin_host, path, write, k, now, counts):
+    if results is None:
+        results = plugin_host._picture_results()
+    if (results.get(path.lower()) or {}).get("ok"):
+        write(k, "auto-capture", None, None, now, "own", None, 0)
+        counts["auto"] += 1
+    else:
+        write(k, "capture", None, None, now, "own", None, 1)
+        counts["owner"] += 1
+    return results
+
+
+def _write_bundle_provenance(write, k, m, now, marked, counts):
+    write(k, m[1] if m else "capture", m[2] if m else None, m[3] if m else None,
+          m[5] if m else now, "bundle", marked[k], 0)
+    counts["bundle"] += 1

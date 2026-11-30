@@ -5,12 +5,14 @@ pages out (CORS, a per-launch token for every change, Host check)."""
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import subprocess
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
@@ -20,17 +22,26 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app import actions, ai_agents, ai_batch, analysis_tap, applog, browser_audio, browser_record, codex_research, db, dedup, fl_reorganize, logbuf, pictures, plugin_host, plugin_watch, registry_scan, review, security, vendor_org
+from app import actions, ai_agents, ai_batch, analysis_tap, applog, browser_audio, browser_record, codex_research, db, dedup, fl_launch, fl_launch_api, fl_reorganize, file_txn, logbuf, metadata_jobs, pictures, plugin_host, plugin_watch, registry_scan, review, security, vendor_org, waves_watch
 from app.config import DB_PATH, FL_PLUGIN_DB_ROOT, PROJECT_ROOT, QUARANTINE_DIR
 from app.config import FIXED_LOCATION_KEYS
-from app import metadata_archive, scan_service, storage  # storage: Configuration > Storage; metadata_archive: Database > Metadata
+# Storage settings and archived database metadata.
+from app import metadata_archive, scan_service, storage
 from app.scan_service import run_scan
 from app import audio_setup, host_worker  # Configuration > Audio, MIDI
 from app import midi_monitor, sysmem, virtual_midi_service  # the toolbar's metrics
 from app import runtime_check  # Microsoft's C++ runtime: checked at start, Repair
 from app import folder_access  # write access to a protected plugin folder, asked per folder
 from app import playground_audio  # the Playground's Audio tab
-from app import fl_launch, fl_launch_api
+from app import metadata_api, plugin_locations
+
+NOT_FOUND_MESSAGE = 'not found'
+JPEG_MEDIA_TYPE = 'image/jpeg'
+PNG_MEDIA_TYPE = 'image/png'
+PLUGIN_NOT_FOUND_MESSAGE = 'plugin not found'
+DELETE_PLUGIN_SQL = 'DELETE FROM plugins WHERE id=?'
+UNKNOWN_AGENT_MESSAGE = 'unknown agent'
+
 
 app = FastAPI(title="VEXT")
 
@@ -41,6 +52,9 @@ logbuf.install()  # import-time errors too; attached again at startup, after uvi
 def _install_log_buffer():
     logbuf.install()
     logbuf.add("backend", "VEXT backend started")
+
+
+def _check_runtime_startup():
     try:
         rt = runtime_check.status()
         if rt["ok"]:
@@ -110,10 +124,36 @@ def _ensure_schema_current():
     # yet, or on a `data/plugins.db` from before a column was added) — run it
     # here too so the web app never serves against a stale schema.
     db.init_db(DB_PATH)
-    ai_agents.warm()   # agent CLI checks take seconds: have them cached before the first popup
-    _forget_youtube()
-    _forget_input_source()
-    _forget_auto_propose()
+
+
+@app.on_event("startup")
+def _mark_interrupted_jobs():
+    """Registered after _ensure_schema_current, so the metadata_jobs table exists: a job still
+    'running' in it belonged to the process that just ended. Nothing resumes on its own."""
+    try:
+        with db.connect(DB_PATH) as conn:
+            metadata_jobs.mark_interrupted(conn)
+    except Exception:  # noqa: BLE001 - the saved history must never take the backend down
+        logging.getLogger("vext.startup").exception("Couldn't mark interrupted jobs")
+
+
+def _startup_housekeeping() -> None:
+    """Startup work that can wait for the window: plugin location tracking and picture recovery,
+    the agent CLI checks (seconds: cached before the first "Which AI?" popup) and the clean-up of
+    settings that no longer exist."""
+    try:
+        with db.connect(DB_PATH) as conn:
+            plugin_locations.seed(conn)
+            plugin_locations.recover_pictures(conn)
+        ai_agents.warm()
+        _forget_youtube()
+        _forget_input_source()
+        _forget_auto_propose()
+        _reset_retired_plugin_buffer()
+        analysis_tap.sweep(str(plugin_host.TAP_DIR))
+        metadata_jobs.start_picture_backfill(DB_PATH)
+    except Exception:  # noqa: BLE001 - housekeeping must never take the backend down
+        logging.getLogger("vext.startup").exception("Startup housekeeping failed")
 
 
 def _forget_auto_propose() -> None:
@@ -130,6 +170,13 @@ def _forget_input_source() -> None:
     drop its audio_input_device setting."""
     with db.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM settings WHERE key = 'audio_input_device'")
+
+
+def _reset_retired_plugin_buffer() -> None:
+    """Manual Plugin buffer sizes (up to 800 ms) were retired from Configuration > Audio:
+    reset any saved override back to 'auto' so stale 800 ms values never delay playback."""
+    with db.connect(DB_PATH) as conn:
+        conn.execute("UPDATE settings SET value = 'auto' WHERE key = 'audio_plugin_buffer' AND value != 'auto'")
 
 
 def _forget_youtube() -> None:
@@ -149,7 +196,13 @@ def _forget_youtube() -> None:
 @app.on_event("startup")
 async def _attach_browser_audio():
     browser_audio.attach(asyncio.get_running_loop())
-    analysis_tap.sweep(str(plugin_host.TAP_DIR))  # rings of workers that died with the last run
+
+
+@app.get('/api/ready')
+def backend_ready():
+    # Uvicorn only accepts requests after schema migrations have completed.
+    # Readiness must not enumerate plugins or query devices.
+    return {'ready': True}
 
 
 def _row_to_dict(r) -> dict:
@@ -158,6 +211,7 @@ def _row_to_dict(r) -> dict:
 
 app.include_router(review.router)
 app.include_router(fl_launch_api.router)
+app.include_router(metadata_api.router)
 app.include_router(browser_audio.router)
 
 
@@ -183,16 +237,52 @@ def _is_unorganized(r, scan_roots) -> bool:
                 and vendor_org.needs_vendor_folder(r["host_path"], r["format"], scan_roots))
 
 
+AAX_CLEANUP_REASON = "AAX plugin: Pro Tools isn't used (Configuration > DAWs > Pro Tools)"
+
+
+def _aax_cleanup_candidates(conn) -> list[dict]:
+    """Actions > Cleanup > AAX plugins: every AAX plugin still installed, once the owner said they don't
+    use Pro Tools (suggest_quarantine_aax). Empty while that is off. Independent of whether Pro Tools is
+    installed and of the library hiding AAX, and never lists what already sits in quarantine or an Unorganizable
+    (FL Cloud) plugin. Each row carries its pending action, if any."""
+    if db.get_setting(conn, "suggest_quarantine_aax", "0") != "1":
+        return []
+    action_map = db.active_actions_by_plugin(conn)
+    quarantined = {p.lower() for p in db.quarantined_host_paths(conn)}
+    out = []
+    for r in db.all_plugins(conn):
+        if r["format"] != "AAX" or r["fl_cloud"] or r["host_path"].lower() in quarantined:
+            continue
+        status = _action_status(action_map.get(r["id"]))
+        if status and status["applied"]:
+            continue   # already moved to quarantine
+        d = _row_to_dict(r)
+        d["action_status"] = status
+        d["reason"] = AAX_CLEANUP_REASON
+        out.append(d)
+    return out
+
+
+@app.get("/api/aax-cleanup")
+def aax_cleanup():
+    """Actions > Cleanup > AAX plugins (see _aax_cleanup_candidates). Listing only: proposing quarantine is
+    the normal POST /api/actions, and applying it the normal Pending step."""
+    with db.connect(DB_PATH) as conn:
+        return _aax_cleanup_candidates(conn)
+
+
 @app.get("/api/stats")
 def stats():
     with db.connect(DB_PATH) as conn:
-        rows = db.all_plugins(conn)
+        rows = db.catalog_plugins(conn)
         cat_map = db.category_tags_by_plugin(conn)
         dedup_candidates = _superseded(conn, rows)
         pending_actions = db.list_actions(conn, applied=False)
         quarantined = db.list_quarantined(conn)
         out_of_scope_count = len(db.list_out_of_scope(conn, include_ignored=False))
         scan_roots = db.scan_roots_as_objects(conn)
+        aax_visible = scan_service.pro_tools_present(conn)
+        aax_cleanup = len(_aax_cleanup_candidates(conn))
 
     by_format = {}
     for r in rows:
@@ -200,6 +290,7 @@ def stats():
 
     return {
         "total": len(rows),
+        "aax_visible": aax_visible,
         "by_format": by_format,
         "flagged": sum(1 for r in rows if r["status"] != "ok"),
         "missing_vendor": sum(1 for r in rows if not r["vendor"]),
@@ -208,6 +299,7 @@ def stats():
         "with_categories": sum(1 for r in rows if r["id"] in cat_map),
         "without_categories": sum(1 for r in rows if r["id"] not in cat_map),
         "dedup_candidates": len(dedup_candidates),
+        "aax_cleanup": aax_cleanup,
         "pending_actions": len(pending_actions),
         "quarantined": len(quarantined),
         "fl_cloud": sum(1 for r in rows if r["fl_cloud"]),
@@ -223,7 +315,7 @@ def dashboard():
     rule as the tab it summarizes (the review tabs, Cleanup, Organize, Actions,
     Quarantine, Playground), so a number here always matches what that tab lists."""
     with db.connect(DB_PATH) as conn:
-        rows = db.all_plugins(conn)
+        rows = db.catalog_plugins(conn)
         cat_map = db.category_tags_by_plugin(conn)
         scan_roots = db.scan_roots_as_objects(conn)
         pending_actions = len(db.list_actions(conn, applied=False))
@@ -233,25 +325,23 @@ def dashboard():
             "SELECT finished_at FROM scans WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
         fl_installed = _fl_studio_info(conn)["fl_studio_installed"]
         dedup_count = len(_superseded(conn, rows))
+        loads = conn.execute("""SELECT host_path, count(*),
+            sum(CASE WHEN loaded_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END),
+            max(loaded_at) FROM plugin_loads GROUP BY host_path""").fetchall()
+    # Match the live catalog; history remains stored if a plugin temporarily disappears.
+    usage = _dashboard_usage(loads, rows)
     cat_ids = set(cat_map)
 
     def tally(key_of, with_size=False):
-        counts: dict = {}
+        groups: dict = {}
         for r in rows:
-            key = key_of(r)
-            c = counts.setdefault(key, [0, 0])
-            c[0] += 1
-            c[1] += r["size_bytes"] or 0
+            groups.setdefault(key_of(r), []).append(r)
+        # A Waves bundle's size counts once, however many of its plugins are listed.
+        counts = {k: (len(g), db.unique_size(g) if with_size else 0) for k, g in groups.items()}
         ordered = sorted(counts.items(), key=lambda kv: (-kv[1][0], str(kv[0]).lower()))
         return [(k, n, size) if with_size else (k, n) for k, (n, size) in ordered]
 
-    categories: dict[str, int] = {}
-    for tags in cat_map.values():
-        for name, _slug, _source in tags:
-            categories[name] = categories.get(name, 0) + 1
-    bitness = {"64": 0, "32": 0, "unknown": 0}
-    for r in rows:
-        bitness[str(r["bitness"]) if r["bitness"] in (32, 64) else "unknown"] += 1
+    categories, bitness = _dashboard_counts(cat_map, rows)
     hostable = _hostable_rows(rows, {q["host_path"] for q in quarantined})
 
     def members(kind):
@@ -259,7 +349,7 @@ def dashboard():
 
     return {
         "total": len(rows),
-        "total_size_bytes": sum(r["size_bytes"] or 0 for r in rows),
+        "total_size_bytes": db.unique_size(rows),
         "last_scan_at": last_scan[0] if last_scan else None,
         "vendors_total": len({r["vendor"] for r in rows if r["vendor"]}),
         "by_format": [{"format": k, "count": n, "size_bytes": s} for k, n, s in tally(lambda r: r["format"], True)],
@@ -299,6 +389,11 @@ def dashboard():
             "catalog": len(rows),
         },
         "out_of_scope": out_of_scope_count,
+        "usage": {"total": sum(r["count"] for r in usage),
+                  "week": sum(r["week"] for r in usage),
+                  "top": usage[:10],
+                  "top_week": sorted((r for r in usage if r["week"]),
+                                     key=lambda r: (-r["week"], r["name"].casefold(), r["format"]))[:10]},
     }
 
 
@@ -323,51 +418,27 @@ def list_plugins(q: str = "", vendor: list[str] = Query([]), format: list[str] =
     # "OR within a filter" semantics as a normal multi-select dropdown. status/
     # vendor_source stay single-select (not asked for, lower-cardinality anyway).
     with db.connect(DB_PATH) as conn:
-        rows = db.all_plugins(conn)
+        rows = db.catalog_plugins(conn)
         cat_map = db.category_tags_by_plugin(conn)
         action_map = db.active_actions_by_plugin(conn)
     pics = pictures.picture_index()  # one directory read for every row's picture
+    shared = db.size_shared_counts(rows)
 
     q = q.lower().strip()
     out = []
     for r in rows:
-        if q and q not in (r["name"] or "").lower() and q not in (r["vendor"] or "").lower():
+        if not _matches_plugin_fields(r, q, vendor, format, status, vendor_source, plugin_type, fl):
             continue
-        if vendor and (r["vendor"] or "") not in vendor:
+        tags = _matches_plugin_tags(r, tag, action_map, pics, cat_map, category)
+        if tags is None:
             continue
-        if format and r["format"] not in format:
-            continue
-        if status and r["status"] != status:
-            continue
-        if vendor_source and (r["vendor_source"] or "") != vendor_source:
-            continue
-        if plugin_type and (r["plugin_type"] or "") not in plugin_type:
-            continue
-        if fl == "marked" and not r["fl_detected"]:
-            continue
-        if fl == "unmarked" and r["fl_detected"]:
-            continue
-        if fl == "fl_cloud" and not r["fl_cloud"]:
-            continue
-        # Tag filters (Browse's tag chips): "x" keeps only plugins with tag x, "-x" drops them; all apply.
-        if tag and not all(_PLUGIN_TAGS[t.lstrip("-")](r, action_map, pics) != t.startswith("-")
-                           for t in tag if t.lstrip("-") in _PLUGIN_TAGS):
-            continue
-        tags = cat_map.get(r["id"], [])
-        # "" is the frontend's sentinel for the "(No category)" filter bucket
-        # (see initFilters() in app.js) — a plugin with zero tags (e.g. one
-        # orphaned by a deleted category, see db.py:delete_category_reference's
-        # ON DELETE CASCADE) matches it instead of matching nothing at all.
-        if category:
-            matches_blank = "" in category and not tags
-            if not matches_blank and not any(t[0] in category for t in tags):
-                continue
         d = _row_to_dict(r)
         d["categories"] = [{"name": n, "slug": sl, "source": s} for n, sl, s in tags]
         d["action_status"] = _action_status(action_map.get(r["id"]))
         # The picture's mtime: its URLs carry it, so they can be cached until it changes.
         d["image_stamp"] = pictures.picture_stamp(r["host_path"], pics)
         d["has_image"] = d["image_stamp"] is not None
+        d["size_shared_with"] = shared.get(db.disk_key(r), 1)   # >1: the Waves bundle's size, shared
         out.append(d)
     return _unified(out, rows, action_map) if unify else out
 
@@ -397,7 +468,7 @@ def _unified(out: list[dict], rows, action_map) -> list[dict]:
             "action_status": _action_status(action_map.get(m["id"])),
         } for m in members), key=lambda c: (dedup.label_order(c["label"]), c["bitness"] == 32, c["host_path"].lower()))
         d["newest_id"] = max(m["id"] for m in members)
-        d["group_size_bytes"] = sum(m["size_bytes"] or 0 for m in members)
+        d["group_size_bytes"] = db.unique_size(members)
         result.append(d)
     return result
 
@@ -414,15 +485,17 @@ def get_plugin(plugin_id: int):
     with db.connect(DB_PATH) as conn:
         row = db.get_plugin(conn, plugin_id)
         if row is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         cat_map = db.category_tags_by_plugin(conn)
         active = db.active_action_for_plugin(conn, plugin_id)
         host_issue = plugin_host.host_issue(row, db.quarantined_host_paths(conn))
         picture = pictures.picture_info(conn, row["host_path"])
+        size_shared_with = db.size_shared_counts(db.catalog_plugins(conn)).get(db.disk_key(row), 1)
         # Pictures found online waiting for the owner's choice (the sheet offers "Choose picture…").
         picture_candidates = conn.execute("SELECT COUNT(*) FROM picture_suggestions WHERE plugin_id=?",
                                           (plugin_id,)).fetchone()[0]
     d = _row_to_dict(row)
+    d["size_shared_with"] = size_shared_with
     d["picture_candidates"] = picture_candidates
     d["categories"] = [{"name": n, "slug": sl, "source": s} for n, sl, s in cat_map.get(plugin_id, [])]
     d["action_status"] = _action_status(dict(active) if active else None)
@@ -438,7 +511,7 @@ def get_plugin(plugin_id: int):
         with db.connect(DB_PATH) as conn:
             d["linked"] = [
                 {"id": r["id"], "name": r["name"], "format": r["format"], "host_path": r["host_path"], "bitness": r["bitness"]}
-                for r in db.all_plugins(conn) if r["link_group"] == d["link_group"] and r["id"] != plugin_id
+                for r in db.catalog_plugins(conn) if r["link_group"] == d["link_group"] and r["id"] != plugin_id
             ]
     return d
 
@@ -447,7 +520,7 @@ def _hostable_plugin(plugin_id: int) -> dict:
     with db.connect(DB_PATH) as conn:
         row = db.get_plugin(conn, plugin_id)
     if row is None:
-        raise HTTPException(404, "not found")
+        raise HTTPException(404, NOT_FOUND_MESSAGE)
     return _row_to_dict(row)
 
 
@@ -505,7 +578,7 @@ def _playback_settings() -> dict:
     Configuration applies to the next play without reopening (and is pushed
     to what plays now: settings_update -> plugin_host.apply_audio_settings)."""
     keys = ("audio_driver", "audio_output_device", "audio_sample_rate", "audio_block_size", "audio_safe_mode",
-            "audio_plugin_buffer")
+            "audio_priority")
     with db.connect(DB_PATH) as conn:
         v = {k: db.get_setting(conn, k, _SETTINGS_DEFAULTS[k]) for k in keys}
     return {
@@ -514,16 +587,28 @@ def _playback_settings() -> dict:
         "samplerate": int(v["audio_sample_rate"] or 48000),
         "blocksize": int(v["audio_block_size"] or 512),
         "safe": v["audio_safe_mode"] == "1",
-        "buffer": v["audio_plugin_buffer"] if v["audio_plugin_buffer"] in host_worker.PLUGIN_BUFFERS else "auto",
+        "buffer": "auto",
+        "priority": v["audio_priority"] if v["audio_priority"] in _SETTING_CHOICES["audio_priority"] else "high",
     }
 
 
+def _reserved_midi_ports(conn) -> list[str]:
+    bridge_port = db.get_setting(conn, "fl_launch_port", "VEXT")
+    bridge_active = fl_launch_api.reservation_active() or fl_launch.connection(conn)["connected"]
+    reserved = [virtual_midi_service.NAME] if virtual_midi_service.status()["owned"] else []
+    if bridge_active and bridge_port and bridge_port.casefold() not in {name.casefold() for name in reserved}:
+        reserved.append(bridge_port)
+    return reserved
+
+
 def _midi_settings() -> dict:
-    """{inputs: "*" | [ids] | [], channel: 0-16, block_pitchbend} for the open plugin's worker."""
+    """{inputs: "*" | [ids] | [], channel: 0-16, block_pitchbend, output} for the open plugin's worker."""
     with db.connect(DB_PATH) as conn:
         raw = db.get_setting(conn, "midi_inputs", _SETTINGS_DEFAULTS["midi_inputs"])
         channel = db.get_setting(conn, "midi_channel", _SETTINGS_DEFAULTS["midi_channel"])
         bend = db.get_setting(conn, "midi_block_pitchbend", _SETTINGS_DEFAULTS["midi_block_pitchbend"])
+        output = (db.get_setting(conn, "midi_output", _SETTINGS_DEFAULTS["midi_output"]) or "").strip()
+        reserved = _reserved_midi_ports(conn)
     if raw == "*":
         inputs = "*"
     else:
@@ -531,9 +616,11 @@ def _midi_settings() -> dict:
             inputs = [i for i in json.loads(raw or "[]") if isinstance(i, str)]
         except ValueError:
             inputs = []
-    owned = virtual_midi_service.status()["owned"]
+    if output and output.casefold() in {name.casefold() for name in reserved}:
+        output = ""
     return {"inputs": inputs, "channel": int(channel) if str(channel).isdigit() else 0,
-            "block_pitchbend": bend == "1", "reserved": ["VEXT"] if owned else []}
+            "block_pitchbend": bend == "1", "output": output, "reserved": reserved,
+            "reserved_outputs": list(reserved)}
 
 
 def _auto_balance() -> bool:
@@ -550,34 +637,66 @@ def _memory_limit_gb() -> int:
 
 
 # The toolbar's MIDI indicator: watches the selected inputs while no plugin has them.
-midi_watch = midi_monitor.MidiMonitor(_midi_settings, plugin_host.sessions_busy, plugin_host.open_midi_inputs)
+def _midi_busy():
+    from app import patcher_service
+    return patcher_service.active_engine() is not None or plugin_host.sessions_busy()
+
+
+midi_watch = midi_monitor.MidiMonitor(_midi_settings, _midi_busy, plugin_host.open_midi_inputs)
+def _fl_reservation_changed():
+    # Release existing readers before the controller attempts to claim its port.
+    midi_watch.release()
+    from app import patcher_service
+    engine = patcher_service.active_engine()
+    if engine:
+        with engine.lock:
+            engine._assign_midi(engine._graph, force=True)
+    else:
+        plugin_host.apply_midi_settings()
+    midi_watch.poke()
+
+
+fl_launch_api.configure_reservation(_fl_reservation_changed)
 plugin_host.configure(audio=_playback_settings, midi=_midi_settings, memory=_memory_limit_gb, auto_balance=_auto_balance,
                       midi_release=midi_watch.release, midi_tap=midi_watch.record_worker,
                       record_tap=playground_audio.on_record)
 
 
-@app.on_event("startup")
 def _start_midi_monitor():
-    state = virtual_midi_service.start()
-    if state["owned"] and state["state"] == "active":
-        try:
-            with db.connect(DB_PATH) as conn:
-                old = db.get_setting(conn, "fl_launch_port", "VEXT")
-                if old in ("Vext", "VEXT Bridge"):
-                    db.set_setting(conn, "fl_launch_port", "VEXT")
-        except Exception as exc:  # Port creation must not stop the application.
-            logbuf.add("backend", f"Could not update the MIDI output selection: {exc}", "warning")
+    # Reserve our loopback before the input watcher enumerates ports, so it
+    # cannot mistake VEXT's own output for a controller input.
+    try:
+        virtual_midi_service.start()
+    except Exception as exc:  # Keep the application usable if the service fails unexpectedly.
+        logbuf.add('backend', 'Could not start VEXT virtual MIDI: ' + str(exc)[:350], 'warning')
     midi_watch.start()
 
 
-@app.on_event("startup")
 def _start_plugin_watch():
     plugin_watch.start()
 
 
-@app.on_event("shutdown")
+def _start_catalog_refresh():
+    """One background catalog refresh after a scanner identity-rules upgrade (never blocks startup)."""
+    def work():
+        try:
+            scan_service.refresh_catalog_if_needed(log=lambda m: logbuf.add('backend', m))
+        except Exception as exc:  # noqa: BLE001 - retried at the next start; the version is not stored
+            logbuf.add('backend', 'Catalog refresh failed, will retry at the next start: ' + str(exc)[:300], 'warning')
+    threading.Thread(target=work, name='vext-catalog-refresh', daemon=True).start()
+
+
 def _stop_plugin_watch():
     plugin_watch.stop()
+
+
+def _start_waves_watch():
+    waves_watch.start()
+
+
+def _stop_waves_watch():
+    waves_watch.stop()
+
 
 
 @app.get("/api/plugin-watch")
@@ -587,14 +706,82 @@ def plugin_watch_status():
     return plugin_watch.status()
 
 
+_services_task = None
+_services_stopping = False
+_services_stop = None
+
+
+@app.on_event("startup")
+async def _schedule_services():
+    global _services_task, _services_stopping, _services_stop
+    _services_stopping = False
+    _services_stop = asyncio.Event()
+    _services_task = asyncio.create_task(_deferred_services())
+
+
+async def _deferred_services():
+    # Let the socket open and the first dashboard requests run before touching
+    # device drivers, walking plugin folders, hashing pictures or checking CLIs.
+    async def pause(seconds):
+        try:
+            await asyncio.wait_for(_services_stop.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    # A previous process may have died in the middle of changing FL Studio's
+    # plugin database. Restore its private journal before any service reads it.
+    try:
+        recovered = await asyncio.to_thread(file_txn.recover)
+        if recovered:
+            logging.getLogger('vext.startup').warning(
+                'Restored %s interrupted file change(s) from the private journal', recovered)
+    except Exception:
+        logging.getLogger('vext.startup').exception('Could not recover interrupted file changes')
+
+    if await pause(.15):
+        return
+    for job in (_check_runtime_startup, _start_midi_monitor):
+        if _services_stopping:
+            return
+        try:
+            await asyncio.to_thread(job)
+        except Exception:
+            logging.getLogger('vext.startup').exception('Optional startup service failed: %s', job.__name__)
+    if await pause(1.5):
+        return
+    for job in (_start_fl_index, _start_plugin_watch, _start_waves_watch, _startup_housekeeping,
+                _start_catalog_refresh):
+        if _services_stopping:
+            return
+        try:
+            await asyncio.to_thread(job)
+        except Exception:
+            logging.getLogger('vext.startup').exception('Optional startup service failed: %s', job.__name__)
+
+
 @app.on_event("shutdown")
-def _stop_midi_monitor():
+async def _stop_midi_monitor():
+    global _services_stopping
+    _services_stopping = True
+    if _services_stop is not None:
+        _services_stop.set()
+    if _services_task is not None:
+        # Finish any in-flight device open before closing it; never allow a
+        # delayed startup job to reopen MIDI after shutdown.
+        await _services_task
+    plugin_watch.stop()
+    waves_watch.stop()
     midi_watch.shutdown()
+    from app.hosting.midi_output import close_outputs
+    close_outputs()
     virtual_midi_service.stop()
 
 
 @app.on_event("shutdown")
 def _reset_playground_audio_at_shutdown():
+    from app import patcher_service
+    patcher_service.shutdown()
     # Best effort: a file a plugin worker still holds open stays until the next start (startup resets too).
     playground_audio.reset_session()
 
@@ -666,7 +853,8 @@ def host_open(plugin_id: int, body: HostOpenBody | None = None):
     if issue and issue["code"] == "not_licensed":
         plugin_host.forget_shell_names(p["host_path"])  # licensed since? the shell is listed again
     framed = bool(body and body.framed)
-    return _host_call(plugin_host.open_plugin, plugin_id, p["host_path"], p["format"], p["name"], framed)
+    result = _host_call(plugin_host.open_plugin, plugin_id, p["host_path"], p["format"], p["name"], framed)
+    return result
 
 
 class HostGainBody(BaseModel):
@@ -704,25 +892,36 @@ def host_source(plugin_id: int, body: HostSourceBody):
     return _host_call(plugin_host.set_source, plugin_id, kind, _playback_settings())
 
 
+def _host_play_mix(body) -> dict | None:
+    mix = None
+    if body.with_recording and not plugin_host.recording_sessions():
+        try:
+            mix = {"path": playground_audio.recording_for_play(), "source": 0.0 if body.mute_source else 1.0,
+                   "recording": 0.0 if body.mute_recording else 1.0}
+        except ValueError:
+            mix = None  # no recording (any more): the file alone
+    return mix
+
+
+def _host_play_source(body) -> tuple:
+    envelope, dry, source, mix = None, False, body.source, None
+    if body.which == "source":
+        source, envelope, _duration = playground_audio.source_for_play()
+        mix = _host_play_mix(body)
+    elif body.which == "recording":
+        source, dry = playground_audio.recording_for_play(), True
+    elif body.which is not None:
+        raise HTTPException(400, "which must be 'source' or 'recording'")
+    return source, envelope, dry, mix
+
+
 @app.post("/api/plugins/{plugin_id}/host/play")
 def host_play(plugin_id: int, body: HostPlayBody):
     """Plays a file through the plugin: `source` (a path), or the Audio tab's
     `which`: 'source' (its decoded copy, with its edits) or 'recording' (as
     recorded: no plugin, no gains). `loop`: [start_s, end_s]."""
-    envelope, dry, source, mix = None, False, body.source, None
     try:
-        if body.which == "source":
-            source, envelope, _duration = playground_audio.source_for_play()
-            if body.with_recording and not plugin_host.recording_sessions():
-                try:
-                    mix = {"path": playground_audio.recording_for_play(), "source": 0.0 if body.mute_source else 1.0,
-                           "recording": 0.0 if body.mute_recording else 1.0}
-                except ValueError:
-                    mix = None  # no recording (any more): the file alone
-        elif body.which == "recording":
-            source, dry = playground_audio.recording_for_play(), True
-        elif body.which is not None:
-            raise HTTPException(400, "which must be 'source' or 'recording'")
+        source, envelope, dry, mix = _host_play_source(body)
     except ValueError as e:
         raise HTTPException(409, str(e))
     if not source:
@@ -736,7 +935,10 @@ def host_play(plugin_id: int, body: HostPlayBody):
 @app.post("/api/plugins/{plugin_id}/host/mix")
 def host_mix(plugin_id: int, body: HostMixBody):
     """Mutes the file or its recording while both play into the plugin (the M buttons)."""
-    gain = lambda muted: None if muted is None else (0.0 if muted else 1.0)  # noqa: E731
+    def gain(muted):
+        if muted is None:
+            return None
+        return 0.0 if muted else 1.0
     return _host_call(plugin_host.set_mix, plugin_id, gain(body.mute_source), gain(body.mute_recording))
 
 
@@ -793,8 +995,10 @@ def pg_audio_state():
 @app.post("/api/playground/audio/open")
 def pg_audio_open(body: AudioOpenBody):
     """Decodes an audio file (any format FFmpeg reads); replaces the one loaded."""
-    _stop_audio_tab_playback()
-    return _audio_call(playground_audio.open_file, body.path)
+    from app import patcher_service
+    with patcher_service._lock:
+        _stop_audio_tab_playback()
+        return _audio_call(playground_audio.open_file, body.path)
 
 
 @app.post("/api/playground/audio/upload")
@@ -802,15 +1006,25 @@ async def pg_audio_upload(request: Request, name: str = Query("audio")):
     """The raw bytes of a file dropped on the page without the desktop app
     (a browser tab gets no path), then decoded like open."""
     target = playground_audio.upload_target(name)
-    with open(target, "wb") as f:
+    f = await asyncio.to_thread(open, target, "wb")
+    try:
         async for chunk in request.stream():
-            f.write(chunk)
-    _stop_audio_tab_playback()
-    return _audio_call(playground_audio.open_file, str(target), os.path.basename(name or "audio"))
+            await asyncio.to_thread(f.write, chunk)
+    finally:
+        await asyncio.to_thread(f.close)
+    from app import patcher_service
+    with patcher_service._lock:
+        _stop_audio_tab_playback()
+        return _audio_call(playground_audio.open_file, str(target), os.path.basename(name or "audio"))
 
 
 def _stop_audio_tab_playback() -> None:
     """A new file replaces the decoded copy: whatever plays from the Audio tab stops first."""
+    from app import patcher_service
+    with patcher_service._lock:
+        engine = patcher_service.active_engine()
+        if engine and (engine.source == 'audio' or engine.player.recorder.want):
+            engine.stop(restart=True)
     state = playground_audio.state()
     paths = {p.lower() for p in (state.get("source_path"), (state.get("recording") or {}).get("path")) if p}
     for pid in list(plugin_host._sessions):
@@ -825,8 +1039,10 @@ def _stop_audio_tab_playback() -> None:
 
 @app.delete("/api/playground/audio")
 def pg_audio_unload():
-    _stop_audio_tab_playback()
-    return playground_audio.unload()
+    from app import patcher_service
+    with patcher_service._lock:
+        _stop_audio_tab_playback()
+        return playground_audio.unload()
 
 
 @app.get("/api/playground/audio/peaks")
@@ -861,7 +1077,7 @@ async def analysis_stream(ws: WebSocket, token: str = ""):
     async def watch():  # notices the client leaving even while nothing is sent to it
         try:
             while (await ws.receive())["type"] != "websocket.disconnect":
-                pass
+                pass  # Drain client messages until the disconnect notification arrives.
         except Exception:  # noqa: BLE001
             pass
 
@@ -870,15 +1086,7 @@ async def analysis_stream(ws: WebSocket, token: str = ""):
         last, last_at, cursor = None, 0.0, (None, None, 0)  # cursor: (ring, gen, next frame)
         while not watcher.done():
             picked = analysis_tap.pick()
-            reader = picked[0]
-            if reader is not None:
-                ring, gen, end = cursor
-                if ring is not reader:  # another producer: its newest frames, not where the last one was
-                    gen, end = None, 0
-                got = reader.read(gen, end, ANALYSIS_FRAMES, newest=True)
-                cursor = (reader, got[0], got[4])
-                if len(got[6]):
-                    await ws.send_bytes(analysis_tap.pack_frame(*got))
+            cursor = await _send_analysis_frames(ws, picked[0], cursor)
             status = analysis_tap.status(picked)
             now = time.monotonic()
             if status != last or now - last_at >= 1.0:
@@ -918,24 +1126,30 @@ def pg_browser_record(body: BrowserRecordBody):
         done = browser_record.stop()
     except browser_record.RecordError as e:
         raise HTTPException(409, str(e))
-    _stop_audio_tab_playback()
-    audio = _audio_call(playground_audio.open_file, done["path"], done["name"])
+    from app import patcher_service
+    with patcher_service._lock:
+        _stop_audio_tab_playback()
+        audio = _audio_call(playground_audio.open_file, done["path"], done["name"])
     return {**done["status"], "audio": audio}
 
 
 @app.post("/api/playground/audio/edit")
 def pg_audio_edit(body: AudioEditBody):
     """Fade in / Fade out / Normalize, non-destructive (the open plugin hears it at once)."""
-    out = _audio_call(playground_audio.edit, body.op, body.start_s, body.end_s, body.length_s)
-    _push_envelope()
-    return out
+    from app import patcher_service
+    with patcher_service._lock:
+        out = _audio_call(playground_audio.edit, body.op, body.start_s, body.end_s, body.length_s)
+        _push_envelope()
+        return out
 
 
 @app.post("/api/playground/audio/undo")
 def pg_audio_undo():
-    out = _audio_call(playground_audio.undo)
-    _push_envelope()
-    return out
+    from app import patcher_service
+    with patcher_service._lock:
+        out = _audio_call(playground_audio.undo)
+        _push_envelope()
+        return out
 
 
 def _push_envelope() -> None:
@@ -943,30 +1157,48 @@ def _push_envelope() -> None:
         path, edits, _duration = playground_audio.source_for_play()
     except ValueError:
         return
+    from app import patcher_service
+    with patcher_service._lock:
+        engine = patcher_service.active_engine()
+        if (engine and engine.source == 'audio' and engine.player._mode == 'file'
+                and os.path.normcase(engine.player._source or '') == os.path.normcase(path)):
+            engine.player.set_envelope(edits)
     plugin_host.set_envelope(path, edits)
 
 
 @app.delete("/api/playground/audio/recording")
 def pg_audio_clear_recording():
-    plugin_host.stop_dry()  # its file can't be deleted while it plays
-    return _audio_call(playground_audio.clear_recording, plugin_host.recording_sessions())
+    from app import patcher_service
+    with patcher_service._lock:
+        engine = patcher_service.active_engine()
+        if engine and engine.player.recorder.want:
+            raise HTTPException(409, 'Stop recording before deleting it')
+        if engine and engine.source == 'audio':
+            engine.stop(restart=True)
+        plugin_host.stop_dry()  # its file can't be deleted while it plays
+        return _audio_call(playground_audio.clear_recording, plugin_host.recording_sessions())
 
 
 @app.post("/api/playground/audio/recording/save")
 def pg_audio_save_recording(body: AudioSaveBody | None = None):
     """Saves the recording as a WAV (32-bit float, the stream's rate): to the
     path chosen in the save dialog, or to Music/VEXT."""
-    name = ""
-    for pid in list(plugin_host._sessions):
-        st = plugin_host.state(pid)
-        if st["state"] == "open":
-            name = st.get("plugin_name") or ""
-    try:
-        path = playground_audio.save_recording(body.path if body else None, name)
-    except ValueError as e:
-        raise HTTPException(409, str(e))
-    except OSError as e:
-        raise HTTPException(409, f"Couldn't save the recording: {e.strerror or e}")
+    from app import patcher_service
+    with patcher_service._lock:
+        engine = patcher_service.active_engine()
+        if (engine and engine.player.recorder.want) or plugin_host.recording_sessions():
+            raise HTTPException(409, 'Stop recording before saving it')
+        name = ""
+        for pid in list(plugin_host._sessions):
+            st = plugin_host.state(pid)
+            if st["state"] == "open":
+                name = st.get("plugin_name") or ""
+        try:
+            path = playground_audio.save_recording(body.path if body else None, name)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        except OSError as e:
+            raise HTTPException(409, f"Couldn't save the recording: {e.strerror or e}")
     return {"ok": True, "path": path}
 
 
@@ -995,12 +1227,8 @@ async def pg_audio_save_picture(request: Request, path: str | None = None, name:
     return {"ok": True, "path": str(target)}
 
 
-def _wav_response(request: Request, path) -> Response:
-    """A WAV the page's <audio> plays, with Range requests (206): without them the
-    browser can't seek it, so playing from the selection or the playhead started at 0.
-    (This Starlette's FileResponse ignores Range.)"""
-    size = os.path.getsize(path)
-    rng = (request.headers.get("range") or "").strip()
+def _wav_range(range_header, size) -> tuple[str, int, int, bool]:
+    rng = (range_header or "").strip()
     start, end = 0, size - 1
     if rng.startswith("bytes=") and "," not in rng:
         a, _, b = rng[6:].partition("-")
@@ -1013,9 +1241,21 @@ def _wav_response(request: Request, path) -> Response:
         except ValueError:
             rng = ""
         if start > end or start >= size:
-            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            return rng, start, end, True
     else:
         rng = ""
+
+    return rng, start, end, False
+
+
+def _wav_response(request: Request, path) -> Response:
+    """A WAV the page's <audio> plays, with Range requests (206): without them the
+    browser can't seek it, so playing from the selection or the playhead started at 0.
+    (This Starlette's FileResponse ignores Range.)"""
+    size = os.path.getsize(path)
+    rng, start, end, invalid = _wav_range(request.headers.get('range'), size)
+    if invalid:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
 
     def chunks():
         # Opened for each chunk, never held between them: an <audio> leaves its request
@@ -1067,6 +1307,63 @@ class SignalBody(BaseModel):
     patch: object = None  # the Signal tab's patch (signal_gen.clean_patch: any other value is a 409)
 
 
+class SignalLiveBody(BaseModel):
+    patch: object = None
+    on: bool | None = None
+    plugin_id: int | None = None
+
+
+@app.get('/api/playground/signal/live')
+def pg_signal_live_status(preview: bool = False):
+    from app import patcher_service
+    engine = patcher_service.active_engine()
+    if engine:
+        info = engine.status()
+        return {'on': info['playing'] and info['source'] == 'signal', 'rate': int((engine.player.stream_info or {}).get('rate') or 48000),
+                'through': 'Patcher', 'plugin_id': None, 'seconds': info['position_s'], 'error': info['error']}
+    from app import signal_live
+    return signal_live.status(preview=preview)
+
+
+def _patcher_signal_live(engine, body):
+    try:
+        if body.on is False:
+            engine.stop()
+            if engine.settings:
+                threading.Thread(target=engine._start_monitor, daemon=True).start()
+        elif body.on is not None or engine.player._mode == 'signal':
+            if engine.required_loading():
+                raise RuntimeError('Wait for patch plugins to load')
+            if engine.player._mode != 'signal':
+                engine.adapter.set_transport(position=0)
+            engine.source = 'signal'
+            engine.player.signal(body.patch, _playback_settings())
+            engine.broadcast_transport()
+        return pg_signal_live_status()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post('/api/playground/signal/live')
+def pg_signal_live(body: SignalLiveBody):
+    from app import patcher_service
+    engine = patcher_service.active_engine()
+    if engine:
+        return _patcher_signal_live(engine, body)
+    from app import signal_live
+    try:
+        return signal_live.control(body.patch, body.on, body.plugin_id, _playback_settings())
+    except (OSError, ValueError, RuntimeError, plugin_host.HostError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.on_event("shutdown")
+def _stop_signal_live():
+    from app import browser_direct, signal_live
+    browser_direct.close()
+    signal_live.close()
+
+
 @app.post("/api/playground/signal")
 def pg_signal_render(body: SignalBody):
     """Renders the patch to a WAV and opens it as the Audio tab's file, so the plugin, Record and
@@ -1078,8 +1375,10 @@ def pg_signal_render(body: SignalBody):
         path = signal_gen.save(clean, audio, info["rate"])
     except ValueError as e:
         raise HTTPException(409, str(e))
-    _stop_audio_tab_playback()
-    state = _audio_call(playground_audio.open_file, str(path), f"Signal – {info['summary']}.wav")
+    from app import patcher_service
+    with patcher_service._lock:
+        _stop_audio_tab_playback()
+        state = _audio_call(playground_audio.open_file, str(path), f"Signal – {info['summary']}.wav")
     return {"audio": state, "preview": signal_gen.preview(audio, info["rate"]), "info": info}
 
 
@@ -1107,6 +1406,20 @@ def host_seek(plugin_id: int, body: HostSeekBody):
 @app.post("/api/plugins/{plugin_id}/host/stop")
 def host_stop(plugin_id: int):
     return _host_call(plugin_host.stop, plugin_id)
+
+
+class HostTempoBody(BaseModel):
+    bpm: float  # the host tempo (BPM), clamped to 20..300
+
+
+@app.post("/api/plugins/{plugin_id}/host/tempo")
+def host_tempo(plugin_id: int, body: HostTempoBody):
+    """The host tempo (BPM) the plugin is given. Kept for the plugin (also after it closes); sent to it now when it
+    is open. Answers the clamped value."""
+    from app.hosting import tempo_hint
+    if tempo_hint.clamp_bpm(body.bpm) is None:
+        raise HTTPException(422, "bpm must be a finite number")
+    return {"ok": True, "bpm": _host_call(plugin_host.set_tempo, plugin_id, body.bpm)}
 
 
 @app.post("/api/plugins/{plugin_id}/host/bypass")
@@ -1141,11 +1454,6 @@ class HostSoundBody(BaseModel):
     on: bool = True
 
 
-@app.post("/api/plugins/{plugin_id}/host/audition")
-def host_audition(plugin_id: int, body: HostSoundBody):
-    return _host_call(plugin_host.set_audition, plugin_id, body.on)
-
-
 @app.post("/api/plugins/{plugin_id}/host/sound")
 def host_sound(plugin_id: int, body: HostSoundBody):
     """An instrument's sound on (with the current audio settings) or off."""
@@ -1160,11 +1468,27 @@ def host_capture(plugin_id: int, body: HostCaptureBody | None = None):
     if target not in plugin_host.CAPTURE_TARGETS:
         raise HTTPException(400, "target must be 'picture', 'file' or 'clipboard'")
     p = _hostable_plugin(plugin_id)
-    path = _host_call(plugin_host.capture, plugin_id, p["host_path"], p["name"] or "", target)
-    if target == "picture":
-        with db.connect(DB_PATH) as conn:
-            pictures.record_source(conn, p["host_path"], "capture")
-    return {"ok": True, "path": path} if path else {"ok": True}
+    if target != "picture":
+        path = _host_call(plugin_host.capture, plugin_id, p["host_path"], p["name"] or "", target)
+        return {"ok": True, "path": path} if path else {"ok": True}
+    # The capture lands in a temp file; set_picture backs the old picture up, swaps it in and records it
+    # as the owner's own (owner_set 1).
+    tmp_dir = PROJECT_ROOT / "cache" / "pictures" / "capture-tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp = str(tmp_dir / f"{Path(plugin_host.image_path(p['host_path'])).stem}.{os.getpid()}.png")
+    try:
+        _host_call(plugin_host.capture, plugin_id, p["host_path"], p["name"] or "", target, tmp)
+        try:
+            with db.connect(DB_PATH) as conn:
+                pictures.set_picture(conn, p["host_path"], tmp, source="capture", owner_set=1, reason="capture")
+        except OSError as e:
+            raise HTTPException(500, f"Couldn't save the picture (the old one was kept): {e}") from None
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return {"ok": True, "path": plugin_host.image_path(p["host_path"])}
 
 
 @app.delete("/api/plugins/{plugin_id}/host")
@@ -1190,14 +1514,69 @@ def plugin_image(plugin_id: int, variant: str = "", t: str = ""):
         raise HTTPException(400, f"unknown image variant: {variant}")
     headers = {"Cache-Control": "private, max-age=31536000, immutable"} if t else None
     if variant:
-        return FileResponse(pictures.variant_path(path, variant), media_type="image/jpeg", headers=headers)
-    return FileResponse(path, media_type="image/png", headers=headers)
+        return FileResponse(pictures.variant_path(path, variant), media_type=JPEG_MEDIA_TYPE, headers=headers)
+    return FileResponse(path, media_type=PNG_MEDIA_TYPE, headers=headers)
 
 
 @app.delete("/api/plugins/{plugin_id}/image")
 def plugin_image_delete(plugin_id: int):
-    pictures.delete_with_variants(plugin_host.image_path(_hostable_plugin(plugin_id)["host_path"]))
+    """Removes the plugin's picture; it is backed up first (Undo puts it back). A failed backup
+    removes nothing."""
+    host_path = _hostable_plugin(plugin_id)["host_path"]
+    try:
+        with db.connect(DB_PATH) as conn:
+            pictures.remove_picture(conn, host_path, "delete")
+    except OSError as e:
+        raise HTTPException(500, f"Couldn't back the picture up, so it was not removed: {e}") from None
     return {"ok": True}
+
+
+class PictureUndoBody(BaseModel):
+    history_id: int | None = None
+
+
+@app.post("/api/pictures/{plugin_id}/undo")
+@app.post("/api/plugins/{plugin_id}/picture/undo")
+def plugin_picture_undo(plugin_id: int, body: PictureUndoBody | None = None):
+    """Puts back the picture the last change replaced or removed: {stamp, source, provenance, history}."""
+    host_path = _hostable_plugin(plugin_id)["host_path"]
+    try:
+        with db.connect(DB_PATH) as conn:
+            return pictures.undo_picture(conn, host_path, body.history_id if body else None)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from None
+    except OSError as e:
+        raise HTTPException(500, f"Couldn't put the picture back: {e}") from None
+
+
+@app.get("/api/plugins/{plugin_id}/picture/history")
+def plugin_picture_history(plugin_id: int):
+    """The pictures this plugin's picture replaced, newest first: {items: [...], count}."""
+    host_path = _hostable_plugin(plugin_id)["host_path"]
+    with db.connect(DB_PATH) as conn:
+        items = pictures.picture_history(conn, host_path)
+    return {"items": items, "count": len(items)}
+
+
+@app.get("/api/pictures/{plugin_id}/history")
+def picture_history(plugin_id: int):
+    return plugin_picture_history(plugin_id)["items"]
+
+
+@app.get("/api/pictures/history/{history_id}/image")
+def picture_history_image(history_id: int, variant: str = ""):
+    if variant and variant not in pictures.VARIANTS:
+        raise HTTPException(400, f"unknown image variant: {variant}")
+    with db.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT file FROM picture_history WHERE id=?", (history_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "picture backup not found")
+    path = (pictures.PROJECT_ROOT / row[0]).resolve()
+    if not path.is_relative_to(pictures.BACKUPS_DIR.resolve()) or not path.is_file():
+        raise HTTPException(404, "picture backup not found")
+    if variant:
+        return FileResponse(pictures.variant_path(str(path), variant), media_type=JPEG_MEDIA_TYPE)
+    return FileResponse(str(path), media_type=PNG_MEDIA_TYPE)
 
 
 # ---------- Playground ----------
@@ -1229,7 +1608,7 @@ def playground_plugins():
     it opened (or passed a check) since its file last changed; false = not
     tried yet."""
     with db.connect(DB_PATH) as conn:
-        rows = _hostable_rows(db.all_plugins(conn), db.quarantined_host_paths(conn))
+        rows = _hostable_rows(db.catalog_plugins(conn), db.quarantined_host_paths(conn))
         cat_map = db.category_tags_by_plugin(conn)
     captures = plugin_host.picture_results()
     out = [{**_playground_item(r, cat_map), "verified": plugin_host.verified(r["host_path"]),
@@ -1246,7 +1625,7 @@ def playground_unavailable():
     `retry`: opening it anyway is allowed; `at`: found by a load attempt or
     check at that time)."""
     with db.connect(DB_PATH) as conn:
-        pairs = _host_issues(db.all_plugins(conn), db.quarantined_host_paths(conn))
+        pairs = _host_issues(db.catalog_plugins(conn), db.quarantined_host_paths(conn))
         cat_map = db.category_tags_by_plugin(conn)
     out = [{**_playground_item(r, cat_map), "host_issue": issue} for r, issue in pairs if issue is not None]
     out.sort(key=lambda p: ((p["name"] or "").lower(), p["id"]))
@@ -1268,7 +1647,7 @@ def playground_check(body: PlaygroundCheckBody | None = None):
     should be opened once by hand. Poll GET for progress."""
     body = body or PlaygroundCheckBody()
     with db.connect(DB_PATH) as conn:
-        rows = _hostable_rows(db.all_plugins(conn), db.quarantined_host_paths(conn))
+        rows = _hostable_rows(db.catalog_plugins(conn), db.quarantined_host_paths(conn))
     if body.ids:
         wanted = set(body.ids)
         rows = [r for r in rows if r["id"] in wanted]
@@ -1292,16 +1671,15 @@ def playground_check_cancel():
 
 class PicturesCaptureBody(BaseModel):
     ids: list[int] | None = None  # just these plugins (default: every plugin the Playground lists)
-    # Set only by the Picture page's explicit bulk-capture confirmation.
-    include_native: bool = False
     # True: only plugins without a picture, skipping ones whose last automatic capture failed
     # (unless their ids are given). False: every one of them again, replacing their pictures.
     only_missing: bool = True
-
-
-def _picture_saved(row) -> None:
-    with db.connect(DB_PATH) as conn:
-        pictures.record_source(conn, row["host_path"], "auto-capture")
+    # True: plugins that already have a picture are captured again (a failed capture keeps the old one).
+    # A picture the owner set is replaced only when its plugin is named in `ids` or `include_manual` is true.
+    replace: bool = False
+    include_manual: bool = False
+    # One capture serves the Mono / Stereo / Mono-Stereo components of a Waves plugin.
+    share_layouts: bool = True
 
 
 class PictureLink(BaseModel):
@@ -1317,7 +1695,7 @@ def plugin_picture_link(plugin_id: int, body: PictureLink):
 
     with db.connect(DB_PATH) as conn:
         if db.get_plugin(conn, plugin_id) is None:
-            raise HTTPException(404, "plugin not found")
+            raise HTTPException(404, PLUGIN_NOT_FOUND_MESSAGE)
         try:
             return pictures.add_link_candidate(conn, plugin_id, body.url, page_url=body.page_url,
                                                note="From the image search" if body.page_url else "Your link")
@@ -1377,37 +1755,48 @@ def pictures_search_thumb(u: str):
         data = pictures.search_thumbnail(u)
     except pictures.FetchRefused as e:
         raise HTTPException(404, str(e)) from None
-    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    return Response(content=data, media_type=JPEG_MEDIA_TYPE, headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.post("/api/pictures/capture")
 def pictures_capture(body: PicturesCaptureBody | None = None):
-    """Starts capturing plugin pictures in the background (or returns the job
-    that runs): each plugin opens off screen in its own worker, its editor is
-    saved once it has drawn itself, then it closes; a VST3 bundle's own snapshot
-    is used instead when it ships one. A few at a time (plugin_host.PICTURE_JOBS). Poll GET."""
+    """Starts capturing plugin pictures in the background, or adds the plugins to the job that runs
+    (a plugin already in it is not queued twice): each plugin opens off screen in its own worker, its
+    editor is saved once it has drawn itself and replaces the plugin's picture only when that worked,
+    then it closes; a VST3 bundle's own snapshot is used instead when it ships one. A few at a time
+    (plugin_host.PICTURE_JOBS). Poll GET. 409 while the job is being stopped."""
     body = body or PicturesCaptureBody()
     with db.connect(DB_PATH) as conn:
-        rows = _hostable_rows(db.all_plugins(conn), db.quarantined_host_paths(conn))
-    if body.ids:
-        wanted = set(body.ids)
-        rows = [r for r in rows if r["id"] in wanted]
-    if body.only_missing:
-        index = pictures.picture_index()
-        results = plugin_host.picture_results()
-        rows = [r for r in rows if not pictures.has_picture(r["host_path"], index)]
-        if not body.ids:  # asked for by id: tried again even if it failed before
-            rows = [r for r in rows if (plugin_host.picture_capture_result(r["host_path"], results) or {"ok": True})["ok"]]
+        rows = _hostable_rows(db.catalog_plugins(conn), db.quarantined_host_paths(conn))
+        if body.ids:
+            wanted = set(body.ids)
+            rows = [r for r in rows if r["id"] in wanted]
+        if body.only_missing and not body.replace:
+            index = pictures.picture_index()
+            results = plugin_host.picture_results()
+            rows = [r for r in rows if not pictures.has_picture(r["host_path"], index)]
+            if not body.ids:  # asked for by id: tried again even if it failed before
+                rows = [r for r in rows if (plugin_host.picture_capture_result(r["host_path"], results) or {"ok": True})["ok"]]
+        elif body.replace and not body.include_manual:
+            # A picture the owner chose is replaced only on an explicit request for that plugin.
+            named = set(body.ids or [])
+            rows = [r for r in rows if r["id"] in named
+                    or not (pictures.picture_info(conn, r["host_path"]) or {}).get("owner_set")]
     rows.sort(key=lambda r: ((r["name"] or "").lower(), r["id"]))
-    return plugin_host.pictures_start(rows, label=lambda r: r["name"] or os.path.basename(r["host_path"]),
-                                      include_native=body.include_native,
-                                      on_saved=_picture_saved)
+    try:
+        return plugin_host.pictures_start(rows, label=lambda r: r["name"] or os.path.basename(r["host_path"]),
+                                          replace=body.replace,
+                                          share_layouts=body.share_layouts)
+    except plugin_host.PicturesBusy as e:
+        raise HTTPException(409, str(e)) from None
 
 
 @app.get("/api/pictures/capture")
 def pictures_capture_status():
-    """{running, total, done, ok, failed, current, started_at, finished_at, cancelled,
-    results: [{id, name, ok, reason}]} (the current or last job, newest last)."""
+    """{running, total, done, ok, failed, skipped, current, started_at, finished_at, cancelled,
+    results: [{id, name, ok, reason}] (newest last), id ('c4'), verb ('capture' | 'recapture'),
+    options: {replace, share_layouts}, items: [{id, name, state, error}]}
+    for the current or last job; item state: queued | running | done | failed | skipped."""
     return plugin_host.pictures_status()
 
 
@@ -1454,33 +1843,47 @@ def audio_test():
     return audio_setup.test(_playback_settings())
 
 
+@app.post("/api/audio/panel")
+def audio_panel():
+    """Shows the saved ASIO device's own driver control panel; blocks until
+    the user closes it (modal or external). Persists the active buffer size and
+    reconfigures live streams at once."""
+    result = audio_setup.control_panel(_playback_settings())
+    if result.get("ok"):
+        buf = result.get("buffer_size")
+        if isinstance(buf, int) and 16 <= buf <= 8192:
+            with db.connect(DB_PATH) as conn:
+                db.set_setting(conn, "audio_block_size", str(buf))
+        threading.Thread(target=plugin_host.apply_audio_settings, daemon=True).start()
+    return result
+
+
 @app.get("/api/midi/loopback")
 def midi_loopback_status():
-    from app import fl_launch, midi_loopback
-    with db.connect(DB_PATH) as conn:
-        port = db.get_setting(conn, "fl_launch_port", "VEXT")
-        result = midi_loopback.inspect(port)
-        result["managed"] = virtual_midi_service.status()
-        result["fl_connection"] = fl_launch.connection(conn)
-    return result
+    return {"enabled": False, "message": "Use a connected MIDI input for Playground instruments."}
 
 
 @app.get("/api/midi/devices")
 def midi_devices():
-    """MIDI inputs connected now ([{id, name}]) and, while a plugin is open,
-    which of them its worker opened: {inputs, open, failed: [{id, error}] | null}."""
-    from app.hosting import midi
+    """MIDI inputs and outputs connected now ([{id, name}]) and, while a plugin is open,
+    which inputs its worker opened: {inputs, outputs, open, failed, settings, reserved_inputs, reserved_outputs}."""
+    from app.hosting import midi, midi_output
 
     try:
         inputs = [{"id": d["id"], "name": d["name"]} for d in midi.list_inputs()]
     except OSError as e:
         raise HTTPException(409, f"Couldn't list the MIDI inputs: {e}")
+    try:
+        outputs = [{"id": name, "name": name} for name in midi_output.list_outputs()]
+    except OSError as e:
+        raise HTTPException(409, f"Couldn't list the MIDI outputs: {e}")
     opened = plugin_host.open_midi_inputs()
-    with db.connect(DB_PATH) as conn:
-        reserved = db.get_setting(conn, "fl_launch_port", "VEXT")
-    return {"inputs": inputs, "open": opened["open"] if opened else None,
-            "failed": opened["failed"] if opened else None, "settings": _midi_settings(), "reserved": reserved,
-            "reserved_inputs": list(dict.fromkeys([reserved, *_midi_settings()["reserved"]]))}
+    settings = _midi_settings()
+    return {"inputs": inputs, "outputs": outputs,
+            "open": opened["open"] if opened else None,
+            "failed": opened["failed"] if opened else None, "settings": settings,
+            "reserved_inputs": settings["reserved"],
+            "reserved_outputs": settings["reserved_outputs"]}
 
 
 class FlCloudBody(BaseModel):
@@ -1495,7 +1898,7 @@ def set_fl_cloud(plugin_id: int, body: FlCloudBody):
     action is pending/unresolved on it."""
     with db.connect(DB_PATH) as conn:
         if db.get_plugin(conn, plugin_id) is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         if body.enabled and db.active_action_for_plugin(conn, plugin_id) is not None:
             raise HTTPException(409, "This plugin has a pending or unresolved action (check Actions/Quarantine) — resolve it first.")
         db.set_fl_cloud(conn, plugin_id, body.enabled)
@@ -1505,7 +1908,7 @@ def set_fl_cloud(plugin_id: int, body: FlCloudBody):
 @app.get("/api/fl-cloud")
 def fl_cloud_list():
     with db.connect(DB_PATH) as conn:
-        rows = [r for r in db.all_plugins(conn) if r["fl_cloud"]]
+        rows = [r for r in db.catalog_plugins(conn) if r["fl_cloud"]]
     return [_row_to_dict(r) for r in rows]
 
 
@@ -1521,12 +1924,12 @@ def ignore_plugin(plugin_id: int):
     with db.connect(DB_PATH) as conn:
         row = db.get_plugin(conn, plugin_id)
         if row is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         active = db.active_action_for_plugin(conn, plugin_id)
         if active is not None:
             raise HTTPException(409, "This plugin has a pending or unresolved action (check Actions/Quarantine) — resolve it before ignoring.")
         db.add_ignored_plugin_path(conn, row["host_path"], row["name"])
-        conn.execute("DELETE FROM plugins WHERE id=?", (plugin_id,))
+        conn.execute(DELETE_PLUGIN_SQL, (plugin_id,))
     return {"ok": True}
 
 
@@ -1559,7 +1962,7 @@ def run_plugin_research(plugin_id: int, agent: str = "codex"):
     with db.connect(DB_PATH) as conn:
         row = db.get_plugin(conn, plugin_id)
         if row is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         cfg = _agent_config(conn, agent)
         template = db.get_setting(conn, "codex_prompt", "") or None
     try:
@@ -1608,7 +2011,7 @@ def apply_plugin_research(plugin_id: int, body: ResearchApply):
         raise HTTPException(400, "vendor_status must be one of: active, deprecated, down")
     with db.connect(DB_PATH) as conn:
         if db.get_plugin(conn, plugin_id) is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         fields = {
             k: v for k, v in {
                 "vendor": body.vendor, "plugin_type": body.plugin_type,
@@ -1622,17 +2025,7 @@ def apply_plugin_research(plugin_id: int, body: ResearchApply):
                 raise HTTPException(400, str(e)) from None
         if body.categories:
             db.set_plugin_categories_manual(conn, plugin_id, body.categories)
-        vendor_name = body.vendor
-        if vendor_name and (body.vendor_url or body.vendor_status or body.vendor_status_note):
-            # The vendor is one entity shared by all its plugins: research on one
-            # plugin updates the vendor row, and every plugin of that vendor follows.
-            existing = db.get_vendor_info(conn, vendor_name) or {}
-            db.upsert_vendor_reference(
-                conn, vendor_name,
-                body.vendor_url or existing.get("url"),
-                body.vendor_status or existing.get("status"),
-                body.vendor_status_note or existing.get("status_note"),
-            )
+        _apply_researched_vendor(conn, body)
         if body.secondary_vendors is not None:
             try:
                 db.set_secondary_vendors(conn, plugin_id, body.secondary_vendors, source="research")
@@ -1677,7 +2070,7 @@ def link_plugin(plugin_id: int, body: LinkBody):
         raise HTTPException(400, "cannot link a plugin to itself")
     with db.connect(DB_PATH) as conn:
         if db.get_plugin(conn, plugin_id) is None or db.get_plugin(conn, body.other_id) is None:
-            raise HTTPException(404, "plugin not found")
+            raise HTTPException(404, PLUGIN_NOT_FOUND_MESSAGE)
         gid = db.link_plugins(conn, plugin_id, body.other_id)
     return {"ok": True, "link_group": gid}
 
@@ -1686,7 +2079,7 @@ def link_plugin(plugin_id: int, body: LinkBody):
 def unlink_plugin(plugin_id: int):
     with db.connect(DB_PATH) as conn:
         if db.get_plugin(conn, plugin_id) is None:
-            raise HTTPException(404, "plugin not found")
+            raise HTTPException(404, PLUGIN_NOT_FOUND_MESSAGE)
         db.unlink_plugin(conn, plugin_id)
     return {"ok": True}
 
@@ -1718,7 +2111,7 @@ def edit_plugin(plugin_id: int, body: PluginEdit):
             fields[link] = _clean_store_url(fields[link])
     with db.connect(DB_PATH) as conn:
         if db.get_plugin(conn, plugin_id) is None:
-            raise HTTPException(404, "plugin not found")
+            raise HTTPException(404, PLUGIN_NOT_FOUND_MESSAGE)
         try:
             db.update_plugin_manual(conn, plugin_id, fields)
         except ValueError as e:  # a plugin type that isn't one of the fixed ones
@@ -1747,7 +2140,7 @@ class CategoriesEdit(BaseModel):
 def edit_plugin_categories(plugin_id: int, body: CategoriesEdit):
     with db.connect(DB_PATH) as conn:
         if db.get_plugin(conn, plugin_id) is None:
-            raise HTTPException(404, "plugin not found")
+            raise HTTPException(404, PLUGIN_NOT_FOUND_MESSAGE)
         db.set_plugin_categories_manual(conn, plugin_id, body.slugs)
     return {"ok": True}
 
@@ -1924,10 +2317,8 @@ def list_reference_types():
 @app.get("/api/types")
 def list_types():
     with db.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT plugin_type, COUNT(*) FROM plugins WHERE plugin_type IS NOT NULL AND plugin_type != '' GROUP BY plugin_type ORDER BY plugin_type"
-        ).fetchall()
-    return [{"type": r[0], "count": r[1]} for r in rows]
+        counts = Counter(r['plugin_type'] for r in db.catalog_plugins(conn) if r['plugin_type'])
+    return [{"type": name, "count": counts[name]} for name in sorted(counts)]
 
 
 @app.get("/api/vendors")
@@ -1938,11 +2329,9 @@ def list_vendors():
     db.py:delete_vendor_reference) naturally falls out of the named list and
     into the blank bucket below instead of lingering as a stale option."""
     with db.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT vendor, COUNT(*) FROM plugins WHERE vendor IS NOT NULL AND vendor != '' GROUP BY vendor ORDER BY vendor"
-        ).fetchall()
-        missing = conn.execute("SELECT COUNT(*) FROM plugins WHERE vendor IS NULL OR vendor = ''").fetchone()[0]
-    out = [{"vendor": r[0], "count": r[1]} for r in rows]
+        counts = Counter(r['vendor'] or '' for r in db.catalog_plugins(conn))
+        missing = counts.pop('', 0)
+    out = [{"vendor": name, "count": counts[name]} for name in sorted(counts)]
     if missing:
         out.insert(0, {"vendor": "", "count": missing})
     return out
@@ -1951,7 +2340,7 @@ def list_vendors():
 @app.get("/api/dedup")
 def dedup_candidates():
     with db.connect(DB_PATH) as conn:
-        rows = db.all_plugins(conn)
+        rows = db.catalog_plugins(conn)
         action_map = db.active_actions_by_plugin(conn)
         candidates = _superseded(conn, rows)
     out = []
@@ -1969,7 +2358,7 @@ def dedup_candidates():
 @app.get("/api/unorganized")
 def unorganized():
     with db.connect(DB_PATH) as conn:
-        rows = db.all_plugins(conn)
+        rows = db.catalog_plugins(conn)
         action_map = db.active_actions_by_plugin(conn)
         scan_roots = db.scan_roots_as_objects(conn)
     out = []
@@ -1992,14 +2381,14 @@ def missing_type():
     two-step dance (see AGENTS.md safety rules, which are specifically about
     file moves/deletes)."""
     with db.connect(DB_PATH) as conn:
-        rows = db.all_plugins(conn)
+        rows = db.catalog_plugins(conn)
     return [_row_to_dict(r) for r in rows if not r["plugin_type"] or r["plugin_type"] == "unknown"]
 
 
 @app.get("/api/flagged")
 def flagged():
     with db.connect(DB_PATH) as conn:
-        rows = db.all_plugins(conn)
+        rows = db.catalog_plugins(conn)
         action_map = db.active_actions_by_plugin(conn)
     out = []
     for r in rows:
@@ -2014,7 +2403,7 @@ def flagged():
 @app.get("/api/ambiguous")
 def ambiguous():
     with db.connect(DB_PATH) as conn:
-        rows = db.all_plugins(conn)
+        rows = db.catalog_plugins(conn)
     return [_row_to_dict(r) for r in rows if not r["vendor"] and r["vendor_note"]]
 
 
@@ -2059,7 +2448,7 @@ def out_of_scope_delete(item_id: int):
         cur = conn.execute("SELECT host_path FROM out_of_scope_plugins WHERE id=?", (item_id,))
         row = cur.fetchone()
         if row is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         try:
             actions.permanent_delete_out_of_scope(row[0])
         except actions.ActionError as exc:
@@ -2120,6 +2509,11 @@ def _clean_host_path(host_path: str) -> str:
     return host_path
 
 
+def _scan_root_path_taken(conn, host_path: str, except_id: int | None = None) -> bool:
+    return any(r[0] != except_id and r[1].lower() == host_path.lower()
+               for r in conn.execute("SELECT id, host_path FROM scan_roots"))
+
+
 @app.get("/api/scan-roots")
 def scan_roots_list():
     """Every scan root — built-in (app/config.py:ROOTS, seeded into the
@@ -2147,6 +2541,7 @@ def scan_roots_reset(root_id: int):
             raise HTTPException(400, str(exc))
         except sqlite3.IntegrityError:
             raise HTTPException(409, "The detected path is already used by another scan path.")
+    plugin_watch.scan_now()
     return {"ok": True}
 
 
@@ -2157,11 +2552,11 @@ def scan_roots_add(body: ScanRootAdd):
     host_path = _clean_host_path(body.host_path)
     extensions = tuple(body.extensions) if body.extensions else _DEFAULT_EXTENSIONS_BY_FORMAT[body.format]
     with db.connect(DB_PATH) as conn:
-        try:
-            root_id = db.add_scan_root(conn, host_path, body.format, body.default_type,
-                                        extensions, body.recurse_vendor_dirs)
-        except sqlite3.IntegrityError:
+        if _scan_root_path_taken(conn, host_path):
             raise HTTPException(409, "That path is already a scan root.")
+        root_id = db.add_scan_root(conn, host_path, body.format, body.default_type,
+                                    extensions, body.recurse_vendor_dirs)
+    plugin_watch.scan_now()  # automatic scanning picks up the new path right away
     return {"ok": True, "id": root_id}
 
 
@@ -2173,10 +2568,12 @@ def scan_roots_update(root_id: int, body: ScanRootUpdate):
     if "host_path" in fields:
         fields["host_path"] = _clean_host_path(fields["host_path"])
     with db.connect(DB_PATH) as conn:
-        try:
-            db.update_scan_root(conn, root_id, **fields)
-        except sqlite3.IntegrityError:
+        row = conn.execute("SELECT location_key FROM scan_roots WHERE id=?", (root_id,)).fetchone()
+        # The VST and VST2 format folders share a path, so only owner-added paths must be unique.
+        if "host_path" in fields and row is not None and row[0] is None                 and _scan_root_path_taken(conn, fields["host_path"], except_id=root_id):
             raise HTTPException(409, "That path is already a scan root.")
+        db.update_scan_root(conn, root_id, **fields)
+    plugin_watch.scan_now()
     return {"ok": True}
 
 
@@ -2184,6 +2581,7 @@ def scan_roots_update(root_id: int, body: ScanRootUpdate):
 def scan_roots_enable(root_id: int):
     with db.connect(DB_PATH) as conn:
         db.set_scan_root_enabled(conn, root_id, True)
+    plugin_watch.scan_now()
     return {"ok": True}
 
 
@@ -2207,7 +2605,7 @@ def scan_roots_delete(root_id: int):
     with db.connect(DB_PATH) as conn:
         row = conn.execute("SELECT id, location_key FROM scan_roots WHERE id=?", (root_id,)).fetchone()
         if row is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         if row[1] in FIXED_LOCATION_KEYS:
             raise HTTPException(409, "This format folder is required and can't be removed. You can change its path instead.")
         db.delete_scan_root(conn, root_id)
@@ -2316,9 +2714,17 @@ def _describe_agent(agent_id: str, conn) -> dict:
     cfg = ai_agents.config_for(conn, agent_id)
     ids = [m["id"] for m in catalog["models"]]
     # A saved choice the agent no longer lists (a retired model) falls back to the agent's default.
-    model = cfg.model if cfg.model in ids else (agent.default_model if agent.default_model in ids else (ids[0] if ids else cfg.model))
+    if cfg.model in ids:
+        model = cfg.model
+    elif agent.default_model in ids:
+        model = agent.default_model
+    else:
+        model = ids[0] if ids else cfg.model
     entry = next((m for m in catalog["models"] if m["id"] == model), None)
-    effort = cfg.effort if entry and cfg.effort in entry["efforts"] else (entry["default_effort"] if entry else cfg.effort)
+    if entry and cfg.effort in entry["efforts"]:
+        effort = cfg.effort
+    else:
+        effort = entry["default_effort"] if entry else cfg.effort
     billed = status.get("billing_note")
     return {
         "id": agent_id, "label": agent.label, "binary": agent.binary, "blurb": agent.blurb,
@@ -2364,7 +2770,7 @@ class AgentChoice(BaseModel):
 def ai_agent_settings(agent_id: str, body: AgentChoice):
     """Saves the model and effort for one agent. Only values the agent itself lists are accepted."""
     if agent_id not in ai_agents.AGENTS:
-        raise HTTPException(404, "unknown agent")
+        raise HTTPException(404, UNKNOWN_AGENT_MESSAGE)
     agent = ai_agents.get(agent_id)
     try:
         ai_agents.validate_choice(agent_id, body.model, body.effort)
@@ -2385,7 +2791,7 @@ def ai_agent_consent(agent_id: str, body: AgentConsent):
     """The owner allows (or stops allowing) an agent whose sign-in bills per use (Gemini CLI on an
     API key). Without it, VEXT never runs that agent."""
     if agent_id not in ai_agents.AGENTS:
-        raise HTTPException(404, "unknown agent")
+        raise HTTPException(404, UNKNOWN_AGENT_MESSAGE)
     agent = ai_agents.get(agent_id)
     with db.connect(DB_PATH) as conn:
         db.set_setting(conn, agent.consent_key, "1" if body.allow else "0")
@@ -2397,7 +2803,7 @@ def ai_agent_consent(agent_id: str, body: AgentConsent):
 def ai_agent_install(agent_id: str):
     """Installs the agent's CLI with npm. Only runs from an explicit click in the AI tab."""
     if agent_id not in ai_agents.AGENTS:
-        raise HTTPException(404, "unknown agent")
+        raise HTTPException(404, UNKNOWN_AGENT_MESSAGE)
     agent = ai_agents.get(agent_id)
     try:
         output = agent.install()
@@ -2412,7 +2818,7 @@ def ai_agent_signin(agent_id: str):
     """Opens a terminal running the agent's sign-in. It's a browser flow, so it happens in that
     window, not inside VEXT."""
     if agent_id not in ai_agents.AGENTS:
-        raise HTTPException(404, "unknown agent")
+        raise HTTPException(404, UNKNOWN_AGENT_MESSAGE)
     agent = ai_agents.get(agent_id)
     if not agent.installed():
         raise HTTPException(409, f"Install {agent.label} first.")
@@ -2489,7 +2895,7 @@ def plugin_vendors(plugin_id: int):
     with db.connect(DB_PATH) as conn:
         row = db.get_plugin(conn, plugin_id)
         if row is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         return {
             "main": row["vendor"],
             "others": db.list_secondary_vendors(conn, plugin_id),
@@ -2501,7 +2907,7 @@ def plugin_vendors(plugin_id: int):
 def plugin_vendors_save(plugin_id: int, body: SecondaryVendors):
     with db.connect(DB_PATH) as conn:
         if db.get_plugin(conn, plugin_id) is None:
-            raise HTTPException(404, "not found")
+            raise HTTPException(404, NOT_FOUND_MESSAGE)
         try:
             stored = db.set_secondary_vendors(conn, plugin_id, body.vendors, source="manual")
         except ValueError as exc:
@@ -2519,12 +2925,18 @@ class BatchStart(BaseModel):
     # "image" only: None = ask the AI when the pages VEXT read gave no usable picture; True = ask
     # it anyway (a row's Find online again); False = never.
     ask_ai: bool | None = None
+    # "new" (default; "missing" is the same): what the target still lacks. "redo" (needs ids):
+    # investigate again items that already have a value.
+    mode: str = "new"
+    include_manual: bool = False   # redo: also take values the owner entered themselves
+    section: str | None = None     # which Actions > Metadata section asked (recorded with the job)
 
 
 @app.post("/api/ai/batch/start")
 def ai_batch_start(body: BatchStart | None = None):
     """Runs one investigation (metadata, store links, categories, types, vendors or pictures) over
-    every item it's missing, several AI calls at a time. Results wait for review."""
+    every item it's missing, several AI calls at a time. Several investigations can run at once.
+    Results wait for review."""
     body = body or BatchStart()
     agent_id = body.agent or ""
     target = body.target
@@ -2532,7 +2944,7 @@ def ai_batch_start(body: BatchStart | None = None):
         raise HTTPException(400, "Pick an AI agent for this investigation.")
     if agent_id:
         if agent_id not in ai_agents.AGENTS:
-            raise HTTPException(400, "unknown agent")
+            raise HTTPException(400, UNKNOWN_AGENT_MESSAGE)
         agent = ai_agents.get(agent_id)
         if not agent.supported:
             raise HTTPException(409, f"{agent.label} can't be used by VEXT yet: {agent.unsupported_reason}")
@@ -2543,16 +2955,24 @@ def ai_batch_start(body: BatchStart | None = None):
         template = db.get_setting(conn, "codex_prompt", "") or None
         concurrency = db.get_setting(conn, "ai_concurrency", str(ai_batch.DEFAULT_CONCURRENCY))
     try:
-        queued = ai_batch.start(DB_PATH, target, cfg, template, concurrency,
-                                limit=body.limit, ids=body.ids, ask_ai=body.ask_ai)
+        started = ai_batch.start(DB_PATH, target, cfg, template, concurrency,
+                                 limit=body.limit, ids=body.ids, ask_ai=body.ask_ai, mode=body.mode,
+                                 include_manual=body.include_manual, section=body.section)
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(409, str(exc))
-    return {"ok": True, "queued": queued, "target": target, "agent": agent_id or None}
+    batch_id, queued = started
+    skipped = {"count": started.skipped["count"], "reasons": started.skipped["reasons"]}
+    return {"ok": True, "id": batch_id, "queued": queued, "target": target, "agent": agent_id or None,
+            "mode": ai_batch.normalize_mode(body.mode), "skipped": skipped}
+
+
+class BatchStop(BaseModel):
+    id: str | None = None   # one batch; omitted = every running batch
 
 
 @app.post("/api/ai/batch/stop")
-def ai_batch_stop():
-    ai_batch.stop()
+def ai_batch_stop(body: BatchStop | None = None):
+    ai_batch.stop(body.id if body else None)
     return {"ok": True}
 
 
@@ -2566,11 +2986,14 @@ _SETTINGS_DEFAULTS = {
     "quarantine_dir": QUARANTINE_DIR,
     # Empty = auto-detect (registry, then the standard folder). Set = the user's own install folder.
     "fl_studio_root": "",
-    "fl_launch_port": "VEXT",
     # 1 = suggest cleaning up copies a better format/bitness supersedes (Actions > Cleanup >
     # Duplicates), and propose quarantine for them after each scan. Proposals only: nothing moves
     # until confirmed in the Actions tab. Off by default: an older format is often kept for a DAW.
     "suggest_obsolete_formats": "0",
+    # 1 = "I don't use Pro Tools": Actions > Cleanup > AAX plugins lists every AAX plugin so all of them can be
+    # proposed for quarantine at once (Configuration > DAWs > Pro Tools). Listing only: nothing is proposed or
+    # moved until the owner asks, and applying is still the Pending step.
+    "suggest_quarantine_aax": "0",
     # 1 = rescan by itself when an install, update or uninstall changes a plugin folder (app/plugin_watch.py).
     "watch_plugin_folders": "1",
     # Empty = auto-detect. Set = the user's own Pro Tools folder. Without Pro Tools, AAX plugins
@@ -2590,9 +3013,16 @@ _SETTINGS_DEFAULTS = {
     "audio_block_size": "512",
     # 1 = Safe Mode: two more buffers queued ahead of the device (host_worker.SAFE_EXTRA_BLOCKS).
     "audio_safe_mode": "0",
+    # Scheduling of the live audio path (app/hosting/rt_priority.py): process priority class and
+    # audio-thread priority, normal | high | highest. Applied when a plugin/playback worker starts.
+    "audio_priority": "high",
     # How far ahead of the sound a plugin runs (host_worker.PLUGIN_BUFFERS, ms): "auto" starts at
     # 60 ms and grows only when a plugin needs it. Heavy spectral plugins are gapless with it.
     "audio_plugin_buffer": "auto",
+    # The Playground's browser (docs/NATIVE_BROWSER_CAPTURE_SPEC.md). Capture: "auto" = the Rust WASAPI
+    # process loopback when Windows supports it (the page script then only controls media), "script" =
+    # the page script captures the audio itself. The browser is never closed or paused for inactivity.
+    "browser_capture_mode": "auto",
     # Configuration > Audio, Automatic. 1 = on. Fade and Normalize: the Playground's new files and
     # browser recordings get them once decoded (js/playground.js applyAutoEdits; fades were always
     # on for recordings before, hence on by default). Balance: Auto Level Compensation, every plugin
@@ -2604,6 +3034,7 @@ _SETTINGS_DEFAULTS = {
     # else a JSON list of input ids (app/hosting/midi.py list_inputs). Channel: 0 = all, 1-16.
     # Off by default (owner, 2026-10-15): an open input is held, so a DAW couldn't use it.
     "midi_inputs": "",
+    "midi_output": "",
     "midi_channel": "0",
     # 1 = Bypass pitch bend: the keyboards' pitch-bend messages (status 0xEn) never reach the plugin.
     "midi_block_pitchbend": "0",
@@ -2620,22 +3051,25 @@ _SETTING_CHOICES = {
     "audio_sample_rate": tuple(str(r) for r in host_worker.SAMPLE_RATES),
     "audio_block_size": tuple(str(b) for b in host_worker.BLOCK_SIZES),
     "audio_safe_mode": ("0", "1"),
+    "audio_priority": ("normal", "high", "highest"),
     "audio_plugin_buffer": tuple(host_worker.PLUGIN_BUFFERS),
+    "browser_capture_mode": ("auto", "script"),
     "midi_channel": tuple(str(c) for c in range(17)),
     "midi_block_pitchbend": ("0", "1"),
     "audio_auto_fade": ("0", "1"),
     "audio_auto_normalize": ("0", "1"),
     "audio_auto_balance": ("0", "1"),
     "suggest_obsolete_formats": ("0", "1"),
+    "suggest_quarantine_aax": ("0", "1"),
     "watch_plugin_folders": ("0", "1"),
     "plugin_memory_limit_gb": tuple(str(g) for g in plugin_host.MEMORY_LIMITS_GB),
 }
 # Settings where empty is a real choice (auto-detect / system default / off).
-_SETTINGS_EMPTY_OK = {"fl_studio_root", "pro_tools_root", "audio_output_device", "midi_inputs"}
+_SETTINGS_EMPTY_OK = {"fl_studio_root", "pro_tools_root", "audio_output_device", "midi_inputs", "midi_output"}
 # Changing these restarts what the open plugin plays / its MIDI inputs at once.
 _AUDIO_KEYS = {"audio_driver", "audio_output_device", "audio_sample_rate", "audio_block_size", "audio_safe_mode",
-               "audio_plugin_buffer"}
-_MIDI_KEYS = {"midi_inputs", "midi_channel", "midi_block_pitchbend", "fl_launch_port"}
+               "audio_plugin_buffer", "audio_priority"}
+_MIDI_KEYS = {"midi_inputs", "midi_output", "midi_channel", "midi_block_pitchbend"}
 
 
 def _fl_studio_info(conn) -> dict:
@@ -2683,28 +3117,11 @@ def settings_update(key: str, body: SettingUpdate):
     value = body.value.strip()
     if not value and key not in _SETTINGS_EMPTY_OK:
         raise HTTPException(400, "value can't be empty")
-    if key in _SETTING_CHOICES and value not in _SETTING_CHOICES[key]:
+    valid_asio_block = key == "audio_block_size" and value.isdigit() and 16 <= int(value) <= 8192
+    if key in _SETTING_CHOICES and value not in _SETTING_CHOICES[key] and not valid_asio_block:
         choices = ", ".join(c or "(empty)" for c in _SETTING_CHOICES[key])
         raise HTTPException(400, f"{key} must be one of: {choices}")
-    if key == "audio_output_device" and value:
-        try:
-            known = audio_setup.device_known(value)
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(409, f"Couldn't list the audio devices: {e}")
-        if not known:
-            raise HTTPException(400, "That output device isn't connected. Pick one from the list.")
-    if key == "midi_inputs" and value not in ("", "*"):
-        try:
-            ids = json.loads(value)
-        except ValueError:
-            ids = None
-        if not isinstance(ids, list) or not all(isinstance(i, str) and 0 < len(i) <= 200 for i in ids) or len(ids) > 64:
-            raise HTTPException(400, 'midi_inputs must be "*", "" or a JSON list of MIDI input names')
-        value = json.dumps(ids)
-    if key == "pro_tools_root" and value and not os.path.isfile(os.path.join(value, "ProTools.exe")):
-        raise HTTPException(400, "That folder has no ProTools.exe. Point it at the Pro Tools install folder.")
-    if key == "fl_studio_root" and value and not os.path.isdir(value):
-        raise HTTPException(400, "That folder doesn't exist. Point it at the FL Studio install folder (the one containing Plugins\\).")
+    value = _validate_setting_device(key, value)
     with db.connect(DB_PATH) as conn:
         if key == "quarantine_dir" and db.list_quarantined(conn):
             raise HTTPException(409, "Can't change the quarantine directory while quarantine isn't empty — "
@@ -2713,7 +3130,7 @@ def settings_update(key: str, body: SettingUpdate):
         db.set_setting(conn, key, value)
         if key == "pro_tools_root":
             scan_service.apply_aax_rule(conn, scan_service.pro_tools_present(conn))
-    if key == "watch_plugin_folders":
+    if key in {"watch_plugin_folders", "pro_tools_root", "fl_plugin_db_root", "fl_studio_root"}:
         plugin_watch.reload()
     if key == "plugin_memory_limit_gb" and int(value) > int(previous if str(previous).isdigit() else 0):
         plugin_host.forget_memory_failures()  # what needed more may open now
@@ -2721,8 +3138,6 @@ def settings_update(key: str, body: SettingUpdate):
     if key in _AUDIO_KEYS:
         threading.Thread(target=plugin_host.apply_audio_settings, daemon=True).start()
     elif key in _MIDI_KEYS:
-        if key == "fl_launch_port":
-            midi_watch.release()  # an unchanged "all inputs" selection must drop the newly reserved port
         threading.Thread(target=plugin_host.apply_midi_settings, daemon=True).start()
         midi_watch.poke()
     return {"ok": True}
@@ -2741,7 +3156,7 @@ def propose_action(body: ActionCreate):
     with db.connect(DB_PATH) as conn:
         target = db.get_plugin(conn, body.plugin_id)
         if target is None:
-            raise HTTPException(404, "plugin not found")
+            raise HTTPException(404, PLUGIN_NOT_FOUND_MESSAGE)
         if target["fl_cloud"]:
             raise HTTPException(409, "This plugin is marked Unorganizable — it must stay at its original install path "
                                      "(FL Cloud authorization, for one), so it can't be moved or quarantined. "
@@ -2861,7 +3276,7 @@ def quarantine_delete_forever(action_id: int):
                 f"but it was already missing from quarantine (deleted outside the app) — removed its "
                 f"registry entry instead of erroring."
             )
-            conn.execute("DELETE FROM plugins WHERE id=?", (row["plugin_id"],))
+            conn.execute(DELETE_PLUGIN_SQL, (row["plugin_id"],))
             return {"ok": True, "already_gone": True}
         try:
             actions.permanent_delete_from_quarantine(row["host_path"], _quarantine_dir(conn))
@@ -2870,7 +3285,7 @@ def quarantine_delete_forever(action_id: int):
         except OSError as exc:
             raise HTTPException(409, f"Filesystem error, nothing was changed: {exc}")
         applog.log_event(f"Permanently deleted '{row['plugin_name']}' (host path: {row['host_path']}) from quarantine.")
-        conn.execute("DELETE FROM plugins WHERE id=?", (row["plugin_id"],))
+        conn.execute(DELETE_PLUGIN_SQL, (row["plugin_id"],))
     registry_hits = []
     try:
         registry_hits = registry_scan.find_uninstall_entries(row["vendor"], row["plugin_name"])
@@ -2932,7 +3347,7 @@ def _entry_to_dict(e: dict) -> dict:
 
 
 _VALID_FL_SYNC_MODES = {"vendor", "category"}
-_VALID_FL_SYNC_SCOPES = {"new", "full"}
+_VALID_FL_SYNC_SCOPES = {"full"}
 
 
 @app.get("/api/about")
@@ -2952,7 +3367,6 @@ def get_logs(after: int = 0):
     previously discarded, see plugin_host._spawn_worker). `after`: only lines
     with a higher seq than this (0 the first call) — poll with the previous
     response's `latest` to tail it live without re-sending what's already shown."""
-    fl_launch.collect_logs()
     lines = logbuf.recent(after)
     return {"lines": lines, "latest": lines[-1]["seq"] if lines else after,
             "last_error": logbuf.status()["last_error"]}
@@ -2961,13 +3375,11 @@ def get_logs(after: int = 0):
 @app.get("/api/logs/status")
 def get_logs_status():
     """{latest, last_error}: cheap enough for the sidebar to poll for its error badge."""
-    fl_launch.collect_logs()
     return logbuf.status()
 
 
 @app.delete("/api/logs")
 def clear_logs():
-    fl_launch.collect_logs()
     logbuf.clear()
     return {"ok": True}
 
@@ -2975,7 +3387,6 @@ def clear_logs():
 @app.get("/api/logs/text")
 def get_logs_text():
     """The whole buffer as plain text (the browser fallback for Export)."""
-    fl_launch.collect_logs()
     return Response(logbuf.as_text(), media_type="text/plain; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="vext-log.txt"'})
 
@@ -2990,7 +3401,6 @@ def export_logs(body: LogExportBody):
     path = Path(body.path)
     if path.suffix.lower() != ".txt":
         raise HTTPException(400, "the log can only be exported as a .txt file")
-    fl_launch.collect_logs()
     try:
         path.write_text(logbuf.as_text(), encoding="utf-8")
     except OSError as e:
@@ -2998,7 +3408,7 @@ def export_logs(body: LogExportBody):
     return {"ok": True, "path": str(path)}
 
 
-@app.post("/api/fl-sync/open-database")
+@app.post("/api/fl-database/open-database")
 def fl_sync_open_database():
     """Opens FL Studio's "Plugin database" folder in Windows Explorer (the FL
     Studio Sync button): the browse tree's root, parent of the `Installed`
@@ -3012,7 +3422,25 @@ def fl_sync_open_database():
     return {"ok": True, "path": path}
 
 
-@app.get("/api/fl-sync/options")
+def _start_fl_index():
+    from app import fl_index
+    fl_index.start(database=DB_PATH)
+
+
+
+@app.get("/api/fl-database/index")
+def fl_index_status():
+    from app import fl_index
+    return fl_index.status()
+
+
+@app.post("/api/fl-database/index")
+def fl_index_start():
+    from app import fl_index
+    return fl_index.start(force=True, database=DB_PATH)
+
+
+@app.get("/api/fl-database/options")
 def fl_sync_options():
     """Vendor/category names for the root-bound combobox — see
     app/fl_reorganize.py:list_options()."""
@@ -3020,15 +3448,16 @@ def fl_sync_options():
         return fl_reorganize.list_options(conn)
 
 
-@app.get("/api/fl-sync/preview")
-def fl_sync_preview(mode: str = "vendor", scope: str = "new"):
+@app.get("/api/fl-database/preview")
+def fl_sync_preview(mode: str = "vendor", scope: str = "full"):
     if mode not in _VALID_FL_SYNC_MODES:
         raise HTTPException(400, "mode must be 'vendor' or 'category'")
     if scope not in _VALID_FL_SYNC_SCOPES:
         raise HTTPException(400, "scope must be 'new' or 'full'")
     with db.connect(DB_PATH) as conn:
         plan = fl_reorganize.propose(conn, mode, scope=scope)
-    out = {}
+        revision = fl_reorganize.revision(conn)
+    out = {'_revision': revision}
     for section, p in plan.items():
         entries = p["entries"]
         root_bound = [e for e in entries if not e["destinations"]]
@@ -3046,13 +3475,14 @@ def fl_sync_preview(mode: str = "vendor", scope: str = "new"):
 
 class FlSyncApply(BaseModel):
     mode: str
+    preview_revision: str = ""
     overrides: dict[str, dict[str, str]] = {}  # {"Effects": {"<key>": "<vendor-or-category name>"}, ...}
     sections: list[str] = ["Effects", "Generators"]
     dangerous_wipe: bool = False
-    save_backup: bool = True
-    scope: str = "new"                # "new": only Installed/<section>/New; "full": every plugin FL detected
+    save_backup: bool = True           # kept for older clients; changes are journaled privately, no backup folder
+    scope: str = "full"                # "new": only Installed/<section>/New; "full": every plugin FL detected
     pictures: bool = True             # VEXT's pictures as FL thumbnails (hidden .png + .nfo)
-    replace_thumbnails: bool = False  # also replace thumbnails VEXT didn't make (backed up first)
+    replace_thumbnails: bool = False  # also replace thumbnails VEXT didn't make (kept privately first)
     thumb_size: int = 256             # the one global thumbnail height: 256 (Large), 128 (Medium), 64 (Compact)
     unorganizable: dict[str, list[str]] = {}  # {"Effects": ["<key>", ...]}: matched plugins to mark Unorganizable
 
@@ -3062,12 +3492,7 @@ class FlSyncFixPictures(BaseModel):
     size: int = 256       # 256 / 128 / 64
 
 
-class FlSyncLink(BaseModel):
-    name: str             # the .fst's stem: FL's name for the plugin
-    plugin_id: int | None = None   # None removes the link
-    ignored_host_path: str | None = None   # instead of plugin_id: a plugin ignored in VEXT, brought back first
-    fix_picture: bool = False      # also fix the pictures of every .fst with this name
-    size: int = 256
+
 
 
 def _check_thumb_size(size: int) -> None:
@@ -3075,7 +3500,7 @@ def _check_thumb_size(size: int) -> None:
         raise HTTPException(422, "thumbnail size must be 256 (Large), 128 (Medium) or 64 (Compact)")
 
 
-@app.post("/api/fl-sync/apply")
+@app.post("/api/fl-database/apply")
 def fl_sync_apply(body: FlSyncApply):
     if body.mode not in _VALID_FL_SYNC_MODES:
         raise HTTPException(400, "mode must be 'vendor' or 'category'")
@@ -3083,28 +3508,28 @@ def fl_sync_apply(body: FlSyncApply):
         raise HTTPException(400, "scope must be 'new' or 'full'")
     _check_thumb_size(body.thumb_size)
     with db.connect(DB_PATH) as conn:
+        if not body.preview_revision or body.preview_revision != fl_reorganize.revision(conn):
+            raise HTTPException(409, 'Database folders changed. Refresh the organization preview before applying.')
         try:
             summary = fl_reorganize.apply(
                 conn, body.mode, body.overrides, body.sections, body.dangerous_wipe, body.save_backup,
                 body.scope, body.pictures, body.replace_thumbnails, thumb_height=body.thumb_size,
                 unorganizable=body.unorganizable,
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise HTTPException(409, f"Filesystem error: {exc}")
     for section, s in summary.items():
         pics = s["pictures"]
         applog.log_event(
-            f"FL Studio sync ({section}, {'complete' if body.scope == 'full' else 'new only'}): filed "
-            f"{s['applied']}, {s['unmatched']} unmatched (root), {s['moved']} moved, "
-            f"{s['renamed']} name(s) synced from FL, {s['unorganizable']} marked Unorganizable. "
-            f"Backup: {s['backup'] or 'n/a'}."
+            f"FL database organization ({section}, Installed scan records): filed "
+            f"{s['applied']}, {s['moved']} moved, {s['skipped']} skipped."
             + (f" Thumbnails: {pics['added']} added, {pics['updated']} updated, {pics['kept']} kept, "
                f"{pics['missing']} without a VEXT picture." if pics else "")
         )
     return summary
 
 
-@app.get("/api/fl-sync/inventory")
+@app.get("/api/fl-database/inventory")
 def fl_sync_inventory():
     """The browse-tree check (app/fl_reorganize.py:inventory): every .fst with
     its .nfo/.png validation, orphans, and VEXT vs FL Studio's database."""
@@ -3112,7 +3537,7 @@ def fl_sync_inventory():
         return fl_reorganize.inventory(conn)
 
 
-@app.post("/api/fl-sync/repair")
+@app.post("/api/fl-database/repair")
 def fl_sync_repair():
     """Writes missing .nfo Bitmap lines and sets the hidden attribute (fl_reorganize.repair)."""
     with db.connect(DB_PATH) as conn:
@@ -3125,7 +3550,7 @@ def fl_sync_repair():
     return result
 
 
-@app.get("/api/fl-sync/thumbnail")
+@app.get("/api/fl-database/thumbnail")
 def fl_sync_thumbnail(path: str):
     """A browse-tree picture for the check list. Only .png files inside FL's
     Plugin database folder are served."""
@@ -3134,10 +3559,10 @@ def fl_sync_thumbnail(path: str):
     target = Path(path).resolve()
     if target.suffix.lower() != ".png" or not target.is_relative_to(root) or not target.is_file():
         raise HTTPException(404, "no such picture in FL Studio's plugin database")
-    return FileResponse(str(target), media_type="image/png", headers={"Cache-Control": "no-cache"})
+    return FileResponse(str(target), media_type=PNG_MEDIA_TYPE, headers={"Cache-Control": "no-cache"})
 
 
-@app.post("/api/fl-sync/open-plugin-manager")
+@app.post("/api/fl-database/open-plugin-manager")
 def fl_sync_open_plugin_manager():
     """Starts FL Studio's own Plugin Manager, where "Find installed plugins"
     scans for the plugins FL doesn't know yet."""
@@ -3149,27 +3574,16 @@ def fl_sync_open_plugin_manager():
     return {"ok": True, "path": exe}
 
 
-@app.get("/api/fl-sync/link-candidates")
-def fl_sync_link_candidates(name: str = "", include_ignored: bool = False):
-    """VEXT plugins that might be the one an FL plugin name means, best first
-    (app/fl_reorganize.py:link_candidates); with include_ignored, the plugins
-    ignored in VEXT too."""
-    with db.connect(DB_PATH) as conn:
-        return {"candidates": fl_reorganize.link_candidates(conn, name, include_ignored=include_ignored)}
 
 
-@app.get("/api/fl-sync/ignored-plugins")
-def fl_sync_ignored_plugins(q: str = ""):
-    """The plugins ignored in VEXT, for the link dialog's search with "Include
-    ignored plugins" (fl_reorganize.ignored_plugins)."""
-    with db.connect(DB_PATH) as conn:
-        return {"plugins": fl_reorganize.ignored_plugins(conn, q)[:30]}
 
 
-@app.post("/api/fl-sync/fix-pictures")
+
+
+@app.post("/api/fl-database/fix-pictures")
 def fl_sync_fix_pictures(body: FlSyncFixPictures):
     """Gives the picked browse-tree .fst files VEXT's picture at the chosen size
-    (fl_reorganize.fix_pictures). A thumbnail VEXT didn't make is backed up first."""
+    (fl_reorganize.fix_pictures). A thumbnail VEXT didn't make is kept privately first."""
     _check_thumb_size(body.size)
     with db.connect(DB_PATH) as conn:
         try:
@@ -3177,7 +3591,7 @@ def fl_sync_fix_pictures(body: FlSyncFixPictures):
         except OSError as exc:
             raise HTTPException(409, f"Filesystem error: {exc}")
     applog.log_event(f"FL Studio thumbnails fixed: {result['fixed']} at {body.size} px, "
-                     f"{len(result['skipped'])} skipped." + (f" Backup: {result['backup']}." if result["backup"] else ""))
+                     f"{len(result['skipped'])} skipped.")
     return result
 
 
@@ -3185,7 +3599,7 @@ class FlSyncSize(BaseModel):
     size: int = 256       # 256 / 128 / 64
 
 
-@app.post("/api/fl-sync/fix-all-pictures")
+@app.post("/api/fl-database/fix-all-pictures")
 def fl_sync_fix_all_pictures(body: FlSyncSize):
     """Every browse-tree .fst VEXT recognizes and has a picture for gets it at the
     chosen size (fl_reorganize.fix_all_pictures); current ones are left alone."""
@@ -3196,25 +3610,40 @@ def fl_sync_fix_all_pictures(body: FlSyncSize):
         except OSError as exc:
             raise HTTPException(409, f"Filesystem error: {exc}")
     applog.log_event(f"FL Studio thumbnails, fix all at {body.size} px: {result['written']} written, "
-                     f"{result['current']} already current, {result['failed']} failed."
-                     + (f" Backup: {result['backup']}." if result["backup"] else ""))
+                     f"{result['current']} already current, {result['failed']} failed.")
     return result
 
-
-class FlSyncIgnore(BaseModel):
-    name: str             # an FL plugin name (.fst stem) VEXT doesn't recognize
-    ignored: bool = True
-
-
-@app.post("/api/fl-sync/ignore")
-def fl_sync_ignore(body: FlSyncIgnore):
-    """Ignores an unrecognized FL plugin name in the check, or stops ignoring it."""
-    if not body.name.strip():
-        raise HTTPException(400, "name is empty")
+@app.get("/api/fl-database/stale-thumbnails")
+@app.get("/api/fl-database/stale")
+def fl_sync_stale_thumbnails(ids: str | None = None):
+    """The thumbnails VEXT made in FL's browse tree whose picture changed or was removed since
+    (fl_reorganize.stale_thumbnails): {"stale": [{plugin_id, name, fst, reason: "changed" | "removed"}]}.
+    `ids` (comma separated plugin ids) limits it. Never touches anything."""
+    try:
+        wanted = None if ids is None else [int(i) for i in ids.split(",") if i.strip()]
+    except ValueError:
+        raise HTTPException(400, "ids must be plugin ids separated by commas") from None
     with db.connect(DB_PATH) as conn:
-        entries = fl_reorganize.set_ignored(conn, body.name.strip(), body.ignored)
-    applog.log_event(f"FL Studio plugin \"{body.name}\" {'ignored' if body.ignored else 'no longer ignored'} in FL Studio Sync's check.")
-    return {"entries": entries}
+        return {"stale": fl_reorganize.stale_thumbnails(conn, wanted)}
+
+
+class FlSyncRefreshThumbnails(BaseModel):
+    plugin_ids: list[int] | None = None   # null: every plugin
+
+
+@app.post("/api/fl-database/refresh-thumbnails")
+def fl_sync_refresh_thumbnails(body: FlSyncRefreshThumbnails):
+    """Updates the thumbnails VEXT made for these plugins to their current picture, and removes the ones
+    whose picture is gone; thumbnails FL or the owner made are never touched
+    (fl_reorganize.refresh_for_plugins). Explicit only: {"updated", "removed", "kept", "backup"}."""
+    with db.connect(DB_PATH) as conn:
+        try:
+            result = fl_reorganize.refresh_for_plugins(conn, body.plugin_ids)
+        except OSError as exc:
+            raise HTTPException(409, f"Filesystem error: {exc}")
+    applog.log_event(f"FL Studio thumbnails refreshed: {result['updated']} updated, {result['removed']} removed, "
+                     f"{result['kept']} left as they are.")
+    return result
 
 
 class FlSyncAddDetected(BaseModel):
@@ -3223,7 +3652,7 @@ class FlSyncAddDetected(BaseModel):
     pictures: bool = True
 
 
-@app.post("/api/fl-sync/add-detected")
+@app.post("/api/fl-database/add-detected")
 def fl_sync_add_detected(body: FlSyncAddDetected):
     """Copies FL's own .fst of plugins FL detected but the browse tree doesn't show into the
     browse tree (vendor folder), with VEXT's picture (fl_reorganize.add_detected)."""
@@ -3238,7 +3667,7 @@ def fl_sync_add_detected(body: FlSyncAddDetected):
 # ---------- Configuration > Storage (app/storage.py) ----------
 
 def _fl_root_for_storage(conn):
-    """FL Studio's Plugin database folder (VEXT's FL backups live there), or None."""
+    """FL Studio's Plugin database folder (where legacy VEXT backup folders may sit), or None."""
     root = fl_reorganize._plugin_db_root(conn)
     return root if root.is_dir() else None
 
@@ -3300,7 +3729,7 @@ def metadata_clear(body: MetadataClear):
         return {"cleared": done, "now": metadata_archive.listing(conn)}
 
 
-@app.post("/api/fl-sync/resize-pictures")
+@app.post("/api/fl-database/resize-pictures")
 def fl_sync_resize_pictures(body: FlSyncFixPictures):
     """Changes only the size of the picked .fst files' thumbnails (the same image)
     to the chosen size (fl_reorganize.resize_pictures)."""
@@ -3308,11 +3737,11 @@ def fl_sync_resize_pictures(body: FlSyncFixPictures):
     with db.connect(DB_PATH) as conn:
         result = fl_reorganize.resize_pictures(conn, body.fst, body.size)
     applog.log_event(f"FL Studio thumbnails resized to {body.size} px: {result['resized']}, "
-                     f"{len(result['skipped'])} skipped." + (f" Backup: {result['backup']}." if result["backup"] else ""))
+                     f"{len(result['skipped'])} skipped.")
     return result
 
 
-@app.post("/api/fl-sync/resize-all-pictures")
+@app.post("/api/fl-database/resize-all-pictures")
 def fl_sync_resize_all_pictures(body: FlSyncSize):
     """Every thumbnail in the browse tree at the chosen size, the same images
     (fl_reorganize.resize_all_pictures)."""
@@ -3320,53 +3749,15 @@ def fl_sync_resize_all_pictures(body: FlSyncSize):
     with db.connect(DB_PATH) as conn:
         result = fl_reorganize.resize_all_pictures(conn, body.size)
     applog.log_event(f"FL Studio thumbnails, resize all to {body.size} px: {result['resized']} resized, "
-                     f"{result['current']} already that size, {result['failed']} failed."
-                     + (f" Backup: {result['backup']}." if result["backup"] else ""))
+                     f"{result['current']} already that size, {result['failed']} failed.")
     return result
 
 
-class FlSyncRemove(BaseModel):
-    fst: list[str] = []   # browse-tree .fst files VEXT doesn't recognize
 
 
-@app.post("/api/fl-sync/remove")
-def fl_sync_remove(body: FlSyncRemove):
-    """Moves unrecognized .fst entries (with their .nfo and picture) out of FL's
-    browser into Plugin database/Removed.vext-<time>/ (fl_reorganize.remove_entries)."""
-    with db.connect(DB_PATH) as conn:
-        result = fl_reorganize.remove_entries(conn, body.fst)
-    for path in result["removed"]:
-        applog.log_event(f"FL Studio browser entry removed (not recognized by VEXT): {path} -> {result['folder']}")
-    return result
 
 
-@app.post("/api/fl-sync/link")
-def fl_sync_link(body: FlSyncLink):
-    """Links an FL plugin name (an .fst stem) to a VEXT plugin, or unlinks it
-    (plugin_id null). Optionally fixes the pictures of every .fst with that name
-    (fl_reorganize.set_link)."""
-    if not body.name.strip():
-        raise HTTPException(400, "the FL plugin name is empty")
-    _check_thumb_size(body.size)
-    with db.connect(DB_PATH) as conn:
-        if body.ignored_host_path:
-            # An ignored plugin isn't in the catalog: it comes back (un-ignored, read again) first.
-            try:
-                body.plugin_id = scan_service.catalog_one(conn, body.ignored_host_path)
-            except ValueError as e:
-                raise HTTPException(409, str(e))
-            applog.log_event(f"Ignored plugin brought back into the catalog to link it in FL Studio Sync: "
-                             f"{body.ignored_host_path}")
-        if body.plugin_id is not None and db.get_plugin(conn, body.plugin_id) is None:
-            raise HTTPException(404, f"no VEXT plugin with id {body.plugin_id}")
-        try:
-            result = fl_reorganize.set_link(conn, body.name, body.plugin_id, body.fix_picture, body.size)
-        except OSError as exc:
-            raise HTTPException(409, f"Filesystem error: {exc}")
-    action = "unlinked" if body.plugin_id is None else f"linked to VEXT plugin {body.plugin_id}"
-    applog.log_event(f"FL Studio plugin \"{body.name.strip()}\" {action}."
-                     + (f" Thumbnails fixed: {result['fixed']}." if body.fix_picture else ""))
-    return result
+
 
 
 @app.post("/api/sync")
@@ -3382,39 +3773,154 @@ def sync_state():
     return {"removed_quarantine": removed, "removed_out_of_scope": removed_oos}
 
 
-class TempoBody(BaseModel):
-    bpm: float | None = None
-    mode: str | None = None
+
+# Playground patch graph document API.
+from app import patcher_service
+app.include_router(patcher_service.router)
+app.include_router(patcher_service.tempo_router)
 
 
-@app.get("/api/playground/tempo")
-def playground_tempo():
-    from app import tempo
-    return tempo.state()
+async def _send_analysis_frames(ws, reader, cursor):
+    if reader is None:
+        return cursor
+    ring, gen, end = cursor
+    if ring is not reader:  # a new producer starts at its newest frames
+        gen, end = None, 0
+    got = reader.read(gen, end, ANALYSIS_FRAMES, newest=True)
+    if len(got[6]):
+        await ws.send_bytes(analysis_tap.pack_frame(*got))
+    return reader, got[0], got[4]
 
 
-@app.post("/api/playground/tempo")
-def playground_set_tempo(body: TempoBody):
-    from app import tempo
+def _validated_midi_inputs(value):
     try:
-        result = tempo.set_value(body.bpm, body.mode or ("manual" if body.bpm is not None else "auto"))
-        if result["mode"] == "auto":
-            playground_audio.detect_tempo()
-        browser_audio._router.notify()
-        return result
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(400, str(exc)) from None
+        ids = json.loads(value)
+    except ValueError:
+        ids = None
+    if not isinstance(ids, list) or not all(isinstance(i, str) and 0 < len(i) <= 200 for i in ids) or len(ids) > 64:
+        raise HTTPException(400, 'midi_inputs must be "*", "" or a JSON list of MIDI input names')
+    return json.dumps(ids)
 
 
-class TransportBody(BaseModel):
-    playing: bool
-    position: float
+def _validated_midi_output(value: str) -> str:
+    if not value:
+        return ""
+    reserved = {name.casefold() for name in _midi_settings().get("reserved_outputs", ())}
+    if value.casefold() in reserved:
+        raise HTTPException(400, "That MIDI output port is reserved for FL Studio control.")
+    try:
+        from app.hosting import midi_output
+
+        outputs = [name for _, name in midi_output._outputs()]
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(409, f"Couldn't list the MIDI outputs: {e}")
+    if value not in outputs:
+        raise HTTPException(400, "That MIDI output isn't connected. Pick one from the list.")
+    if outputs.count(value) > 1:
+        raise HTTPException(400, "More than one MIDI output has that name. Select a uniquely named output.")
+    return value
 
 
-@app.post("/api/playground/transport")
-def playground_transport(body: TransportBody):
-    import math
-    if not math.isfinite(body.position) or body.position < 0:
-        raise HTTPException(400, "Playback position must be a finite positive value")
-    plugin_host.page_transport(body.playing, body.position)
-    return {"ok": True}
+def _validate_setting_device(key, value):
+    if key == "audio_output_device" and value:
+        try:
+            known = audio_setup.device_known(value)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(409, f"Couldn't list the audio devices: {e}")
+        if not known:
+            raise HTTPException(400, "That output device isn't connected. Pick one from the list.")
+    if key == "midi_inputs" and value not in ("", "*"):
+        value = _validated_midi_inputs(value)
+    if key == "midi_output":
+        value = _validated_midi_output(value)
+    if key == "pro_tools_root" and value and not os.path.isfile(os.path.join(value, "ProTools.exe")):
+        raise HTTPException(400, "That folder has no ProTools.exe. Point it at the Pro Tools install folder.")
+    if key == "fl_studio_root" and value and not os.path.isdir(value):
+        raise HTTPException(400, "That folder doesn't exist. Point it at the FL Studio install folder (the one containing Plugins\\).")
+    return value
+
+
+def _apply_researched_vendor(conn, body):
+    vendor_name = body.vendor
+    if vendor_name and (body.vendor_url or body.vendor_status or body.vendor_status_note):
+        # The vendor is one entity shared by all its plugins: research on one
+        # plugin updates the vendor row, and every plugin of that vendor follows.
+        existing = db.get_vendor_info(conn, vendor_name) or {}
+        db.upsert_vendor_reference(
+            conn, vendor_name,
+            body.vendor_url or existing.get("url"),
+            body.vendor_status or existing.get("status"),
+            body.vendor_status_note or existing.get("status_note"),
+        )
+
+
+def _matches_plugin_tags(r, tag, action_map, pics, cat_map, category):
+    # Tag filters (Browse's tag chips): "x" keeps only plugins with tag x, "-x" drops them; all apply.
+    if tag and not all(_PLUGIN_TAGS[t.lstrip("-")](r, action_map, pics) != t.startswith("-")
+                       for t in tag if t.lstrip("-") in _PLUGIN_TAGS):
+        return None
+    tags = cat_map.get(r["id"], [])
+    # "" is the frontend's sentinel for the "(No category)" filter bucket
+    # (see initFilters() in app.js) — a plugin with zero tags (e.g. one
+    # orphaned by a deleted category, see db.py:delete_category_reference's
+    # ON DELETE CASCADE) matches it instead of matching nothing at all.
+    if category:
+        matches_blank = "" in category and not tags
+        if not matches_blank and not any(t[0] in category for t in tags):
+            return None
+    return tags
+
+
+def _matches_plugin_fields(r, q, vendor, format, status, vendor_source, plugin_type, fl):
+    if not _matches_plugin_identity(r, q, vendor, format, status):
+        return False
+    if vendor_source and (r["vendor_source"] or "") != vendor_source:
+        return False
+    if plugin_type and (r["plugin_type"] or "") not in plugin_type:
+        return False
+    if fl == "marked" and not r["fl_detected"]:
+        return False
+    if fl == "unmarked" and r["fl_detected"]:
+        return False
+    if fl == "fl_cloud" and not r["fl_cloud"]:
+        return False
+    return True
+
+
+def _matches_plugin_identity(r, q, vendor, format, status):
+    if q and q not in (r["name"] or "").lower() and q not in (r["vendor"] or "").lower():
+        return False
+    if vendor and (r["vendor"] or "") not in vendor:
+        return False
+    if format and r["format"] not in format:
+        return False
+    if status and r["status"] != status:
+        return False
+    return True
+
+
+def _dashboard_counts(cat_map, rows):
+    categories: dict[str, int] = {}
+    for tags in cat_map.values():
+        for name, _slug, _source in tags:
+            categories[name] = categories.get(name, 0) + 1
+    bitness = {"64": 0, "32": 0, "unknown": 0}
+    for r in rows:
+        bitness[str(r["bitness"]) if r["bitness"] in (32, 64) else "unknown"] += 1
+    return categories, bitness
+
+
+def _dashboard_usage(loads, rows):
+    usage_by_path = {}
+    for path, count, week, last_at in loads:
+        key = path.casefold()
+        old = usage_by_path.get(key, (0, 0, ""))
+        usage_by_path[key] = (old[0] + count, old[1] + week, max(old[2], last_at))
+    usage = []
+    for row in rows:
+        load = usage_by_path.get(row["host_path"].casefold())
+        if load:
+            usage.append({"name": row["name"], "format": row["format"],
+                          "count": load[0], "week": load[1], "last_at": load[2]})
+    usage.sort(key=lambda r: (-r["count"], r["name"].casefold(), r["format"]))
+    return usage

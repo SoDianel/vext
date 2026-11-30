@@ -14,12 +14,12 @@
 // bottom); every helper does the plain thing at once when effects are off.
 // Classic script, loaded right after app.js.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || V.fx) return;
 
   const root = document.documentElement;
-  const SCRIPT_URL = (document.currentScript && document.currentScript.src) || new URL('/static/js/fx.js', location.href).href;
-  const MODES = ['auto', 'on', 'off'];
+  const SCRIPT_URL = (document.currentScript?.src) || new URL('/static/js/fx.js', location.href).href;
+  const MODES = new Set(['auto', 'on', 'off']);
   const STORE_KEY = 'pa-fx';
   // Mirrors the tokens in css/fx.css.
   const T = { fast: 120, base: 200, slow: 300, reveal: 700 };
@@ -31,10 +31,10 @@
   };
 
   const reduceQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
-  let mode = MODES.includes(root.dataset.fxPref) ? root.dataset.fxPref : 'auto';
+  let mode = MODES.has(root.dataset.fxPref) ? root.dataset.fxPref : 'auto';
   const listeners = new Set();
 
-  const reducedMotion = () => !!(reduceQuery && reduceQuery.matches);
+  const reducedMotion = () => !!(reduceQuery?.matches);
   const enabled = () => mode === 'on' || (mode === 'auto' && !reducedMotion());
 
   // ---------- applying the choice ----------
@@ -56,7 +56,7 @@
   }
 
   async function setMode(next) {
-    if (!MODES.includes(next)) throw new Error('visual effects must be auto, on or off');
+    if (!MODES.has(next)) throw new Error('visual effects must be auto, on or off');
     const previous = mode;
     mode = next;
     remember(next);
@@ -68,7 +68,7 @@
       });
     } catch (e) {
       // An older backend without the setting: the local choice still holds.
-      if (e && e.status === 404) return;
+      if (e?.status === 404) return;
       mode = previous;
       remember(previous);
       apply();
@@ -86,8 +86,8 @@
   function loadSetting() {
     if (typeof V.settings !== 'function') return;
     V.settings().then((s) => {
-      const v = s && s.visual_effects;
-      if (!MODES.includes(v) || v === mode) return;
+      const v = s?.visual_effects;
+      if (!MODES.has(v) || v === mode) return;
       mode = v;
       remember(v);
       apply();
@@ -103,28 +103,46 @@
     });
     const status = document.getElementById('fx-status');
     if (!status) return;
-    status.textContent = enabled()
-      ? 'Effects are on.'
-      : mode === 'off' ? 'Effects are off.' : 'Effects are off because Windows asks for less motion (Animation effects).';
+    let effectsStatus;
+
+    if (enabled()) {
+      effectsStatus = 'Effects are on.';
+    } else if (mode === 'off') {
+      effectsStatus = 'Effects are off.';
+    } else {
+      effectsStatus = 'Effects are off because Windows asks for less motion (Animation effects).';
+    }
+
+    status.textContent = effectsStatus;
   }
   document.querySelectorAll('[data-fx-choice]').forEach((b) => {
     b.addEventListener('click', () => {
       const next = b.dataset.fxChoice;
       if (next === mode) return;
       setMode(next).then(() => {
-        V.toast(next === 'off' ? 'Visual effects are off.' : next === 'on' ? 'Visual effects are on.' : 'Visual effects follow Windows.');
+        let savedModeMessage;
+
+        if (next === 'off') {
+          savedModeMessage = 'Visual effects are off.';
+        } else if (next === 'on') {
+          savedModeMessage = 'Visual effects are on.';
+        } else {
+          savedModeMessage = 'Visual effects follow Windows.';
+        }
+
+        V.toast(savedModeMessage);
       }).catch((e) => V.toast('Could not save the visual effects setting: ' + ((e && e.message) || e), true));
     });
   });
 
   // ---------- motion helpers ----------
   const motion = () => enabled() && !document.hidden;
-  const keyOf = (el) => el.getAttribute('data-fx-key') || el.getAttribute('data-plugin-id') || el.getAttribute('data-id') || '';
+  const keyOf = (el) => el.dataset.fxKey || el.dataset.pluginId || el.dataset.id || '';
   // The part of the window an element can be seen in: the viewport cut by every scrolling
   // or clipping ancestor (a list in its own scroll box, main).
   function clipOf(el) {
     let top = 0, left = 0, bottom = window.innerHeight, right = window.innerWidth;
-    for (let a = el && el.parentElement; a && a !== document.body; a = a.parentElement) {
+    for (let a = el?.parentElement; a && a !== document.body; a = a.parentElement) {
       const cs = getComputedStyle(a);
       if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
       const r = a.getBoundingClientRect();
@@ -152,7 +170,17 @@
       named.push(el);
     };
     const container = opts.morph;
-    const pick = () => (container ? [...(opts.items ? opts.items(container) : container.children)] : []);
+    const pick = () => {
+      let transitionItems;
+
+      if (container) {
+        transitionItems = [...(opts.items ? opts.items(container) : container.children)];
+      } else {
+        transitionItems = [];
+      }
+
+      return transitionItems;
+    };
     if (container) {
       let n = 0;
       const clip = clipOf(container);
@@ -182,7 +210,7 @@
         // Old elements that left the DOM keep nothing; ones still in it but not chosen must not clash.
         named.forEach((el) => { if (el.isConnected && !seen.has(keyOf(el))) el.style.viewTransitionName = ''; });
       });
-    } catch (e) {
+    } catch (e) { // Unsupported transitions fall back to the ordinary update.
       named.forEach((el) => { el.style.viewTransitionName = ''; el.style.viewTransitionClass = ''; });
       update();
       return Promise.resolve();
@@ -197,6 +225,56 @@
   // A long list (the whole catalog) isn't measured: reading 600+ table rows forces two full
   // layouts (~150 ms). Its first rows just rise in (class fx-fresh, css/fx.css).
   const LONG_LIST = 150;
+  function captureFlipBoxes(list, clip) {
+    const before = new Map();
+    for (const el of list) {
+      const k = keyOf(el);
+      if (!k || before.has(k)) continue;
+      const r = el.getBoundingClientRect();
+      if (inView(r, clip)) before.set(k, r);
+    }
+    return before;
+  }
+
+  function canEnterFlip(k, hadItems, opts) {
+    return opts.enter !== false && (Boolean(k) || !hadItems);
+  }
+
+  function animateFlipItem(el, r, old, allowEnter, entered) {
+    if (old) {
+      const dx = old.left - r.left;
+      const dy = old.top - r.top;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return null;
+      el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }],
+        { duration: T.slow, easing: EASE.out });
+      return 'moved';
+    }
+    if (!allowEnter) return null;
+    el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }],
+      { duration: T.base + 40, easing: EASE.out, delay: Math.min(entered, 14) * 16, fill: 'backwards' });
+    return 'entered';
+  }
+
+  function flipDelta(el, clip, before, state) {
+    const k = keyOf(el);
+    if (k && state.done.has(k)) return;
+    if (k) state.done.add(k);
+    const r = el.getBoundingClientRect();
+    if (!inView(r, clip)) return;
+    const kind = animateFlipItem(el, r, before.get(k), canEnterFlip(k, state.hadItems, state.opts), state.entered);
+    if (kind === 'entered') state.entered++;
+    if (kind) state.animated++;
+  }
+
+  function animateFlipAfter(list, before, clip, opts) {
+    const max = opts.max || 60;
+    const state = { hadItems: before.size > 0, opts, animated: 0, entered: 0, done: new Set() };
+    for (const el of list) {
+      if (state.animated >= max) break;
+      flipDelta(el, clip, before, state);
+    }
+  }
+
   function flip(container, mutate, opts = {}) {
     if (!container || !motion() || !container.getClientRects().length) {
       if (container) container.classList.remove('fx-fresh');
@@ -205,24 +283,13 @@
       return;
     }
     const items = () => [...(opts.items ? opts.items(container) : container.children)];
-    const before = new Map();
-    let clip = null;
-    if (container.childElementCount <= LONG_LIST) {
-      clip = clipOf(container);
-      for (const el of items()) {
-        const k = keyOf(el);
-        if (!k || before.has(k)) continue;
-        const r = el.getBoundingClientRect();
-        if (inView(r, clip)) before.set(k, r);
-      }
-    }
-    const hadItems = before.size > 0;
     if (container.childElementCount > LONG_LIST) {
       container.classList.add('fx-fresh');
       mutate();
       flashMarked(container);
       return;
     }
+    const before = captureFlipBoxes(items(), clipOf(container));
     container.classList.remove('fx-fresh');
     mutate();
     if (container.childElementCount > LONG_LIST) {
@@ -230,39 +297,14 @@
       flashMarked(container);
       return;
     }
-    clip = clipOf(container);
-    const max = opts.max || 60;
-    let animated = 0;
-    let entered = 0;
-    const done = new Set();
-    for (const el of items()) {
-      if (animated >= max) break;
-      const k = keyOf(el);
-      if (k && done.has(k)) continue;
-      if (k) done.add(k);
-      const r = el.getBoundingClientRect();
-      if (!inView(r, clip)) continue;
-      const old = k && before.get(k);
-      if (old) {
-        const dx = old.left - r.left;
-        const dy = old.top - r.top;
-        if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
-        el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }],
-          { duration: T.slow, easing: EASE.out });
-        animated++;
-      } else if (opts.enter !== false && (k || !hadItems)) {
-        el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }],
-          { duration: T.base + 40, easing: EASE.out, delay: Math.min(entered++, 14) * 16, fill: 'backwards' });
-        animated++;
-      }
-    }
+    animateFlipAfter(items(), before, clipOf(container), opts);
     flashMarked(container);
   }
 
   // An element leaves before the list is reloaded: slides out and folds away (rows), or
   // fades and shrinks (tiles). Resolves when it's gone from view; the caller removes it.
   function leave(el) {
-    if (!el || !el.isConnected || !motion()) return Promise.resolve();
+    if (!el?.isConnected || !motion()) return Promise.resolve();
     const parent = el.parentElement;
     const grid = parent && /grid/.test(getComputedStyle(parent).display);
     el.style.pointerEvents = 'none';
@@ -287,7 +329,7 @@
 
   // Removes an element, after a short exit when it has one in css/fx.css (class fx-out).
   function dismiss(el) {
-    if (!el || !el.isConnected) return;
+    if (!el?.isConnected) return;
     if (!motion()) { el.remove(); return; }
     let gone = false;
     const done = () => { if (!gone) { gone = true; el.remove(); } };
@@ -401,7 +443,7 @@
   // Only while the Scan tab of the section shows (app.js showScanTab: Plug-ins hides the hero).
   const want3d = () => {
     const hero = document.getElementById('scan-hero');
-    return enabled() && V.currentSection() === 'scan' && !(hero && hero.hidden);
+    return enabled() && V.currentSection() === 'scan' && !(hero?.hidden);
   };
 
   function sync3d() {
@@ -450,7 +492,7 @@
   document.addEventListener('vext:scantab', () => sync3d());
   // app.js: {phase: 'start', at, expectedMs} then {phase: 'end', ok, found, flagged, message}.
   document.addEventListener('vext:scan', (e) => {
-    const d = (e && e.detail) || {};
+    const d = (e?.detail) || {};
     if (d.phase === 'start') scanState = { running: true, startedAt: d.at || Date.now(), expectedMs: d.expectedMs || 0 };
     else if (d.phase === 'end') scanState = { running: false, startedAt: 0, expectedMs: 0 };
     if (s3d.ctrl) s3d.ctrl.scan(d);
@@ -466,7 +508,19 @@
     T, EASE,                 // durations (ms) and easings, same as the css/fx.css tokens
     swap, flip, leave, dismiss, enter, countUp, pulse, flash, mark,
     // For checks and tests: is the 3D scene mounted, and its frame counter.
-    stats: () => ({ enabled: enabled(), mode, scan3d: s3d.ctrl ? s3d.ctrl.stats() : (s3d.loading ? 'loading' : null) }),
+    stats: () => {
+      let scanStats;
+
+      if (s3d.ctrl) {
+        scanStats = s3d.ctrl.stats();
+      } else if (s3d.loading) {
+        scanStats = 'loading';
+      } else {
+        scanStats = null;
+      }
+
+      return { enabled: enabled(), mode, scan3d: scanStats };
+    },
   };
 
   apply();

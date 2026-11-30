@@ -3,10 +3,9 @@ plugin (app/host_worker.py), tracks its state, and stores editor screenshots.
 
 Only one plugin is open at a time: opening one closes the others.
 
-Formats: VST3 (pedalboard), VST2 and CLAP (VEXT's own ctypes hosts in
+Formats: VST3, VST2 and CLAP (VEXT's own ctypes hosts in
 app/hosting/), and Waves bundles (through their WaveShell VST3/VST2, see
-app/hosting/waves.py). Validated FL-native binaries open experimentally as
-isolated editors only, without an audio or MIDI engine.
+app/hosting/waves.py). FL-native binaries require FL Studio and cannot open here.
 
 Which plugins can open: host_issue() gives the reason a catalog row can't
 (static rules + what the last attempt found); every failed load is recorded
@@ -54,11 +53,16 @@ from collections import deque
 from ctypes import wintypes
 from pathlib import Path
 
-from app import analysis_tap, fl_native, host_worker, logbuf
+from app import analysis_tap, capture_capacity, host_worker, logbuf
 from app.config import IMAGES_DIR, PROJECT_ROOT
-from app.hosting import deps, waves
+from app.hosting import deps, tempo_hint, waves
 
-HOSTABLE_FORMATS = {"VST3", "VST2", "CLAP", "WAVES", "FL-NATIVE"}
+HOST_WORKER_MODULE = "app.host_worker"
+CANNOT_OPEN_PREFIX = "Can't open this plugin: "
+GRAPH_WORKER_UNAVAILABLE = 'graph plugin worker is unavailable'
+
+
+HOSTABLE_FORMATS = {"VST3", "VST2", "CLAP", "WAVES"}
 CAPTURE_TARGETS = ("picture", "file", "clipboard")
 HOSTING_DIR = PROJECT_ROOT / "cache" / "hosting"  # shell-names.json (worker), host-status.json
 STATUS_FILE = HOSTING_DIR / "host-status.json"
@@ -70,7 +74,6 @@ CHECK_JOBS = 2
 
 # host_issue() codes. The first group is found without loading the plugin.
 ISSUE_CODES = {
-    "native_unavailable": "native editor unavailable",
     "format": "can't be hosted outside its app",
     "bitness": "32-bit",
     "missing": "file gone",
@@ -94,17 +97,18 @@ ISSUE_CODES = {
 # Issues "Try again" may get past (host_issue's `retry`): the attempt codes, and
 # a Waves plugin licensed since its shell was last listed (host_open lists it again).
 RETRY_CODES = {"missing_dll", "refused", "timeout", "crashed", "process_failed", "failed", "not_licensed", "memory",
-               "no_output"}
+               "no_output", "bus_layout"}
 NO_OUTPUT_NOTE = "This plugin has no audio output: you hear the input unchanged."
 BITNESS_REASON = ("it is a 32-bit plugin and this copy of VEXT has no 32-bit host "
                   "(reinstall VEXT; in a dev checkout, run tools\\build\\setup_x86_host.ps1)")
 
 _CLOSED = {
-    "editor_only": False, "clock_only": False, "external_editor": False,
+    "editor_only": False,
     "state": "closed", "is_instrument": False, "playing": False, "paused": False,
     "bypass": False, "position_s": 0.0, "duration_s": None, "source": None,
     # 'browser' | 'file' | None: what the plugin is listening to.
     "source_kind": None,
+    "signal": None,  # continuously generated input and its live measurements
     # File playback: dry = played without the plugin (the Audio tab's recording);
     # loop = [start_s, end_s] while a selection loops; recording = the Audio tab's
     # recording is armed (what comes out of the plugin is written while the file plays).
@@ -122,7 +126,7 @@ _CLOSED = {
     "live": None,
     # The editor window (physical pixels, client area), once it exists.
     "editor_hwnd": None, "editor_width": None, "editor_height": None,
-    "message": "", "error": None, "native_hint": None, "native_limitations": [], "native_audition": False,
+    "message": "", "error": None,
     # How it's hosted, once loaded: 'VST3' | 'VST2' | 'CLAP' (a Waves bundle is
     # 'VST3' through its WaveShell), the plugin picked inside a multi-plugin
     # file or shell (e.g. "C1 comp Stereo"), and how long loading took.
@@ -132,9 +136,9 @@ _CLOSED = {
     "dialog": False,
     # Why it couldn't be opened ({code, reason}, see ISSUE_CODES), else None.
     "host_issue": None,
-    # MIDI reaches it (instruments; VST2/CLAP effects with a note input).
-    # pedalboard can't send MIDI to VST3 effects.
+    # MIDI reaches it (instruments, and effects with a note input), or leaves it (MIDI out).
     "accepts_midi": False,
+    "midi_out_capable": False,
     # The output stream that plays now (any source): {driver, device, device_name,
     # hostapi, rate, block, safe, buffer, target_ms, buffer_ms, latency_ms, xruns, peak_out,
     # ahead_ms, starves, load_pct, render_peak_ms}. The last five come from the Plugin buffer
@@ -157,23 +161,30 @@ _CLOSED = {
     # The frame's IN / OUT knobs and Auto-Balance: {in_db, out_db, auto_balance, balance_db
     # (what Auto-Balance applies now), reduction_db (its limiter)}; kept per plugin (gains.json).
     "gain": None,
+    # The host tempo (BPM) the plugin is given (kept per plugin: _tempo_memory), and whether the plugin says it
+    # follows it: {level: declared | likely | unknown, reason} (tempo_hint.py).
+    "tempo_bpm": tempo_hint.DEFAULT_BPM, "tempo_hint": dict(tempo_hint.UNKNOWN),
 }
+# The host tempo chosen per plugin id, kept while the plugin is closed (applied again when it opens).
+_tempo_memory: dict[int, float] = {}
 # source_kind is also 'instrument' while an instrument renders (playable from MIDI).
 
 # What a session's state becomes once its worker is gone (closed or crashed;
 # a crash also sets "error"). Nothing plays, and the editor window is gone.
 _ENDED = {
-    "editor_only": False, "clock_only": False, "external_editor": False,
+    "editor_only": False,
     "state": "closed", "playing": False, "paused": False, "source_kind": None, "live": None, "message": "",
     "editor_hwnd": None, "editor_width": None, "editor_height": None, "audio": None, "recording": False,
 }
 
 # Events after which the browser routing may have changed.
-_ROUTING_EVENTS = {"loaded", "live_started", "live_stopped", "stopped", "playing", "closed"}
+_ROUTING_EVENTS = {"loaded", "live_started", "live_stopped", "instrument_started", "instrument_stopped",
+                   "stopped", "playing", "closed"}
 # Events that carry the output stream, MIDI or instrument state (_Session._audio_event).
 _AUDIO_EVENTS = {"loaded", "playing", "live_started", "instrument_started", "position", "live",
-                 "instrument", "stopped", "paused", "resumed", "live_stopped", "instrument_stopped", "midi", "midi_inputs",
-                 "audition_started", "audition", "audition_stopped"}
+                 "instrument", "stopped", "paused", "resumed", "live_stopped", "instrument_stopped", "midi", "midi_inputs"}
+_AUDIO_EVENTS.update(('signal_started', 'signal', 'signal_stopped'))
+_ROUTING_EVENTS.update(('signal_started', 'signal_stopped'))
 SOUND_CRASHES_FILE = HOSTING_DIR / "sound-crashes.json"
 TAP_DIR = PROJECT_ROOT / "cache" / "analysis"  # the workers' analysis rings, tap-<pid>.bin (app/analysis_tap.py)
 SOUND_PROVEN_S = 5  # an instrument that played this long no longer counts as crashing
@@ -214,7 +225,8 @@ def configure(audio=None, midi=None, memory=None, midi_release=None, midi_tap=No
 def _audio_settings() -> dict:
     if _providers["audio"]:
         return _providers["audio"]()
-    return {"driver": "wasapi", "device": "", "samplerate": 48000, "blocksize": 512, "safe": False, "buffer": "auto"}
+    return {"driver": "wasapi", "device": "", "samplerate": 48000, "blocksize": 512, "safe": False, "buffer": "auto",
+            "priority": "high"}
 
 
 def _auto_balance_on() -> bool:
@@ -227,7 +239,7 @@ def _auto_balance_on() -> bool:
 def _midi_settings() -> dict:
     if _providers["midi"]:
         return _providers["midi"]()
-    return {"inputs": "", "channel": 0, "block_pitchbend": False}
+    return {"inputs": "", "channel": 0, "block_pitchbend": False, "output": ""}
 
 
 class HostError(Exception):
@@ -236,7 +248,7 @@ class HostError(Exception):
 
 def image_path(host_path: str) -> str:
     """Keyed by the plugin's path (not its row id) so it survives rescans."""
-    key = hashlib.sha1(host_path.lower().encode("utf-8")).hexdigest()[:16]
+    key = hashlib.sha1(host_path.lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
     return str(IMAGES_DIR / f"{key}.png")
 
 
@@ -251,7 +263,7 @@ def add_listener(fn) -> None:
 
 
 def _changed() -> None:
-    for fn in list(_listeners):
+    for fn in _listeners:
         try:
             fn()
         except Exception:  # noqa: BLE001 - a listener must never break the host
@@ -263,25 +275,25 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def x86_worker() -> list[str] | None:
     """How to start the 32-bit worker, which hosts 32-bit plugins: the same
-    host_worker run by a 32-bit Python (no pedalboard, no FFmpeg: VST2 only; see
+    host_worker run by a 32-bit Python (no FFmpeg: VST2 only; see
     AGENTS.md "32-bit plugins"). Installed: host32\\vext-host32.exe next to the
     backend (build_host32.ps1); dev: the repo's .python-x86 (tools/build/setup_x86_host.ps1).
     VEXT_HOST32 overrides either. None when this copy of VEXT has none."""
     override = os.environ.get("VEXT_HOST32")
     if override:
         if override.lower().endswith("python.exe"):
-            return [override, "-m", "app.host_worker"]
+            return [override, "-m", HOST_WORKER_MODULE]
         return [override, "--host-worker"]
     if getattr(sys, "frozen", False):
         exe = Path(sys.executable).parent / "host32" / "vext-host32.exe"
         return [str(exe), "--host-worker"] if exe.is_file() else None
     py = _REPO_ROOT / ".python-x86" / "python.exe"
-    return [str(py), "-m", "app.host_worker"] if py.is_file() else None
+    return [str(py), "-m", HOST_WORKER_MODULE] if py.is_file() else None
 
 
 def worker_arch(path: str) -> str:
     """'x86' when `path` is a 32-bit plugin binary (it needs the 32-bit worker), else 'x64'."""
-    if path == "--standby" or os.path.isdir(path):
+    if path in ("--standby", "--capture-server", "--signal", "--browser-direct") or os.path.isdir(path):
         return "x64"  # bundles: a 32-bit-only VST3 bundle isn't hosted (host_issue)
     return "x86" if deps.architecture(path) == "x86" else "x64"
 
@@ -297,17 +309,28 @@ def worker_command(path: str, args: list[str]) -> list[str]:
         return [*base, path, *args]
     if getattr(sys, "frozen", False):
         return [sys.executable, "--host-worker", path, *args]
-    return [sys.executable, "-m", "app.host_worker", path, *args]
+    return [sys.executable, "-m", HOST_WORKER_MODULE, path, *args]
 
 
-def _spawn_worker(path: str, args: list[str], stdin=subprocess.PIPE) -> tuple[subprocess.Popen, "_Job | None"]:
+def _worker_env() -> dict[str, str]:
+    env = os.environ.copy()
+    port = str(_midi_settings().get("output") or "").strip()
+    if port:
+        env["VEXT_MIDI_OUTPUT"] = port
+    else:
+        env.pop("VEXT_MIDI_OUTPUT", None)
+    return env
+
+
+def _spawn_worker(path: str, args: list[str], stdin=subprocess.PIPE,
+                  limit_gb: int | None = None) -> tuple[subprocess.Popen, "_Job | None"]:
     """Starts a worker (no console window) inside a job object that holds the
-    memory limit. Returns (process, job)."""
+    memory limit (`limit_gb` instead of the Configuration one). Returns (process, job)."""
     command = worker_command(path, args)
     # A dev 32-bit worker runs `-m app.host_worker` from another interpreter: from the repo.
     cwd = str(_REPO_ROOT) if "-m" in command[1:3] else None
     proc = subprocess.Popen(
-        command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
+        command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=_worker_env(),
         text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW,
     )
     # stderr is drained here, not by callers, so no call site can forget it and
@@ -315,11 +338,37 @@ def _spawn_worker(path: str, args: list[str], stdin=subprocess.PIPE) -> tuple[su
     # tail that a failure report quotes (_failure_report).
     tag = "standby" if path == "--standby" else os.path.basename(path)
     threading.Thread(target=_drain_stderr, args=(proc, tag), daemon=True).start()
-    return proc, _Job.attach(proc)
+    return proc, _Job.attach(proc, limit_gb)
 
 
 STDERR_TAIL_LINES = 25
 _stderr_tails: dict[int, deque] = {}  # worker pid -> its last stderr lines
+
+# Worker diagnostics that outlive the session (the in-memory tails above do not): only the
+# [vst3] / [editor] / [waves] lines, with a timestamp and the plugin's file name, capped in size.
+WORKER_LOG_PATH = PROJECT_ROOT / "logs" / "worker-stderr.log"
+WORKER_LOG_CAP = 512 * 1024
+WORKER_LOG_PREFIXES = ("[vst3]", "[editor]", "[waves]")
+_worker_log_lock = threading.Lock()
+
+
+def append_worker_log(tag: str, line: str, path: Path = WORKER_LOG_PATH, cap: int = WORKER_LOG_CAP) -> None:
+    """Best-effort append of one worker stderr line to the rotating log. When the file passes `cap`,
+    its oldest half is dropped (cut at a line boundary). Never raises."""
+    try:
+        if not line.startswith(WORKER_LOG_PREFIXES):
+            return
+        stamp = datetime.datetime.now().isoformat(timespec="seconds")
+        with _worker_log_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8", errors="replace") as f:
+                f.write(f"{stamp} [{tag}] {line}\n")
+            if path.stat().st_size > cap:
+                data = path.read_bytes()
+                cut = data.find(b"\n", len(data) // 2)
+                path.write_bytes(data[cut + 1:] if cut >= 0 else data[len(data) // 2:])
+    except Exception:  # noqa: BLE001  diagnostics must never break a worker
+        pass
 
 
 def _drain_stderr(proc: subprocess.Popen, tag: str) -> None:
@@ -331,8 +380,9 @@ def _drain_stderr(proc: subprocess.Popen, tag: str) -> None:
             line = line.rstrip()
             if line:
                 tail.append(line)
+                append_worker_log(tag, line)
                 logbuf.add(f"worker:{tag}", line, "warning")
-    except Exception:  # noqa: BLE001 - best-effort logging, never worth crashing over
+    except Exception:  # noqa: BLE001  # Best-effort logging must not crash the worker.
         pass
 
 
@@ -428,28 +478,28 @@ DEFAULT_MEMORY_LIMIT_GB = 1
 
 _JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
-_JobObjectAssociateCompletionPortInformation, _JobObjectExtendedLimitInformation = 7, 9
+_JobObjectAssociateCompletionPortInformation, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 7, 9
 _JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT = 9
 
 
-class _IO_COUNTERS(ctypes.Structure):
+class _IoCounters(ctypes.Structure):
     _fields_ = [(n, ctypes.c_ulonglong) for n in ("r_ops", "w_ops", "o_ops", "r_bytes", "w_bytes", "o_bytes")]
 
 
-class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+class _JobObjectBasicLimitInformation(ctypes.Structure):
     _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
                 ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
                 ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
                 ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
 
 
-class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-    _fields_ = [("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION), ("IoInfo", _IO_COUNTERS),
+class _JobObjectExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [("BasicLimitInformation", _JobObjectBasicLimitInformation), ("IoInfo", _IoCounters),
                 ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
                 ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
 
-class _JOBOBJECT_ASSOCIATE_COMPLETION_PORT(ctypes.Structure):
+class _JobObjectAssociateCompletionPort(ctypes.Structure):
     _fields_ = [("CompletionKey", ctypes.c_void_p), ("CompletionPort", wintypes.HANDLE)]
 
 
@@ -489,39 +539,39 @@ class _Job:
         _Job._by_key[self.key] = self
 
     @classmethod
-    def attach(cls, proc: subprocess.Popen) -> "_Job | None":
-        """A job for `proc` with the current memory limit; None if Windows
+    def attach(cls, proc: subprocess.Popen, limit_gb: int | None = None) -> "_Job | None":
+        """A job for `proc` with the current memory limit (or `limit_gb`); None if Windows
         refused (the worker then runs without one)."""
         handle = _k32.CreateJobObjectW(None, None)
         if not handle:
             return None
         job = cls(handle)
         try:
-            job.set_limit(memory_limit_gb())
+            job.set_limit(limit_gb or memory_limit_gb())
             port = cls._completion_port()
             if port:
-                assoc = _JOBOBJECT_ASSOCIATE_COMPLETION_PORT(CompletionKey=job.key, CompletionPort=port)
+                assoc = _JobObjectAssociateCompletionPort(CompletionKey=job.key, CompletionPort=port)
                 _k32.SetInformationJobObject(handle, _JobObjectAssociateCompletionPortInformation,
                                              ctypes.byref(assoc), ctypes.sizeof(assoc))
             if not _k32.AssignProcessToJobObject(handle, wintypes.HANDLE(int(proc._handle))):
                 raise OSError(ctypes.get_last_error())
-        except (OSError, AttributeError, ValueError):
+        except (OSError, AttributeError, ValueError, ctypes.ArgumentError):
             job.close()
             return None
         return job
 
     def set_limit(self, gb: int) -> None:
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info = _JobObjectExtendedLimitInformation()
         info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_PROCESS_MEMORY | _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         info.ProcessMemoryLimit = int(gb) * 1024 ** 3
-        if _k32.SetInformationJobObject(self.handle, _JobObjectExtendedLimitInformation, ctypes.byref(info),
+        if _k32.SetInformationJobObject(self.handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info),
                                         ctypes.sizeof(info)):
             self.limit_gb = int(gb)
 
     def peak_mb(self) -> int | None:
         """The most memory a process of the job has committed so far."""
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        if not self.handle or not _k32.QueryInformationJobObject(self.handle, _JobObjectExtendedLimitInformation,
+        info = _JobObjectExtendedLimitInformation()
+        if not self.handle or not _k32.QueryInformationJobObject(self.handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                                                                 ctypes.byref(info), ctypes.sizeof(info), None):
             return None
         return round(info.PeakProcessMemoryUsed / 1024 ** 2)
@@ -565,7 +615,7 @@ def memory_reason(job: "_Job | None") -> str | None:
 
 
 # ---------- the warm standby worker ----------
-# Starting a worker means starting a process and importing numpy, pedalboard and
+# Starting a worker means starting a process and importing numpy and
 # VEXT's hosts (~0.3 s packaged). One worker is kept started and waiting
 # (host_worker --standby); opening a plugin hands it the plugin instead. Each
 # plugin still gets a process of its own: the standby is used once, and a new
@@ -701,7 +751,7 @@ def _terminate(pid: int) -> None:
         k32.CloseHandle(handle)
 
 
-def kill_tree(proc: subprocess.Popen) -> None:
+def kill_tree(proc: subprocess.Popen, immediate: bool = False) -> None:
     """Ends a worker and anything it started (helpers a plugin spawned). By PID:
     only ours. The worker's descendants go first. Packaged, a worker is a
     single process that reuses the backend's _MEI* folder (PyInstaller 6:
@@ -712,6 +762,8 @@ def kill_tree(proc: subprocess.Popen) -> None:
         return
     for pid in reversed(_descendants(proc.pid)):  # grandchildren first
         _terminate(pid)
+    if immediate:
+        _terminate(proc.pid)
     try:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
@@ -747,17 +799,18 @@ class _Session:
         self.tap_path: str | None = None  # the worker's analysis ring file, once it was asked to make it
         self.label: str | None = None  # the catalog's name of the plugin (set by open_plugin)
         self.launch_args = launch[1]  # for the failure report
-        if _arg(self.launch_args, "--format") == "FL-NATIVE":
-            self.state.update(editor_only=True, external_editor=False)
+        self.graph = "--graph" in self.launch_args
         self._logged_errors: set[str] = set()
         # The standby is a 64-bit worker: a 32-bit plugin always starts its own.
-        spare = _take_standby() if worker_arch(launch[0]) == "x64" and _arg(launch[1], "--format") != "FL-NATIVE" else None
+        spare = _take_standby() if worker_arch(launch[0]) == "x64" else None
         if spare is not None:
             # A worker that already started and imported everything: it loads this plugin now.
             self.proc, self.job = spare
             self.timings["standby"] = True
             try:
-                self.proc.stdin.write(json.dumps({"cmd": "load", "path": launch[0], "args": launch[1]}) + "\n")
+                midi_output = str(_midi_settings().get("output") or "").strip()
+                self.proc.stdin.write(json.dumps({"cmd": "load", "path": launch[0], "args": launch[1],
+                                                  "midi_output": midi_output}) + "\n")
                 self.proc.stdin.flush()
             except (OSError, ValueError):
                 kill_tree(self.proc)
@@ -805,162 +858,21 @@ class _Session:
             event = msg.get("event")
             with self.lock:
                 s = self.state
-                if event == "loaded":
-                    self._loaded = True
-                    self.timings.setdefault("loaded", round(time.monotonic() - self.started_at, 3))
-                    self.live_port, self.live_key = msg.get("live_port"), msg.get("live_key")
-                    s.update(state="open", is_instrument=msg.get("is_instrument", False), message="", error=None,
-                             dialog=False, format=msg.get("format"), plugin_name=msg.get("plugin_name"),
-                             load_s=msg.get("load_s"), host_issue=None, no_output=bool(msg.get("no_output")),
-                             no_output_note=NO_OUTPUT_NOTE if msg.get("no_output") else None)
-                    s.update(editor_only=bool(msg.get("editor_only")), clock_only=bool(msg.get("clock_only")),
-                             external_editor=bool(msg.get("external_editor")), native_hint=msg.get("native_hint"),
-                             native_limitations=msg.get("native_limitations") or [], native_audition=bool(msg.get("native_audition")))
-                    if s["format"] == "FL-NATIVE":
-                        s["message"] = msg.get("note") or (fl_native.EDITOR_NOTE if s["editor_only"] else
-                                        fl_native.MIDI_NOTE if s["is_instrument"] else fl_native.AUDIO_NOTE)
-                elif event == "editor":
-                    if "editor" not in self.timings:
-                        ensure_standby(delay=1.0)  # ready for the next plugin, once this one is up
-                    self.timings.setdefault("editor", round(time.monotonic() - self.started_at, 3))
-                    s.update(editor_hwnd=msg.get("hwnd"), editor_width=msg.get("width"),
-                             editor_height=msg.get("height"))
-                    if "hidden" in msg and not self.timings.get("revealed"):
-                        s["editor_hidden"] = bool(msg.get("hidden"))
-                elif event == "gain":
-                    s["gain"] = {k: msg.get(k) for k in ("in_db", "out_db", "auto_balance", "balance_db",
-                                                         "reduction_db")}
-                elif event == "revealed":
-                    self.timings.setdefault("revealed", round(time.monotonic() - self.started_at, 3))
-                    s["editor_hidden"] = False
-                elif event == "status":
-                    s["message"] = msg.get("message", "")
-                    s["dialog"] = bool(msg.get("dialog"))
-                elif event == "playing":
-                    # The note says why playback differs from the settings (device gone, rate refused).
-                    self._now_playing = " ".join(filter(None, [f"Playing {msg.get('file', '')}.", msg.get("note")]))
-                    paused = bool(msg.get("paused"))
-                    s.update(playing=True, paused=paused, duration_s=msg.get("duration_s"), source=msg.get("source"),
-                             source_kind="file", live=None, message="Paused" if paused else self._now_playing,
-                             error=None, dry=bool(msg.get("dry")), loop=msg.get("loop"), mix=bool(msg.get("mix")),
-                             buffering=True)  # the Plugin buffer fills first
-                    self._set_position(msg)
-                elif event == "position":
-                    self._set_position(msg)
-                    if msg.get("rec_dirty"):
-                        _record_news({"dirty": msg["rec_dirty"]})
-                elif event == "record":
-                    s["recording"] = bool(msg.get("on"))
-                    _record_news({k: v for k, v in msg.items() if k != "event"})
-                elif event == "paused":
-                    s.update(paused=True, message="Paused")
-                    self._set_position(msg)
-                elif event == "resumed":
-                    s.update(paused=False, message=self._now_playing if s["playing"] else s["message"])
-                    self._set_position(msg)
-                elif event == "live_started":
-                    s.update(playing=False, paused=False, source_kind="browser", error=None,
-                             live={"rate": msg.get("rate"), "out_rate": msg.get("out_rate"), "block": msg.get("block"),
-                                   "frames_in": 0, "frames_out": 0, "underruns": 0, "dropped": 0, "buffer_ms": 0.0,
-                                   "latency_ms": None, "peak_in": 0.0, "peak_out": 0.0, "connected": False},
-                             message=" ".join(filter(None, ["Playing the browser's audio through the plugin.",
-                                                            msg.get("note")])))
-                elif event == "live":
-                    if s["live"] is not None:
-                        s["live"] = {**s["live"], **{k: v for k, v in msg.items() if k != "event"}}
-                elif event == "live_stopped":
-                    s["live"] = None
-                    if s["source_kind"] == "browser":
-                        s.update(source_kind=None, message="")
-                elif event == "bypass":
-                    s["bypass"] = bool(msg.get("on"))
-                elif event == "mix":
-                    s["mix"] = bool(msg.get("on"))
-                elif event == "hotkey":
-                    s["space_seq"] = int(msg.get("seq") or 0)
-                elif event == "stopped":
-                    s.update(playing=False, paused=False, mix=False, buffering=False,
-                             message="Finished" if msg.get("finished") else "")
-                    self._set_position(msg)
-                elif event == "error":
-                    s["error"] = msg.get("message") or "unknown error"
-                    self._log_error(s["error"], msg.get("code"))
-                    if not self._loaded and msg.get("code"):
-                        reason = (msg.get("message") or "").removeprefix("Can't open this plugin: ")
-                        self._issue = {"code": msg["code"], "reason": reason}
-                elif event == "ack":
-                    waiter = self._acks.get(msg.get("id"))
-                    if waiter:
-                        waiter["error"] = msg.get("error")
-                        waiter["done"].set()
-                elif event == "closed":
-                    clean_exit = True
-                    s.update(_ENDED)
+                _session_window_event(self, s, event, msg)
+                _session_playback_event(self, s, event, msg)
+                _session_live_event(self, s, event, msg)
+                clean_exit = _session_result_event(self, s, event, msg, clean_exit)
                 if "balance_db" in msg and s["gain"] is not None and event != "gain":
                     s["gain"] = {**s["gain"], "balance_db": msg["balance_db"],
                                  "reduction_db": msg.get("reduction_db", 0.0)}
                 if event in _AUDIO_EVENTS:
                     self._audio_event(event, msg)
             if event in _AUDIO_EVENTS:
-                self._transport_event(event, msg)
-            if event == "loaded":
-                # Recorded now, not at close: the Playground lists it again at once.
-                record_result(self.host_path, ok=True, load_s=msg.get("load_s"),
-                              native_adapter=fl_native.ADAPTER_VERSION if self.state.get("format") == "FL-NATIVE" else None)
-                threading.Thread(target=self._after_load, daemon=True).start()
+                self._transport_event(event)
+            _session_loaded_event(self, event, msg)
             if event in _ROUTING_EVENTS:
                 _changed()
-        try:
-            self.proc.wait(timeout=5)  # the job reports a hit memory limit before the process is gone
-        except subprocess.TimeoutExpired:
-            pass
-        self._drop_tap()
-        from app import tempo
-        tempo.release_transport(self.proc.pid)
-        memory = memory_reason(self.job)
-        if self.state.get("recording"):
-            _record_news({"on": False, "ended": True})
-        with self.lock:
-            self.state.update(_ENDED, editor_hidden=False)
-            if memory and not self.closing:
-                # Whatever it reported, the cause is the limit: say so.
-                self._issue = {"code": "memory", "reason": memory}
-                self.state["error"] = f"Can't open this plugin: {memory}." if not self._loaded else (
-                    f"The plugin stopped: {memory}.")
-            elif not clean_exit and not self.closing and not self._issue:
-                self.state["error"] = "The plugin host stopped unexpectedly (the plugin may have crashed)."
-            self._sound_crash(clean_exit)
-            if not self._loaded and not self.closing:
-                issue = self._issue or {"code": "crashed", "reason": "the plugin crashed while loading"}
-                self.state.update(host_issue={**issue, "retry": issue["code"] in RETRY_CODES}, dialog=False)
-                record_result(self.host_path, ok=False, **issue,
-                              native_adapter=fl_native.ADAPTER_VERSION if _arg(self.launch_args, "--format") == "FL-NATIVE" else None)
-            for waiter in self._acks.values():
-                waiter["done"].set()
-            if self.job:
-                self.state["memory"] = {"limit_gb": self.job.limit_gb, "peak_mb": self.job.peak_mb()}
-            error = self.state.get("error") if not self.closing else None
-            crashed = error is not None and not clean_exit and bool(self.proc.returncode)
-            if crashed and error.startswith("The plugin host stopped unexpectedly"):
-                # The status line says what kind of crash; the Log has the rest.
-                kind = _EXIT_CODES.get((self.proc.returncode or 0) & 0xFFFFFFFF)
-                if kind:
-                    self.state["error"] = f"The plugin host crashed: {kind.split(':')[0]}. Details are in the Log."
-        if error:
-            report = self._failure_report(error, clean_exit)
-            logbuf.add(self._log_source(), report, "error")
-            if crashed:
-                threading.Thread(target=self._log_windows_report, args=(self.proc.pid,), daemon=True).start()
-        _stderr_tails.pop(self.proc.pid, None)
-        if self.job:
-            self.job.close()
-        native_data = _arg(self.launch_args, "--native-data")
-        if native_data and self.proc.poll() is not None:
-            try:
-                fl_native.cleanup(native_data)
-            except (OSError, ValueError) as exc:
-                logbuf.add(self._log_source(), f"Native editor workspace cleanup: {exc}", "warning")
-        _changed()
+        _session_reader_closed(self, clean_exit)
 
     def _log_source(self) -> str:
         return f"host:{self.label or os.path.basename(self.host_path)}"
@@ -996,6 +908,11 @@ class _Session:
             lines.append(f"  Memory:      peak {mem['peak_mb']:.0f} MB{limit}")
         origin = "the pre-started standby worker" if self.timings.get("standby") else "a worker started for it"
         lines.append(f"  Worker:      pid {self.proc.pid}, {origin}; options: {' '.join(self.launch_args) or '(none)'}")
+        lines.extend(self._failure_output_lines(error, clean_exit))
+        return "\n".join(lines)
+
+    def _failure_output_lines(self, error, clean_exit) -> list[str]:
+        lines = []
         others = [m for m in self._logged_errors if m != error]
         if others:
             lines.append("  Earlier errors from the worker:")
@@ -1006,7 +923,7 @@ class _Session:
             lines += [f"    {t}" for t in tail]
         elif not clean_exit:
             lines.append("  Worker output: none (a native crash usually ends the process before anything is written)")
-        return "\n".join(lines)
+        return lines
 
     def _log_windows_report(self, pid: int) -> None:
         report = windows_crash_report(pid)
@@ -1024,7 +941,7 @@ class _Session:
             f"  {_crash_hint(report, self.host_path)}",
         ]), "error")
 
-    def command(self, cmd: str, timeout: float = 5, **fields) -> None:
+    def command(self, cmd: str, timeout: float = 5, strict: bool = False, **fields):
         """Sends one command and waits until the worker has applied it. Raises
         HostError with the worker's reason if it refused. A slow worker isn't
         an error: the state returned afterwards just doesn't reflect it yet."""
@@ -1036,12 +953,15 @@ class _Session:
             self._acks[command_id] = waiter
         try:
             self.send(cmd, id=command_id, **fields)
-            waiter["done"].wait(timeout)
+            completed = waiter["done"].wait(timeout)
         finally:
             with self.lock:
                 self._acks.pop(command_id, None)
+        if strict and (not completed or not self.alive()):
+            raise HostError("plugin worker timed out or exited")
         if waiter["error"]:
             raise HostError(waiter["error"])
+        return waiter.get("result")
 
     def snapshot(self) -> dict:
         job = self.job
@@ -1073,56 +993,89 @@ class _Session:
             except (OSError, ValueError):
                 raise HostError("the plugin window is not open") from None
 
-    def _transport_event(self, event: str, msg: dict) -> None:
-        """Publish after releasing the session lock: listeners inspect sessions."""
-        from app import tempo
-        s = self.snapshot()
-        if event in ("playing", "live_started", "instrument_started", "resumed"):
-            tempo.set_transport(not msg.get("paused", False), msg.get("position_s", 0), owner=self.proc.pid)
-        elif event in ("paused", "stopped", "live_stopped", "instrument_stopped"):
-            tempo.release_transport(self.proc.pid, msg.get("position_s"))
-            if not s.get("editor_only"):
-                try:
-                    self.send("transport", playing=False)
-                except HostError:
-                    pass
-        elif event == "position" and s.get("source_kind") == "file":
-            tempo.set_transport(bool(s.get("playing") and not s.get("paused")), msg.get("position_s"), owner=self.proc.pid)
+    def _transport_event(self, event: str) -> None:
+        """Stop plugin transport when playback finishes in the worker. `idle`: the worker keeps the transport
+        running if another playback has started since (a late stop of the previous one)."""
+        if event in ("paused", "stopped", "live_stopped", "signal_stopped", "instrument_stopped"):
+            try:
+                self.send("transport", playing=False, idle=True)
+            except HostError:
+                pass
+
+    def set_tempo(self, bpm: float) -> None:
+        """Sends the host tempo to the worker now if the plugin is open; otherwise _after_load sends it."""
+        with self.lock:
+            self.state["tempo_bpm"] = bpm
+            open_now = self.state["state"] == "open"
+        if open_now:
+            try:
+                self.send("transport", bpm=bpm)
+            except HostError:
+                pass
 
     def _audio_event(self, event: str, msg: dict) -> None:
         """State from the worker's audio and MIDI events (under self.lock)."""
         s = self.state
+        self._signal_audio_event(event, msg)
         if event == "loaded":
             s.update(accepts_midi=bool(msg.get("accepts_midi")),
+                     midi_out_capable=bool(msg.get("midi_out_capable")),
                      midi={"inputs": None, "count": 0, "last": "", "held": 0})
-        elif event == "audition_started":
-            s.update(audio={**(msg.get("audio") or {}), "xruns": 0, "peak_out": 0.0},
-                     source_kind="editor", error=None)
         elif event in ("playing", "live_started", "instrument_started"):
-            s["audio"] = {**(msg.get("audio") or {}), "xruns": 0, "peak_out": 0.0}
-            if event == "instrument_started":
-                self._sound_since = time.monotonic()
-                s.update(source_kind="instrument", sound_off=None, error=None, message=msg.get("note") or "")
-        elif event in ("position", "live", "instrument", "audition"):
-            if s["audio"] is not None:
-                keys = ("xruns", "peak_out", "latency_ms", "ahead_ms", "target_ms", "starves", "load_pct",
-                        "render_peak_ms")
-                s["audio"] = {**s["audio"], **{k: msg[k] for k in keys if k in msg}}
-            if event == "instrument" and s["midi"] is not None and "held" in msg:
-                s["midi"] = {**s["midi"], "held": msg["held"]}
-            if (event == "instrument" and self._sound_since and not self._sound_proven
-                    and time.monotonic() - self._sound_since > SOUND_PROVEN_S):
-                self._sound_proven = True  # it plays: a crash recorded earlier no longer holds
-                threading.Thread(target=clear_sound_crash, args=(self.host_path,), daemon=True).start()
-        elif event == "audition_stopped":
-            s.update(audio=None, source_kind=None)
+            self._audio_started_event(event, msg)
+        elif event in ("position", "live", "signal", "instrument"):
+            self._audio_progress(event, msg)
         elif event in ("stopped", "live_stopped", "instrument_stopped"):
-            s["audio"] = None
-            if event == "instrument_stopped":
-                self._sound_since = None
-                if s["source_kind"] == "instrument":
-                    s.update(source_kind=None, message="")
-        elif event == "midi":
+            self._audio_stopped_event(event)
+        elif event in ("midi", "midi_inputs"):
+            self._midi_audio_event(event, msg)
+
+    def _audio_started_event(self, event: str, msg: dict) -> None:
+        s = self.state
+        s["audio"] = {**(msg.get("audio") or {}), "xruns": 0, "peak_out": 0.0}
+        if event == "instrument_started":
+            self._sound_since = time.monotonic()
+            s.update(source_kind="instrument", sound_off=None, error=None, message=msg.get("note") or "")
+
+    def _audio_stopped_event(self, event: str) -> None:
+        s = self.state
+        s["audio"] = None
+        if event == "instrument_stopped":
+            self._sound_since = None
+            if s["source_kind"] == "instrument":
+                s.update(source_kind=None, message="")
+
+    def _signal_audio_event(self, event, msg) -> None:
+        s = self.state
+        if event == 'signal_started':
+            s.update(audio=msg.get('audio') or {}, source_kind='signal', playing=False,
+                     signal={'on': True, 'frames_out': 0, 'note': msg.get('note', '')}, live=None, error=None,
+                     message=' '.join(filter(None, ['Playing the signal in real time.', msg.get('note')])))
+        elif event == 'signal':
+            s['signal'] = {**(s.get('signal') or {}), **{k: v for k, v in msg.items() if k != 'event'}}
+        elif event == 'signal_stopped':
+            s.update(signal=None, audio=None)
+            if s.get('source_kind') == 'signal':
+                s.update(source_kind=None, message='')
+        elif event in ('playing', 'live_started', 'instrument_started', 'stopped', 'closed'):
+            s['signal'] = None
+
+    def _audio_progress(self, event, msg) -> None:
+        s = self.state
+        if s["audio"] is not None:
+            keys = ("xruns", "peak_out", "latency_ms", "ahead_ms", "target_ms", "starves", "load_pct",
+                    "render_peak_ms")
+            s["audio"] = {**s["audio"], **{k: msg[k] for k in keys if k in msg}}
+        if event == "instrument" and s["midi"] is not None and "held" in msg:
+            s["midi"] = {**s["midi"], "held": msg["held"]}
+        if (event == "instrument" and self._sound_since and not self._sound_proven
+                and time.monotonic() - self._sound_since > SOUND_PROVEN_S):
+            self._sound_proven = True  # it plays: a crash recorded earlier no longer holds
+            threading.Thread(target=clear_sound_crash, args=(self.host_path,), daemon=True).start()
+
+    def _midi_audio_event(self, event, msg) -> None:
+        s = self.state
+        if event == "midi":
             s["midi"] = {**(s["midi"] or {}), **{k: msg[k] for k in ("count", "last", "held") if k in msg}}
             if msg.get("recent") and _providers["midi_tap"]:
                 try:
@@ -1151,25 +1104,12 @@ class _Session:
             threading.Thread(target=analysis_tap.remove, args=(path,), daemon=True).start()
 
     def _after_load(self) -> None:
-        """Right after loading: its analysis ring, its saved IN / OUT gains, the MIDI inputs and,
+        """Right after loading: its analysis ring, default IN / OUT gains, the MIDI inputs and,
         for an instrument, its sound (unless it crashed the last time it played)."""
-        from app import tempo
-        if self.snapshot().get("format") == "FL-NATIVE" or not self.snapshot().get("editor_only"):
-            self.send("tempo", bpm=tempo.state()["bpm"])
         if self.snapshot().get("editor_only"):
-            self.send("transport", **tempo.transport_state())
             return
         self._send_tap()  # first: an instrument's sound starts below
-        try:
-            gain = saved_gain(self.host_path)
-            # Auto Level Compensation: on at every open, whatever was saved (the frame can still turn it off).
-            if _auto_balance_on():
-                gain["auto_balance"] = True
-            self.command("gain", timeout=5, **gain)
-        except HostError:
-            pass
-        if self.snapshot().get("format") == "FL-NATIVE" and not self.snapshot().get("is_instrument"):
-            return  # Native effects do not take musical MIDI.
+        self._send_initial_gain()
         midi = _midi_settings()
         _release_midi()
         try:
@@ -1177,13 +1117,23 @@ class _Session:
                          block_pitchbend=midi.get("block_pitchbend", False), reserved=midi.get("reserved", []))
         except HostError:
             pass
+        if midi.get("output"):
+            try:
+                self.command("midi_output", timeout=10, port=midi["output"])
+            except HostError:
+                pass
+        with self.lock:
+            bpm = self.state.get("tempo_bpm", tempo_hint.DEFAULT_BPM)
+        if bpm != tempo_hint.DEFAULT_BPM:  # the worker starts at the default: give it the chosen tempo
+            try:
+                self.command("transport", timeout=5, bpm=bpm)
+            except HostError:
+                pass
         with self.lock:
             instrument = self.state["is_instrument"]
         if not instrument or self.closing:
             return
         crash = sound_crash(self.host_path)
-        if self.snapshot().get("format") == "FL-NATIVE" and crash and crash.get("native_adapter") != fl_native.ADAPTER_VERSION:
-            crash = None
         if crash:
             with self.lock:
                 self.state["sound_off"] = (f"It crashed the last time VEXT played it ({crash['at'][:10]}), so its "
@@ -1194,6 +1144,15 @@ class _Session:
         except HostError as e:
             with self.lock:
                 self.state["error"] = str(e)
+
+    def _send_initial_gain(self) -> None:
+        try:
+            gain = dict(_GAIN_DEFAULT)
+            if _auto_balance_on():
+                gain["auto_balance"] = True
+            self.command("gain", timeout=5, **gain)
+        except HostError:
+            pass
 
     def start_sound(self) -> None:
         """Starts the instrument's sound with the current audio settings."""
@@ -1209,7 +1168,7 @@ class _Session:
         if self._sound_since is None or clean_exit or self.closing:
             return
         self._sound_since = None
-        record_sound_crash(self.host_path, fl_native.ADAPTER_VERSION if _arg(self.launch_args, "--format") == "FL-NATIVE" else None)
+        record_sound_crash(self.host_path)
         self.state["error"] = ("The instrument crashed while VEXT played it. Open it again to see its window: "
                                "its sound stays off until you turn it on.")
 
@@ -1237,7 +1196,7 @@ def _open_session(plugin_id: int) -> _Session:
     """The session to send a playback command to: open and audio-capable."""
     s = _loaded_session(plugin_id)
     if s.snapshot().get("editor_only"):
-        raise HostError(fl_native.EDITOR_NOTE)
+        raise HostError("this plugin has no audio processing support")
     return s
 
 
@@ -1245,24 +1204,17 @@ def launch_target(host_path: str, fmt: str, name: str | None = None) -> tuple[st
     """(file the worker opens, its options) for a catalog row. Raises HostError
     if the format can't be hosted or a Waves bundle has no shell."""
     cache = ["--cache", str(HOSTING_DIR)]
-    if fmt == "FL-NATIVE":
-        try:
-            binary, _, entry = fl_native.resolve(host_path)
-        except (ValueError, OSError) as exc:
-            raise HostError(str(exc)) from None
-        options = ["--format", fmt, "--native-data", fl_native.new_workspace()]
-        if entry.get("audition"):
-            audio = _audio_settings()
-            options += ["--rate", str(int(audio.get("samplerate") or 48000)),
-                        "--block", str(int(audio.get("blocksize") or 512))]
-        return str(binary), options
     if fmt == "WAVES":
-        shell = waves.find_shell(host_path)
+        shell = waves.find_shell_for(host_path, _choice_names)
         if shell is None:
             version = waves.bundle_version(host_path) or "?"
             raise HostError(f"no 64-bit WaveShell V{version} is installed (reinstall it from Waves Central)")
         path, shell_fmt = shell
-        return path, ["--format", shell_fmt, "--waves", waves.bundle_name(host_path), *cache]
+        # The other shells of the version: the worker tries them if this one doesn't offer the plugin.
+        others = [p for p, f in waves.candidate_shells(host_path) if p != path and f == "VST3"] \
+            if shell_fmt == "VST3" else []
+        return path, ["--format", shell_fmt, "--waves", waves.plugin_name(host_path),
+                      *(["--waves-shells", "|".join(others)] if others else []), *cache]
     if fmt in ("VST3", "VST2", "CLAP"):
         return host_path, ["--format", fmt, *(["--hint", name] if name else []), *cache]
     raise HostError(_format_reason(fmt))
@@ -1276,14 +1228,18 @@ def open_plugin(plugin_id: int, host_path: str, fmt: str, name: str | None = Non
     path, args = launch_target(host_path, fmt, name)
     if framed:
         args = [*args, "--hidden"]
-    if not os.path.exists(host_path):
+    if not os.path.exists(waves.bundle_path(host_path) if fmt == "WAVES" else host_path):
         raise HostError("the plugin file no longer exists")
+    from app import browser_direct
+    browser_direct.stop_stream()  # release ASIO / exclusive device before the plugin opens it
     with _sessions_lock:
         for other in [pid for pid in _sessions if pid != plugin_id]:
             close(other)
         if not _session(plugin_id):
             _sessions[plugin_id] = s = _Session(host_path, (path, args))
             s.label = name  # the catalog's name: what the Analyzer calls it (active_tap)
+            with s.lock:
+                s.state["tempo_bpm"] = _tempo_memory.get(plugin_id, tempo_hint.DEFAULT_BPM)
     return state(plugin_id)
 
 
@@ -1291,16 +1247,38 @@ def reveal(plugin_id: int) -> dict:
     """Shows an editor opened framed that no frame will reveal (the shell
     couldn't adopt it): it stays a window of its own."""
     s = _session(plugin_id)
-    if s and (s.snapshot()["editor_hidden"] or s.snapshot().get("external_editor")):
+    if s and s.snapshot()["editor_hidden"]:
         s.command("reveal", timeout=3)
     return state(plugin_id)
+
+
+def active_plugin_identity() -> dict | None:
+    """Identity and current host snapshot of the active legacy Single session."""
+    with _sessions_lock:
+        live = [(pid, session) for pid, session in _sessions.items() if session.alive()]
+    if not live:
+        return None
+    plugin_id, session = live[0]
+    snapshot = session.snapshot()
+    return {"plugin_id": plugin_id, "host_path": session.host_path,
+            "format": snapshot.get("format"), "name": session.label, "state": snapshot}
+
+
+def get_plugin_state(plugin_id: int):
+    """Capture the open Single plugin's opaque state on its editor thread."""
+    return _loaded_session(plugin_id).command("graph_get_state", timeout=10, strict=True)
+
+
+def set_plugin_state(plugin_id: int, state: dict):
+    """Restore a captured Single state on its editor thread."""
+    return _loaded_session(plugin_id).command("graph_set_state", timeout=10, strict=True, state=state)
 
 
 # ---------- which plugins can open ----------
 
 def _format_reason(fmt: str) -> str:
     if fmt == "FL-NATIVE":
-        return "This FL native editor is not supported by the experimental adapter."
+        return "FL-NATIVE plugins require FL Studio and can't be hosted"
     return f"{fmt} plugins can't be hosted"
 
 
@@ -1310,12 +1288,29 @@ _status: dict | None = None  # host_path (lower) -> {ok, code, reason, at, mtime
 
 def _file_time(path: str) -> float | None:
     """The plugin's modification time (a bundle's binary for VST3 bundles): a
-    reinstall or update makes an old result stale."""
+    reinstall or update makes an old result stale. A Waves shell plugin's file is its
+    bundle's (waves.bundle_path), so its result goes stale with the bundle."""
+    path = waves.bundle_path(path)
     target = deps.vst3_binary(path) if os.path.isdir(path) else path
     try:
         return round(os.path.getmtime(target or path), 1)
     except OSError:
         return None
+
+
+# bus_layout failures written before the native host (2026-11-28) came from the old pedalboard host,
+# whose channel check refused stereo-less Waves plugins (Doppler Mono, Enigma Mono...): tested again.
+BUS_LAYOUT_SINCE = "2026-11-28"
+OLD_BUS_LAYOUT_TEXT = "doesn't take stereo audio"
+
+
+def _stale_record(entry: dict) -> bool:
+    if entry.get("ok"):
+        return False
+    if entry.get("code") == "no_output":
+        return True
+    return entry.get("code") == "bus_layout" and (OLD_BUS_LAYOUT_TEXT in (entry.get("reason") or "")
+                                                  or str(entry.get("at") or "") < BUS_LAYOUT_SINCE)
 
 
 def _load_status() -> dict:
@@ -1327,18 +1322,18 @@ def _load_status() -> dict:
         except (OSError, ValueError):
             _status = {}
         # Plugins without an audio output open since 2026-10-15 (app/hosting/vst3.py):
-        # an old "no_output" failure no longer holds.
-        for key in [k for k, v in _status.items() if not v.get("ok") and v.get("code") == "no_output"]:
+        # an old "no_output" failure no longer holds. Likewise the old host's bus_layout failures.
+        for key in [k for k, v in _status.items() if isinstance(v, dict) and _stale_record(v)]:
             del _status[key]
     return _status
 
 
 def record_result(host_path: str, ok: bool, code: str | None = None, reason: str | None = None,
-                  load_s: float | None = None, native_adapter: int | None = None) -> None:
+                  load_s: float | None = None) -> None:
     """Remembers whether a plugin opened (or why not), for host_issue()."""
     entry = {"ok": ok, "code": None if ok else code, "reason": None if ok else reason,
              "at": datetime.datetime.now().isoformat(timespec="seconds"), "mtime": _file_time(host_path),
-             "load_s": load_s, "native_adapter": native_adapter}
+             "load_s": load_s}
     with _status_lock:
         status = _load_status()
         status[host_path.lower()] = entry
@@ -1373,7 +1368,9 @@ def last_result(host_path: str) -> dict | None:
     """The last recorded attempt for this plugin, if the file hasn't changed since."""
     with _status_lock:
         entry = _load_status().get(host_path.lower())
-    if entry and entry.get("mtime") == _file_time(host_path):
+    # A bus_layout failure with no file time never counts as current: it can't tell whether the plugin changed.
+    unknown_time = entry is not None and entry.get("mtime") is None and entry.get("code") == "bus_layout"
+    if entry and not unknown_time and entry.get("mtime") == _file_time(host_path):
         return entry
     return None
 
@@ -1405,52 +1402,127 @@ def _host_issue(row, quarantined_paths: set, shell_names: dict | None) -> dict |
         return {"code": "flagged", "reason": f"it is flagged in the catalog ({row['status_reason'] or row['status']})"}
     if path in quarantined_paths:
         return {"code": "quarantined", "reason": "it is in the quarantine"}
-    if not os.path.exists(path):
+    if not os.path.exists(waves.bundle_path(path) if fmt == "WAVES" else path):
         return {"code": "missing", "reason": "the plugin file no longer exists"}
-    if row["bitness"] == 32:
-        # The 32-bit worker hosts VST2 only: 32-bit VST3 would need pedalboard, which has no 32-bit build.
+    issue = _bitness_host_issue(fmt, row["bitness"])
+    if issue is not None:
+        return issue
+    issue = _format_host_issue(fmt, path, shell_names)
+    if issue is not None:
+        return issue
+    recorded = _recorded_host_issue(path, fmt)
+    if recorded and recorded["code"] == "bus_layout" and fmt == "WAVES":
+        return None  # a shell offers this plugin (checked just above): the worker tests its channel layout again
+    return recorded
+
+
+def _format_host_issue(fmt, path, shell_names) -> dict | None:
+    if fmt == "VST3" and os.path.isdir(path):
+        issue = _vst3_bundle_issue(path)
+        if issue is not None:
+            return issue
+    if fmt == "WAVES":
+        issue = _waves_host_issue(path, shell_names)
+        if issue is not None:
+            return issue
+    return None
+
+
+def _bitness_host_issue(fmt, bitness) -> dict | None:
+    if bitness == 32:
+        # The 32-bit worker hosts VST2 only.
         if fmt != "VST2":
             return {"code": "bitness", "reason": f"it is a 32-bit {fmt} plugin (VEXT hosts 32-bit VST2 only)"}
         if x86_worker() is None:
             return {"code": "bitness", "reason": BITNESS_REASON}
-    if fmt == "FL-NATIVE":
-        unavailable = fl_native.issue(path)
-        if unavailable:
-            return unavailable
-    if fmt == "VST3" and os.path.isdir(path) and deps.vst3_binary(path) is None:
+    return None
+
+
+def _vst3_bundle_issue(path) -> dict | None:
+    if deps.vst3_binary(path) is None:
         if "x86-win" in deps.bundle_arches(path):
             return {"code": "bitness", "reason": "it is a 32-bit plugin (its bundle has no 64-bit binary)"}
         return {"code": "damaged", "reason": "the bundle has no Windows 64-bit binary"}
-    if fmt == "WAVES":
-        shell = waves.find_shell(path)
-        if shell is None:
-            return {"code": "no_shell", "reason": f"no 64-bit WaveShell V{waves.bundle_version(path) or '?'} "
-                                                  "is installed"}
-        names = _cached_shell_names(shell[0], shell_names if shell_names is not None else _shell_names_cache())
-        if names is not None and not waves.pick(waves.bundle_name(path), names):
-            return {"code": "not_licensed", "reason": "the Waves shell doesn't offer it: most likely it isn't "
-                                                      "licensed (check Waves Central)"}
+    return None
+
+
+def _waves_host_issue(path, shell_names) -> dict | None:
+    cache = shell_names if shell_names is not None else _shell_names_cache()
+    shell = waves.find_shell(path)
+    if shell is None:
+        return {"code": "no_shell", "reason": f"no 64-bit WaveShell V{waves.bundle_version(path) or '?'} "
+                                              "is installed"}
+    listed = [(s, _cached_shell_names(s[0], cache)) for s in waves.candidate_shells(path)]
+    if any(names is None for _s, names in listed):
+        return None  # a shell of the version not listed yet: it may offer the plugin (openable as far as VEXT knows)
+    chosen = waves.find_shell_for(path, lambda s: _cached_shell_names(s, cache))
+    if waves.pick(waves.plugin_name(path), _cached_shell_names(chosen[0], cache)):
+        return None
+    checked = ", ".join(f"{waves.shell_label(s[0])} (lists {len(names)} plugins)" for s, names in listed)
+    return {"code": "not_licensed", "reason": f"the Waves shell doesn't offer it (checked {checked}): most likely "
+                                              "it isn't licensed (check Waves Central)"}
+
+
+def _recorded_host_issue(path, fmt) -> dict | None:
     last = last_result(path)
     # A "32-bit" failure recorded before this copy had its 32-bit host no longer holds.
-    stale = last and ((last["code"] == "bitness" and fmt == "VST2" and x86_worker() is not None)
-                      or (fmt == "FL-NATIVE" and last.get("native_adapter") != fl_native.ADAPTER_VERSION))
+    stale = last and last["code"] == "bitness" and fmt == "VST2" and x86_worker() is not None
     if last and not last["ok"] and not stale:
         return {"code": last["code"] or "failed", "reason": last["reason"] or "it failed to load", "at": last["at"]}
     return None
 
 
+# Listing a shell loads every plugin it offers at once: far more memory than one plugin needs.
+SHELL_LISTING_LIMIT_GB = 8
+SHELL_LISTING_TIMEOUT_S = 1200.0
+
+
+def list_shell_names(shell: str, timeout: float = SHELL_LISTING_TIMEOUT_S, refresh: bool = False) -> list[str] | None:
+    """The plugins a Waves shell offers, listed by a host worker (--list-shell: it has to load
+    every one, ~20 s) and cached per shell file, so this is slow only the first time. `refresh`
+    lists them again even when cached (a plugin was licensed or removed: app/waves_watch.py).
+    None when the worker couldn't list them."""
+    if not refresh:
+        cached = waves.cached_shell_names(shell)
+        if cached is not None:
+            return cached
+    HOSTING_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        proc, job = _spawn_worker(shell, ["--format", "VST3", "--cache", str(HOSTING_DIR), "--list-shell",
+                                          *(["--refresh"] if refresh else [])],
+                                  stdin=subprocess.DEVNULL, limit_gb=SHELL_LISTING_LIMIT_GB)
+    except (HostError, OSError):
+        return None
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+    finally:
+        kill_tree(proc)
+        if job:
+            job.close()
+    return waves.cached_shell_names(shell)
+
+
+def _choice_names(shell: str) -> list[str] | None:
+    """A shell's plugin names, to choose the shell a plugin opens through: the cache, else listed by a
+    worker (list_shell_names: no worker when the cache has it). None for a file that can't be listed."""
+    if not shell.lower().endswith(".vst3") or not os.path.isfile(shell):
+        return None
+    return list_shell_names(shell)
+
+
 def forget_shell_names(host_path: str) -> None:
-    """Drops the cached plugin list of a Waves bundle's shell, so the next open
-    lists it again (a shell only lists what's licensed, and licensing a plugin
+    """Drops the cached plugin lists of a Waves bundle's shells, so the next open
+    lists them again (a shell only lists what's licensed, and licensing a plugin
     in Waves Central doesn't change the shell file the cache is keyed on)."""
-    shell = waves.find_shell(host_path)
-    if shell is None:
+    prefixes = tuple(s.lower() + "|" for s, _fmt in waves.candidate_shells(host_path))
+    if not prefixes:
         return
-    prefix = shell[0].lower() + "|"
     path = HOSTING_DIR / "shell-names.json"
     with _status_lock:
         cache = _shell_names_cache()
-        kept = {k: v for k, v in cache.items() if not k.startswith(prefix)}
+        kept = {k: v for k, v in cache.items() if not k.startswith(prefixes)}
         if len(kept) == len(cache):
             return
         try:
@@ -1506,11 +1578,11 @@ def sound_crash(host_path: str) -> dict | None:
     return entry if entry and entry.get("mtime") == _file_time(host_path) else None
 
 
-def record_sound_crash(host_path: str, native_adapter: int | None = None) -> None:
+def record_sound_crash(host_path: str) -> None:
     with _status_lock:
         data = _sound_crashes()
         data[host_path.lower()] = {"at": datetime.datetime.now().isoformat(timespec="seconds"),
-                                   "mtime": _file_time(host_path), "native_adapter": native_adapter}
+                                   "mtime": _file_time(host_path)}
         _write_sound_crashes(data)
 
 
@@ -1560,22 +1632,11 @@ def _probe(row) -> dict:
     timer.daemon = True
     timer.start()
     try:
-        for line in proc.stdout:
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            event = msg.get("event")
-            if event == "rendered":
-                rendered = bool(msg.get("ok"))
-            if event == "probed":
-                instrument = bool(msg.get("is_instrument"))
-                result = {"ok": True, "load_s": msg.get("load_s")}
-            elif event == "error" and not result:
-                result = {"ok": False, "code": msg.get("code") or "failed",
-                          "reason": (msg.get("message") or "").removeprefix("Can't open this plugin: ")}
-            elif event == "status" and msg.get("dialog"):
-                dialog = msg.get("message")
+        observed = {'result': result, 'instrument': instrument, 'rendered': rendered, 'dialog': dialog}
+        try:
+            _read_probe_events(proc, observed)
+        finally:
+            result, instrument, rendered, dialog = observed['result'], observed['instrument'], observed['rendered'], observed['dialog']
         proc.wait(timeout=10)
     except (OSError, subprocess.SubprocessError):
         pass
@@ -1587,12 +1648,7 @@ def _probe(row) -> dict:
         memory = memory_reason(job)
         if job:
             job.close()
-    if result.get("ok") and instrument and not _check["cancelled"]:
-        # It loaded; whether it survives playing decides if its sound starts by itself.
-        if rendered is None and proc.returncode not in (None, 0, 1):
-            record_sound_crash(row["host_path"])
-        elif rendered:
-            clear_sound_crash(row["host_path"])
+    _probe_sound_result(result, instrument, rendered, proc, row)
     if memory and not result.get("ok"):
         outcome = {"ok": False, "code": "memory", "reason": memory}
     elif result:
@@ -1605,26 +1661,14 @@ def _probe(row) -> dict:
         outcome = {"ok": False, "code": "crashed" if proc.returncode not in (None, 1) else "timeout",
                    "reason": "the plugin crashed while loading" if proc.returncode not in (None, 1)
                    else f"it didn't finish loading in {CHECK_TIMEOUT_S} s"}
-    if not outcome.get("ok"):
-        lines = [f"Check failed for {row['name'] or os.path.basename(row['host_path'])}: "
-                 f"{outcome['reason']} [{outcome['code']}]",
-                 f"  File:      {row['host_path']} ({row['format']})"]
-        if describe_exit(proc.returncode):
-            lines.append(f"  Exit code: {describe_exit(proc.returncode)}")
-        tail = list(_stderr_tails.pop(proc.pid, ()))
-        if tail:
-            lines.append("  Last worker output:")
-            lines += [f"    {t}" for t in tail[-10:]]
-        logbuf.add(f"check:{row['name'] or os.path.basename(row['host_path'])}", "\n".join(lines), "warning")
-    else:
-        _stderr_tails.pop(proc.pid, None)
+    _log_probe_outcome(outcome, row, proc)
     return outcome
 
 
 def check_start(rows, label=lambda r: r["name"]) -> dict:
     """Checks `rows` (catalog rows) in the background, CHECK_JOBS at a time,
     recording each result like a real open does. One check at a time."""
-    rows = [row for row in rows if row["format"] != "FL-NATIVE"]
+    rows = [row for row in rows if row["format"] in HOSTABLE_FORMATS]
     with _check_lock:
         if _check["running"]:
             return {**_check, "current": list(_check["current"])}
@@ -1669,7 +1713,7 @@ def check_start(rows, label=lambda r: r["name"]) -> dict:
 # from the start (never on the screen; host_worker._Hold), the worker waits
 # until it has drawn itself and saves it as the plugin's picture (image_path:
 # the same file Capture › "Set as plugin picture" writes), then exits.
-# PICTURE_JOBS run at once, never two of one vendor (Waves share one shell,
+# A CPU/RAM budget selects the lane count, never two of one vendor (Waves share one shell,
 # vendors share license services), the fastest to load first. Each worker
 # comes warm from the job's own spares (_Spares). A VST3 bundle that ships a
 # snapshot of its editor gets that instead, without loading anything.
@@ -1681,13 +1725,14 @@ PICTURES_FILE = HOSTING_DIR / "picture-capture.json"
 PICTURE_LOAD_TIMEOUT_S = 150  # loading, like the check (Waves shells, big libraries)
 PICTURE_DRAW_TIMEOUT_S = 60  # after loading: host_worker.CAPTURE_WAIT_S and a margin
 PICTURE_RESULTS_KEPT = 1000
-PICTURE_JOBS = 2  # like CHECK_JOBS: two plugins' memory at once; cloaked editors don't overlap
-_native_picture_lock = threading.Lock()  # manual native captures stay one at a time
+PICTURE_JOBS = 2  # fallback/legacy budget; jobs use capture_capacity.plan(), capped at eight
 PICTURE_UNKNOWN_LOAD_S = 8.0  # ordering: a plugin never opened sits between the fast and the slow ones
 SCREEN_HINT_MIN = 2  # a vendor's plugins start shown once this many only captured shown (and most did)
 
-_pictures = {"running": False, "total": 0, "done": 0, "ok": 0, "failed": 0, "current": None, "started_at": None,
-             "finished_at": None, "cancelled": False, "results": []}
+_pictures = {"running": False, "total": 0, "done": 0, "ok": 0, "failed": 0, "skipped": 0, "current": None,
+             "started_at": None, "finished_at": None, "cancelled": False, "results": [], "id": None, "verb": None, "options": {},
+             "items": []}
+CAPTURE_TMP_DIR = PROJECT_ROOT / "cache" / "pictures" / "capture-tmp"  # outside IMAGES_DIR (the watcher scans that)
 _pictures_lock = threading.Lock()
 _pictures_current: dict = {"procs": set(), "names": []}
 
@@ -1784,7 +1829,7 @@ def vst3_snapshot(host_path: str) -> str | None:
     folder = Path(host_path) / "Contents" / "Resources" / "Snapshots"
     try:
         files = [f for f in folder.iterdir() if f.is_file() and re.fullmatch(
-            r"[0-9A-Fa-f]{32}_snapshot(?:_\d+(?:\.\d+)?x)?\.png", f.name, re.IGNORECASE)]
+            r"[0-9A-F]{32}_snapshot(?:_\d+(?:\.\d+)?x)?\.png", f.name, re.IGNORECASE)]
     except OSError:
         return None
     ids = {f.name[:32].upper() for f in files}
@@ -1819,11 +1864,13 @@ def _use_snapshot(row) -> dict | None:
     try:
         with open(source, "rb") as f:
             im = pictures.decode_picture(f.read())
-        target = image_path(row["host_path"])
-        Path(target).parent.mkdir(parents=True, exist_ok=True)
-        tmp = f"{target}.{os.getpid()}.tmp"
-        im.save(tmp, "PNG")
-        os.replace(tmp, target)
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        from app import db
+        from app.config import DB_PATH
+        with db.connect(DB_PATH) as conn:
+            pictures.set_picture(conn, row["host_path"], buf.getvalue(), source="vst3-snapshot", owner_set=0,
+                                 reason="snapshot")
     except (OSError, ValueError, pictures.FetchRefused) as e:
         logbuf.add("pictures", f"{os.path.basename(row['host_path'])}: its snapshot isn't usable ({e}); "
                    "capturing it instead", "warning")
@@ -1833,27 +1880,31 @@ def _use_snapshot(row) -> dict | None:
 
 
 class _Spares:
-    """The picture job's warm workers (host_worker --standby: Python started,
-    the hosting modules imported), started ahead so a plugin's worker doesn't
-    start cold: the onefile sidecar unpacks itself on every start. The job's
-    own, so it never takes the Playground's standby."""
+    """Job-owned warm workers, separate from Playground standby. Waves capture
+    servers keep their factory between editors; ordinary standbys are used once."""
 
     def __init__(self, size: int):
         self.size = size
         self._items: list = []
         self._lock = threading.Lock()
         self._closed = False
+        self._waves = {}
+        self._starting = 0
 
     def fill(self) -> None:
         while True:
             with self._lock:
-                if self._closed or len(self._items) >= self.size:
+                if self._closed or len(self._items) + self._starting >= self.size:
                     return
+                self._starting += 1
             try:
                 item = _spawn_worker("--standby", [])
             except OSError:
+                with self._lock:
+                    self._starting -= 1
                 return
             with self._lock:
+                self._starting -= 1
                 if not self._closed:
                     self._items.append(item)
                     continue
@@ -1875,14 +1926,55 @@ class _Spares:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            items, self._items = self._items, []
+            items, self._items = self._items + list(self._waves.values()), []
+            self._waves.clear()
         for item in items:
             _stop_spare(*item)
+
+    def waves_worker(self, path):
+        """One reusable worker per shell, owned by this picture job (Waves lanes serialize)."""
+        key = os.path.normcase(os.path.abspath(path))
+        with self._lock:
+            item = self._waves.get(key)
+            if item is not None and item[0].poll() is None:
+                if item[1] is not None and item[1].limit_gb != memory_limit_gb():
+                    item[1].set_limit(memory_limit_gb())
+                return item, True
+            if item is not None:
+                _stop_spare(*item)
+            if self._closed:
+                raise RuntimeError('Capture workers are closing.')
+            # A job spanning many Waves versions must not retain unlimited factories.
+            if len(self._waves) >= 2 and key not in self._waves:
+                oldest = next(iter(self._waves))
+                _stop_spare(*self._waves.pop(oldest))
+            item = _spawn_worker('--capture-server', [])
+            self._waves[key] = item
+            return item, False
 
 
 def pictures_status() -> dict:
     with _pictures_lock:
-        return {**_pictures, "results": list(_pictures["results"])}
+        return {**_pictures, "results": list(_pictures["results"]), "options": dict(_pictures["options"]),
+                "items": [dict(i) for i in _pictures["items"]]}
+
+
+def pictures_queued_ids() -> list[int]:
+    """Plugins claimed by the running capture job, for preview eligibility and row activity marks."""
+    with _pictures_lock:
+        return [i["id"] for i in _pictures["items"] if i["state"] in ("queued", "running")] \
+            if _pictures["running"] else []
+
+
+def pictures_dismiss(job_id: str) -> bool:
+    """Hides the finished capture from live activity without affecting a newer or running job."""
+    with _pictures_lock:
+        if _pictures["running"] or _pictures["id"] != job_id:
+            return False
+        _pictures.update(total=0, done=0, ok=0, failed=0, skipped=0, current=None,
+                         started_at=None, finished_at=None, cancelled=False, results=[], id=None,
+                         verb=None, options={}, items=[])
+    return True
 
 
 def pictures_cancel() -> dict:
@@ -1902,130 +1994,181 @@ def _dialog_reason(message: str) -> str:
             "Playground and answer it")
 
 
-def _capture_one(row, spares: _Spares | None = None, hint: str | None = None,
-                 native_capture: bool = False) -> dict | None:
+def _capture_one(row, spares: _Spares | None = None, hint: str | None = None) -> dict | None:
     """Captures one plugin's editor in a worker of its own (a warm spare when
     there is one). {ok, code, reason, method, timings}; None if the job was
     cancelled meanwhile."""
+    if _pictures["cancelled"]:
+        return None
     try:
         path, args = launch_target(row["host_path"], row["format"], row["name"])
     except HostError as e:
         return {"ok": False, "code": "format", "reason": str(e)}
-    target = image_path(row["host_path"])
-    native = row["format"] == "FL-NATIVE"
-    native_workspace = _arg(args, "--native-data") if native else None
-    if native:
-        if not native_capture:
-            if native_workspace:
-                fl_native.cleanup(native_workspace)
-            return {"ok": False, "code": "native_unavailable", "reason": fl_native.EDITOR_NOTE}
-        args = [*args, "--capture", target, "--native-capture",
-                *( ["--capture-screen"] if hint == "screen" else [])]
-        spares = None
-    else:
-        args = [*args, "--capture", target, *( ["--capture-screen"] if hint == "screen" else [])]
+    target = _capture_tmp(row["host_path"])   # the picture is swapped in on success (_swap_in), never written in place
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.remove(target)
+    except OSError:
+        pass
+    args = [*args, "--capture", target, *( ["--capture-screen"] if hint == "screen" else [])]
     started = time.monotonic()
     # The spares are 64-bit workers: a 32-bit plugin always starts its own.
-    spare = spares.take() if spares is not None and worker_arch(path) == "x64" else None
-    if spare is not None:
-        proc, job = spare
-        try:
-            proc.stdin.write(json.dumps({"cmd": "load", "path": path, "args": args}) + "\n")
-            proc.stdin.flush()
-        except (OSError, ValueError):
-            kill_tree(proc)
-            if job:
-                job.close()
-            spare = None
-    if spare is None:
-        try:
-            proc, job = _spawn_worker(path, args)
-        except Exception:
-            if native_workspace:
-                fl_native.cleanup(native_workspace)
-            raise
-    if spares is not None and not native:
-        spares.fill()  # the next plugin's worker warms up while this one loads
-    timings: dict = {"warm": spare is not None}
+    proc, job, spare, reusable, shell_reused = _capture_worker(row, spares, path, args)
+    timings: dict = {"warm": spare is not None, 'shell_reused': shell_reused,
+                     'capture_host': 'waves' if reusable else 'isolated'}
     with _pictures_lock:
         _pictures_current["procs"].add(proc)
+        cancelled = _pictures["cancelled"]
+    if cancelled:  # Stop may have happened while the worker was being started.
+        kill_tree(proc)
     result: dict | None = None
     phase = {"loaded": False, "since": time.monotonic(), "timed_out": False}
+    finished = threading.Event()
+    reusable_ready = False
 
-    def watchdog():
-        while proc.poll() is None:
-            limit = PICTURE_DRAW_TIMEOUT_S if phase["loaded"] else PICTURE_LOAD_TIMEOUT_S
-            if time.monotonic() - phase["since"] > limit:
-                phase["timed_out"] = True
-                kill_tree(proc)
-                return
-            time.sleep(0.5)
+    watchdog = _capture_watchdog(finished, proc, phase)
 
     threading.Thread(target=watchdog, daemon=True).start()
     try:
-        for line in proc.stdout:
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            event = msg.get("event")
-            if event == "status" and msg.get("dialog"):
-                result = {"ok": False, "code": "dialog", "reason": _dialog_reason(msg.get("message") or "")}
-                kill_tree(proc)
-                break
-            if event == "loaded":
-                phase.update(loaded=True, since=time.monotonic())
-                timings.update(loaded_s=round(time.monotonic() - started, 2), load_s=msg.get("load_s"))
-                record_result(row["host_path"], ok=True, load_s=msg.get("load_s"),
-                              native_adapter=fl_native.ADAPTER_VERSION if native else None)
-            elif event == "error" and result is None:
-                code = msg.get("code") or "failed"
-                reason = (msg.get("message") or "it failed").removeprefix("Can't open this plugin: ")
-                if code == "dialog":
-                    reason = _dialog_reason(msg.get("message") or "")
-                result = {"ok": False, "code": code, "reason": reason}
-                if not phase["loaded"] and code not in ("dialog", "blank", "no_editor"):
-                    record_result(row["host_path"], ok=False, code=code, reason=reason,
-                                  native_adapter=fl_native.ADAPTER_VERSION if native else None)
-            elif event == "captured_auto":
-                timings["draw_s"] = msg.get("seconds")
-                result = {"ok": True, "code": None, "reason": None, "method": msg.get("method")}
+        observed = {'result': result, 'reusable_ready': reusable_ready}
         try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
+            _read_capture_events(proc, reusable, phase, timings, started, row, observed)
+        finally:
+            result, reusable_ready = observed['result'], observed['reusable_ready']
+        if not reusable_ready and not reusable:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
     except (OSError, ValueError):
         pass
     finally:
-        kill_tree(proc)
-        memory = memory_reason(job)
-        if job:
-            job.close()
-        with _pictures_lock:
-            _pictures_current["procs"].discard(proc)
-        if native_workspace:
-            fl_native.cleanup(native_workspace)
+        memory, reusable_ready = _finish_capture_worker(finished, job, reusable_ready, proc)
     timings["total_s"] = round(time.monotonic() - started, 2)
-    if _pictures["cancelled"] and not (result and result["ok"]):
+    return _capture_outcome(result, phase, memory, timings)
+
+
+def _picture_key(host_path: str) -> str:
+    return os.path.splitext(os.path.basename(image_path(host_path)))[0]
+
+
+def _capture_tmp(host_path: str) -> str:
+    """Where a capture is written before it is swapped in (one capture per plugin at a time)."""
+    return str(CAPTURE_TMP_DIR / f"{_picture_key(host_path)}.{os.getpid()}.png")
+
+
+def _discard_tmp(host_path: str) -> None:
+    try:
+        os.remove(_capture_tmp(host_path))
+    except OSError:
+        pass
+
+
+def _db_path() -> str:
+    from app.config import DB_PATH
+    return DB_PATH
+
+
+def _picture_state(host_path: str) -> dict | None:
+    """pictures.picture_info of the plugin's picture ({source, provenance, owner_set, ...}); None
+    when it has none (or the catalog can't be read)."""
+    try:
+        from app import db, pictures
+        with db.connect(_db_path()) as conn:
+            return pictures.picture_info(conn, host_path)
+    except Exception:  # noqa: BLE001
         return None
-    if memory:
-        return {"ok": False, "code": "memory", "reason": memory, "timings": timings}
-    if result is not None:
-        return {**result, "timings": timings}
-    if phase["timed_out"]:
-        return {"ok": False, "code": "timeout", "timings": timings,
-                "reason": "its editor didn't draw itself in time" if phase["loaded"]
-                else f"it didn't finish loading in {PICTURE_LOAD_TIMEOUT_S} s"}
-    return {"ok": False, "code": "crashed", "timings": timings,
-            "reason": "the plugin crashed" + ("" if phase["loaded"] else " while loading")}
+
+
+def _picture_classes(rows) -> dict:
+    """Capture order groups: 0 carried over from a bundle, 1 no picture, 2 has one."""
+    out = {r["id"]: 1 for r in rows}
+    try:
+        from app import db, pictures
+        with db.connect(_db_path()) as conn:
+            for r in rows:
+                info = pictures.picture_info(conn, r["host_path"])
+                if info is None:
+                    out[r["id"]] = 1
+                else:
+                    out[r["id"]] = 0 if info["provenance"] == "bundle" else 2
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _swap_in(row, result: dict, source: str = "auto-capture") -> dict:
+    """The capture succeeded: the temp file becomes the plugin's picture (the old one is backed up)."""
+    tmp = _capture_tmp(row["host_path"])
+    try:
+        from app import db, pictures
+        with db.connect(_db_path()) as conn:
+            pictures.set_picture(conn, row["host_path"], tmp, source=source, owner_set=0, reason="capture")
+    except Exception as e:  # noqa: BLE001 - the old picture stays
+        return {**result, "ok": False, "code": "failed", "reason": f"the picture couldn't be saved: {e}"}
+    finally:
+        _discard_tmp(row["host_path"])
+    return result
 
 
 def _picture_one(row, spares: _Spares | None, results: dict) -> dict | None:
-    """The bundle's own snapshot if it ships one, else a capture."""
-    return _use_snapshot(row) or _capture_one(row, spares, _method_hint(row, results))
+    """The bundle's own snapshot if it ships one (not when the current picture already is one: the
+    owner is asking for a real capture), else a capture to a temp file swapped in on success."""
+    if (_row_value(row, "format") or "").upper() == "VST3":
+        current = _picture_state(row["host_path"])
+        if not (current and current["source"] == "vst3-snapshot"):
+            done = _use_snapshot(row)
+            if done:
+                return done
+    try:
+        result = _capture_one(row, spares, _method_hint(row, results))
+        if (result is not None and not result['ok'] and row['format'] == 'WAVES' and spares is not None
+                and result.get('timings', {}).get('capture_host') == 'waves'
+                and result.get('code') in ('failed', 'crashed', 'blank', 'no_editor', 'bus_layout', 'no_output')
+                and not _pictures['cancelled']):
+            # Some third-party controllers need the full host. Keep the established path available.
+            result = _capture_one(row, None, _method_hint(row, results))
+            if result is not None:
+                result.setdefault('timings', {})['capture_fallback'] = True
+        if result is None or not result["ok"]:
+            return result
+        return _swap_in(row, result)
+    finally:
+        _discard_tmp(row["host_path"])
 
 
-def _log_picture_timings(outcomes: list, seconds: float) -> None:
+def _layout_group(row):
+    """((bundle, plugin name without its layout), layout order) of a Waves shell plugin whose
+    Mono / Stereo / Mono-Stereo components share one editor; None for anything else."""
+    if (_row_value(row, "format") or "").upper() != "WAVES":
+        return None
+    bundle, name = waves.split_variant(row["host_path"])
+    if not name:
+        return None
+    base, layout = waves._split(name)
+    if layout not in waves._LAYOUT_ORDER:
+        return None
+    return (bundle.lower(), base.strip().lower()), waves._LAYOUT_ORDER[layout]
+
+
+def _share_picture(rep, sibling, source: str) -> tuple:
+    """Gives `sibling` the picture just captured for `rep` (same editor, another layout):
+    ('done', None) / ('skipped', why) / ('failed', why). A picture the owner set is never replaced."""
+    try:
+        from app import db, pictures
+        with db.connect(_db_path()) as conn:
+            info = pictures.picture_info(conn, sibling["host_path"])
+            if info and info["owner_set"]:
+                return "skipped", "Kept the picture you chose."
+            pictures.set_picture(conn, sibling["host_path"], image_path(rep["host_path"]), source=source,
+                                 provenance="layout", copied_from=_picture_key(rep["host_path"]), owner_set=0,
+                                 reason="capture")
+    except Exception as e:  # noqa: BLE001
+        return "failed", f"couldn't share the picture: {e}"
+    return "done", None
+
+
+def _log_picture_timings(outcomes: list, seconds: float, concurrency: int = PICTURE_JOBS) -> None:
     """One Log line per job: where its time went (picture-capture.json keeps each plugin's)."""
     if not outcomes:
         return
@@ -2036,125 +2179,285 @@ def _log_picture_timings(outcomes: list, seconds: float) -> None:
         return f"{sum(values) / len(values):.1f} s" if values else "-"
 
     snapshots = sum(1 for o in outcomes if o.get("method") == "vst3-snapshot")
-    logbuf.add("pictures", f"Picture job: {len(outcomes)} plugins in {seconds:.0f} s ({PICTURE_JOBS} at a time); "
+    logbuf.add("pictures", f"Picture job: {len(outcomes)} plugins in {seconds:.0f} s (up to {concurrency} at a time); "
+               f"{sum(1 for t in timed if t.get('shell_reused'))} with a reused WaveShell; "
                f"{snapshots} from VST3 snapshots, {sum(1 for t in timed if t.get('warm'))} in warm workers; "
                f"average until loaded {average('loaded_s')} (the plugin's own load {average('load_s')}), "
                f"drawing {average('draw_s')}, total {average('total_s')}")
 
 
-def pictures_start(rows, label=lambda r: r["name"], on_saved=None, include_native: bool = False) -> dict:
-    """Captures the editors of `rows` (catalog rows) in the background,
-    PICTURE_JOBS at a time (see above); returns the job's state (the running
-    one if a job runs already). `on_saved(row)` runs after each picture is
-    saved (the web app records the picture's source)."""
-    rows = _picture_order([row for row in rows if include_native or row["format"] != "FL-NATIVE"])
-    with _pictures_lock:
-        if _pictures["running"]:
-            return {**_pictures, "results": list(_pictures["results"])}
-        _pictures.update(running=True, total=len(rows), done=0, ok=0, failed=0, current=None, cancelled=False,
-                         started_at=datetime.datetime.now().isoformat(timespec="seconds"), finished_at=None,
-                         results=[])
-        _pictures_current["names"] = []
+class PicturesBusy(RuntimeError):
+    """The capture job is stopping: nothing can be added to it now (the endpoint answers 409)."""
 
-    pending = list(rows)
-    busy_vendors: set = set()
-    turn = threading.Condition()
-    results = picture_results()  # the method hints, as they were when the job started
-    outcomes: list = []
 
-    def next_row():
-        """The next plugin whose vendor isn't being captured now; None when done or cancelled."""
-        with turn:
-            while pending and not _pictures["cancelled"]:
-                for i, row in enumerate(pending):
-                    if _vendor_key(row) not in busy_vendors:
-                        busy_vendors.add(_vendor_key(row))
-                        return pending.pop(i)
-                turn.wait(0.5)
+_capture_counter = [0]
+_capture_job: "_PictureJob | None" = None
+
+
+class _PictureJob:
+    """The running capture job: what is waiting, which vendor keys are busy, the layout groups and
+    the per-plugin item states. Plugins can be added while it runs (pictures_start)."""
+
+    def __init__(self, job_id: str, on_saved, writer):
+        self.id = job_id
+        self.on_saved = on_saved
+        self.writer = writer
+        self.pending: list = []          # rows waiting (one representative per layout group)
+        self.busy: set = set()           # vendor keys being captured now
+        self.turn = threading.Condition()
+        self.active = 0                  # lanes running
+        self.ended = False
+        self.known: set = set()          # plugin ids ever added to this job
+        self.cls: dict = {}              # plugin id -> order class (0 carried over, 1 missing, 2 has one)
+        self.groups: dict = {}           # representative id -> its layout group
+        self.open_groups: dict = {}      # group key -> a group whose representative hasn't started
+        self.deferred: dict = {}         # failed representative id -> (row, result), waiting for a sibling
+        self.names: dict = {}
+        self.items: dict = {}            # plugin id -> its entry in _pictures["items"]
+        self.outcomes: list = []
+        self.results = picture_results()  # the method hints, as they were when the job started
+        self.started = time.monotonic()
+        self.capacity = capture_capacity.plan(worker_gb=memory_limit_gb())
+        self._spares: _Spares | None = None
+        self._spares_lock = threading.Lock()
+
+    def set_state(self, row, state: str, error: str | None = None) -> None:
+        with _pictures_lock:
+            item = self.items.get(row["id"])
+            if item is not None:
+                item["state"], item["error"] = state, error
+
+    def snapshot_items(self) -> list:
+        with _pictures_lock:
+            return [dict(i) for i in _pictures["items"]]
+
+    def spares_for(self) -> "_Spares | None":
+        with self._spares_lock:
+            if self._spares is None:
+                self._spares = _Spares(min(2, self.capacity['lanes']))
+            return self._spares
+
+    def add(self, rows, label, classes: dict, share_layouts: bool) -> int:
+        """Under turn: queues the rows not already in this job; returns how many."""
+        fresh = []
+        for r in rows:
+            if r["id"] not in self.known:
+                self.known.add(r["id"])
+                fresh.append(r)
+        if not fresh:
+            return 0
+        found: dict = {}
+        for r in fresh:
+            self.cls[r["id"]] = classes.get(r["id"], 1)
+            self.names[r["id"]] = label(r) or os.path.basename(r["host_path"])
+            layout = _layout_group(r) if share_layouts else None
+            found.setdefault(layout[0] if layout else ("#", r["id"]), []).append((layout[1] if layout else 0, r))
+        with _pictures_lock:
+            for r in fresh:
+                item = {"id": r["id"], "name": self.names[r["id"]], "state": "queued", "error": None}
+                self.items[r["id"]] = item
+                _pictures["items"].append(item)
+            _pictures["total"] = len(_pictures["items"])
+        _queue_picture_groups(self, found)
+        self.reorder()
+        return len(fresh)
+
+    def reorder(self) -> None:
+        """Carried-over pictures first, then missing ones, then the rest; inside each, the fastest to load."""
+        self.pending = sorted(_picture_order(self.pending), key=lambda r: self.cls.get(r["id"], 1))
+
+    def next_row(self):
+        """The next plugin whose vendor key isn't being captured now; None when done or cancelled."""
+        with self.turn:
+            while self.pending and not _pictures["cancelled"]:
+                available = capture_capacity.available_memory()
+                if self.busy and available is not None and available < capture_capacity.RESERVE_BYTES:
+                    self.turn.wait(0.5)
+                    continue
+                for i, row in enumerate(self.pending):
+                    if _vendor_key(row) not in self.busy:
+                        self.busy.add(_vendor_key(row))
+                        row = self.pending.pop(i)
+                        group = self.groups.get(row["id"])
+                        if group is not None and self.open_groups.get(group["key"]) is group:
+                            del self.open_groups[group["key"]]
+                        return row
+                self.turn.wait(0.5)
             return None
 
-    def set_current(add=None, remove=None):
-        with _pictures_lock:
-            names = _pictures_current["names"]
-            if add is not None:
-                names.append(add)
-            if remove is not None and remove in names:
-                names.remove(remove)
-            _pictures["current"] = ", ".join(names) or None
+    def release(self, row) -> None:
+        with self.turn:
+            self.busy.discard(_vendor_key(row))
+            self.turn.notify_all()
 
-    def lane(spares: _Spares | None):
-        while (row := next_row()) is not None:
-            name = label(row)
-            set_current(add=name)
+    def should_end(self) -> bool:
+        """Under turn: no lane is running and nothing more will be started (marks the job ended)."""
+        if not self.ended and self.active == 0 and (not self.pending or _pictures["cancelled"]):
+            self.ended = True
+            return True
+        return False
+
+    def spawn_lanes(self) -> None:
+        """Under turn: lanes up to the resource budget while there is waiting work."""
+        wanted = min(self.capacity['lanes'], len(self.pending) + self.active)
+        while self.active < wanted:
+            self.active += 1
+            threading.Thread(target=_picture_lane, args=(self,), daemon=True).start()
+
+
+def _finish_item(job: _PictureJob, row, result: dict, skipped: str | None = None) -> None:
+    """One plugin is finished (done / failed / skipped): counted, recorded and reported."""
+    ok = bool(result["ok"])
+    _record_finished_picture(skipped, ok, row, result, job)
+    if skipped is not None:
+        state, error = "skipped", skipped
+    else:
+        state = "done" if ok else "failed"
+        error = None if ok else result.get("reason")
+    with _pictures_lock:
+        item = job.items.get(row["id"])
+        if item is not None:
+            item["state"], item["error"] = state, error
+        job.outcomes.append(result)
+        _pictures["done"] += 1
+        _pictures[{"done": "ok", "failed": "failed", "skipped": "skipped"}[state]] += 1
+        _pictures["results"].append({"id": row["id"], "name": job.names.get(row["id"]), "ok": ok and skipped is None,
+                                     "reason": error})
+        del _pictures["results"][:-PICTURE_RESULTS_KEPT]
+    job.writer.maybe(job.snapshot_items)
+
+
+def _after_capture(job: _PictureJob, row, result: dict) -> None:
+    """A representative (or a lone plugin) was captured: finish it and, for a Waves layout group, give
+    the siblings its picture; when it failed, the next sibling in layout order tries."""
+    with job.turn:
+        group = job.groups.pop(row["id"], None)
+    members = list(group["members"]) if group else []
+    failed_before = list(group["failed"]) if group else []
+    if result["ok"]:
+        _finish_item(job, row, result)
+        _share_captured_group(job, row, result, members, failed_before)
+        return
+    if members:
+        nxt = members[0]
+        job.set_state(row, "queued", result.get("reason"))   # not final: a sibling may serve it
+        with job.turn:
+            job.deferred[row["id"]] = (row, result)
+            job.cls[nxt["id"]] = job.cls.get(row["id"], 1)
+            job.groups[nxt["id"]] = {"key": group["key"], "rep": nxt, "members": members[1:],
+                                     "failed": failed_before + [(row, result)]}
+            job.pending.insert(0, nxt)
+            job.turn.notify_all()
+        return
+    _finish_item(job, row, result)
+    for r, res in failed_before:   # every one of the group was tried: each keeps its own reason
+        with job.turn:
+            job.deferred.pop(r["id"], None)
+        _finish_item(job, r, res)
+
+
+def _picture_lane(job: _PictureJob) -> None:
+    try:
+        while (row := job.next_row()) is not None:
+            name = job.names.get(row["id"]) or row["name"]
+            job.set_state(row, "running")
+            with _pictures_lock:
+                _pictures_current["names"].append(name)
+                _pictures["current"] = ", ".join(_pictures_current["names"]) or None
             try:
-                if row["format"] == "FL-NATIVE":
-                    with _native_picture_lock:
-                        if _pictures["cancelled"]:
-                            return
-                        result = _capture_one(row, hint=_method_hint(row, results), native_capture=include_native)
-                else:
-                    result = _picture_one(row, spares, results)
-            except Exception as e:  # noqa: BLE001 - one plugin must not end the job
-                result = {"ok": False, "code": "failed", "reason": str(e) or type(e).__name__}
+                try:
+                    result = _picture_one(row, job.spares_for(), job.results)
+                except Exception as e:  # noqa: BLE001 - one plugin must not end the job
+                    result = {"ok": False, "code": "failed", "reason": str(e) or type(e).__name__}
+                finally:
+                    with _pictures_lock:
+                        if name in _pictures_current["names"]:
+                            _pictures_current["names"].remove(name)
+                        _pictures["current"] = ", ".join(_pictures_current["names"]) or None
+                if result is None:
+                    job.set_state(row, "skipped", "Stopped.")
+                    return  # cancelled
+                _after_capture(job, row, result)
             finally:
-                set_current(remove=name)
-                with turn:
-                    busy_vendors.discard(_vendor_key(row))
-                    turn.notify_all()
-            if result is None:
-                return  # cancelled
-            if result["ok"]:
-                _record_picture(row["host_path"], ok=True, method=result.get("method"), vendor=_vendor_key(row),
-                                timings=result.get("timings"))
-                if on_saved:
-                    try:
-                        on_saved(row)
-                    except Exception:  # noqa: BLE001
-                        pass
+                job.release(row)
+    finally:
+        with job.turn:
+            job.active -= 1
+            end = job.should_end()
+            job.turn.notify_all()
+        if end:
+            _end_job(job)
+
+
+def _end_job(job: _PictureJob) -> None:
+    cancelled = _pictures["cancelled"]
+    with job.turn:
+        left = list(job.deferred.values())   # failed representatives whose siblings never got a turn
+        job.deferred.clear()
+    for row, result in left:
+        _finish_item(job, row, result)
+    with _pictures_lock:
+        for item in _pictures["items"]:
+            if item["state"] in ("queued", "running"):
+                item["state"], item["error"] = "skipped", "Stopped."
+        # Stopping also finishes queued items; keep the headline counts consistent with the items.
+        _pictures["ok"] = sum(i["state"] == "done" for i in _pictures["items"])
+        _pictures["failed"] = sum(i["state"] == "failed" for i in _pictures["items"])
+        _pictures["skipped"] = sum(i["state"] == "skipped" for i in _pictures["items"])
+        _pictures["done"] = _pictures["ok"] + _pictures["failed"] + _pictures["skipped"]
+    if job._spares is not None:
+        job._spares.close()
+    _log_picture_timings(job.outcomes, time.monotonic() - job.started, job.capacity['lanes'])
+    job.writer.finish(job.snapshot_items(), "stopped" if cancelled else "done")
+    with _pictures_lock:
+        _pictures.update(running=False, current=None,
+                         finished_at=datetime.datetime.now().isoformat(timespec="seconds"))
+
+
+def pictures_start(rows, label=lambda r: r["name"], on_saved=None,
+                   replace: bool = False, share_layouts: bool = True) -> dict:
+    """Captures the editors of `rows` (catalog rows) in the background, within a CPU/RAM budget (see
+    above), and returns the job's state. While a job runs, the plugins not already in it are added to
+    it (enqueue; PicturesBusy when it is being stopped). Each capture goes to a temp file and replaces
+    the plugin's picture only when it succeeded. With `share_layouts`, one capture serves the Mono /
+    Stereo / Mono-Stereo components of a Waves plugin. `replace` only describes the job (the caller
+    decides which rows are eligible). `on_saved(row)` runs after each picture is saved."""
+    global _capture_job
+    rows = [row for row in rows if row["format"] in HOSTABLE_FORMATS]
+    classes = _picture_classes(rows)
+    while True:
+        created = False
+        with _pictures_lock:
+            running = _pictures["running"] and _capture_job is not None
+            if running and _pictures["cancelled"]:
+                raise PicturesBusy("The capture is stopping; try again in a moment.")
+            if running:
+                job = _capture_job
             else:
-                _record_picture(row["host_path"], ok=False, reason=result["reason"], code=result["code"],
-                                vendor=_vendor_key(row), timings=result.get("timings"))
-            with _pictures_lock:
-                outcomes.append(result)
-                _pictures["done"] += 1
-                _pictures["ok" if result["ok"] else "failed"] += 1
-                _pictures["results"].append({"id": row["id"], "name": name, "ok": result["ok"],
-                                             "reason": result["reason"]})
-                del _pictures["results"][:-PICTURE_RESULTS_KEPT]
+                job, started_at, created = _new_picture_job(replace, share_layouts, on_saved)
+        with job.turn:
+            retry, end = _enqueue_picture_job(job, rows, label, classes, share_layouts, created, started_at if created else None)
+        if retry:
+            time.sleep(0.01)   # the job is just finishing; the next round starts a new one
+            continue
+        if end:
+            _end_job(job)
+        elif not created:
+            job.writer.maybe(job.snapshot_items)
+        return pictures_status()
 
-    def run():
-        started = time.monotonic()
-        normal_rows = [row for row in rows if row["format"] != "FL-NATIVE"]
-        spares = _Spares(PICTURE_JOBS) if normal_rows else None
-        try:
-            if spares is not None:
-                spares.fill()
-            lanes = [threading.Thread(target=lane, args=(spares,), daemon=True)
-                     for _ in range(min(PICTURE_JOBS, len(rows)))]
-            for t in lanes:
-                t.start()
-            for t in lanes:
-                t.join()
-        finally:
-            if spares is not None:
-                spares.close()
-            _log_picture_timings(outcomes, time.monotonic() - started)
-            with _pictures_lock:
-                _pictures.update(running=False, current=None,
-                                 finished_at=datetime.datetime.now().isoformat(timespec="seconds"))
 
-    threading.Thread(target=run, daemon=True).start()
-    return pictures_status()
+pictures_enqueue = pictures_start
 
 
 def state(plugin_id: int) -> dict:
     s = _sessions.get(plugin_id)
-    return s.snapshot() if s else dict(_CLOSED)
+    if s:
+        return s.snapshot()
+    return {**_CLOSED, "tempo_bpm": _tempo_memory.get(plugin_id, tempo_hint.DEFAULT_BPM)}
 
 
 def _no_instrument(s: _Session) -> None:
-    if s.snapshot().get("native_audition"):
-        raise HostError("use the editor's file and transport controls for audition")
     if s.snapshot()["is_instrument"]:
         raise HostError("this is an instrument: it has no audio input to play through")
 
@@ -2252,14 +2555,17 @@ def set_source(plugin_id: int, kind: str | None, audio: dict | None = None) -> d
     playback stops). 'file': browser audio stops; a file plays on play().
     None: everything stops."""
     s = _open_session(plugin_id)
-    if s.snapshot().get("native_audition") and kind in ("browser", "file"):
-        _no_instrument(s)
     audio = audio or {}
     if kind == "browser":
         _no_instrument(s)
         with s.lock:
             s.state["error"] = None
-        s.command("live", timeout=10, on=True, rate=int(audio.get("samplerate") or 48000), **audio)
+        from app import browser_audio
+        live_rate = browser_audio.active_rate() or int(audio.get("samplerate") or 48000)
+        s.command("live", timeout=10, on=True, rate=live_rate, **audio)
+        page_playing = browser_audio.active_playing()  # the page may be paused right now
+        if page_playing is False:
+            s.send("transport", playing=False)
     elif kind == "file":
         s.command("live", on=False)
         with s.lock:
@@ -2268,6 +2574,31 @@ def set_source(plugin_id: int, kind: str | None, audio: dict | None = None) -> d
         s.command("stop")
         with s.lock:
             s.state.update(source_kind=None, live=None, error=None)
+    _changed()
+    return state(plugin_id)
+
+
+def set_tempo(plugin_id: int, bpm) -> float:
+    """The host tempo (BPM) the plugin is given, kept for this plugin (also after it is closed and opened again).
+    Returns the clamped value; HostError if `bpm` is not a number."""
+    value = tempo_hint.clamp_bpm(bpm)
+    if value is None:
+        raise HostError("the tempo must be a number")
+    with _sessions_lock:
+        _tempo_memory[plugin_id] = value
+    s = _session(plugin_id)
+    if s is not None:
+        s.set_tempo(value)
+    return value
+
+
+def set_signal(plugin_id: int, patch, on: bool, audio: dict) -> dict:
+    """Continuous generated input; subsequent patches update the running DSP bank."""
+    s = _open_session(plugin_id)
+    _no_instrument(s)
+    if s.snapshot().get('editor_only'):
+        raise HostError('This editor does not process audio.')
+    s.command('signal', timeout=12, on=bool(on), patch=patch, **audio)
     _changed()
     return state(plugin_id)
 
@@ -2327,27 +2658,13 @@ def saved_gain(host_path: str) -> dict:
 def set_gain(plugin_id: int, in_db: float | None = None, out_db: float | None = None,
              auto_balance: bool | None = None) -> dict:
     """Changes the open plugin's IN / OUT gain (dB, -60 = silence .. +12) or
-    Auto-Balance, and keeps them for the next time it opens."""
+    Auto-Balance for this open session."""
     s = _open_session(plugin_id)
     fields = {k: v for k, v in (("in_db", in_db), ("out_db", out_db), ("auto_balance", auto_balance)) if v is not None}
     for k in ("in_db", "out_db"):
         if k in fields:
             fields[k] = max(host_worker.GAIN_MIN_DB, min(host_worker.GAIN_MAX_DB, float(fields[k])))
     s.command("gain", timeout=5, **fields)
-    with _status_lock:
-        try:
-            with open(GAINS_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            data = {}
-        data[s.host_path.lower()] = {**saved_gain(s.host_path), **fields}
-        try:
-            HOSTING_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = GAINS_FILE.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-            os.replace(tmp, GAINS_FILE)
-        except OSError:
-            pass
     return state(plugin_id)
 
 
@@ -2366,15 +2683,6 @@ def send_midi(plugin_id: int, events: list) -> None:
 def panic(plugin_id: int) -> dict:
     """All notes off (and sustain off, all sound off) on every channel."""
     _open_session(plugin_id).command("panic")
-    return state(plugin_id)
-
-
-def set_audition(plugin_id: int, on: bool) -> dict:
-    """Monitor an audio editor's own output, without MIDI or page transport."""
-    s = _open_session(plugin_id)
-    if not s.snapshot().get("native_audition"):
-        raise HostError("this plugin does not support editor audition")
-    s.command("audition", timeout=15, on=bool(on), **_audio_settings())
     return state(plugin_id)
 
 
@@ -2401,8 +2709,7 @@ def _release_midi() -> None:
 
 def sessions_busy() -> bool:
     """A plugin session exists (loading or open): its worker owns the MIDI inputs."""
-    return any(s.alive() and not s.snapshot().get("editor_only")
-               and (_arg(s.launch_args, "--format") != "FL-NATIVE" or s.snapshot().get("is_instrument")) for s in list(_sessions.values()))
+    return any(s.alive() and not s.snapshot().get("editor_only") for s in tuple(_sessions.values()))
 
 
 def _open_sessions() -> list:
@@ -2410,10 +2717,43 @@ def _open_sessions() -> list:
             and not s.snapshot().get("editor_only")]
 
 
+_audio_apply_lock = threading.Lock()  # one reconfigure pass at a time
+_audio_req_cond = threading.Condition()
+_audio_req_seq = 0
+_audio_applied = None  # the audio dict of the last completed pass
+AUDIO_DEBOUNCE_S = 0.3
+
+
+def request_audio_settings() -> None:
+    """Starts a background apply_audio_settings pass (debounced, latest-wins, serialised)."""
+    threading.Thread(target=apply_audio_settings, daemon=True).start()
+
+
 def apply_audio_settings() -> None:
     """The audio settings changed: whatever plays in the open plugin restarts
-    with them now (a file from where it is). Called by the web app."""
+    with them now (a file from where it is). Debounced + coalesced + serialised; a no-op if unchanged."""
+    global _audio_req_seq
+    with _audio_req_cond:
+        _audio_req_seq += 1
+        my_seq = _audio_req_seq
+        _audio_req_cond.notify_all()
+        if AUDIO_DEBOUNCE_S > 0:
+            _audio_req_cond.wait_for(lambda: _audio_req_seq != my_seq, timeout=AUDIO_DEBOUNCE_S)
+            if _audio_req_seq != my_seq:
+                return  # superseded during debounce: the newer thread applies the latest settings
+    with _audio_apply_lock:
+        with _audio_req_cond:
+            if _audio_req_seq != my_seq:
+                return  # superseded while waiting for the previous pass to finish
+        _apply_audio_settings_locked()
+
+
+def _apply_audio_settings_locked() -> None:
+    global _audio_applied
     audio = _audio_settings()
+    if audio == _audio_applied:
+        return
+    _audio_applied = dict(audio)
     for s in _open_sessions():
         if s.snapshot()["audio"] is not None:
             try:
@@ -2421,13 +2761,32 @@ def apply_audio_settings() -> None:
             except HostError as e:
                 with s.lock:
                     s.state["error"] = str(e)
+    from app import browser_direct, signal_live
+    try:
+        signal_live.reconfigure(audio)
+    except (OSError, RuntimeError) as exc:
+        logbuf.add('backend', f'Could not reconfigure the live signal: {exc}', 'error')
+    browser_direct.reconfigure(audio)
+    # The Patcher keeps its own Player (it isn't one of the sessions above), so a setting change
+    # (the buffer size, say) has to be pushed to it explicitly or it silently keeps running on
+    # the old one until the patch is reloaded or reselected.
+    from app import patcher_service
+    engine = patcher_service.active_engine()
+    if engine is not None:
+        try:
+            engine.reconfigure_audio()
+        except Exception as exc:  # noqa: BLE001
+            logbuf.add('backend', f'Could not reconfigure the Patcher: {exc}', 'error')
 
 
 def apply_midi_settings() -> None:
     """The MIDI settings changed: the open plugin's inputs follow now."""
     midi = _midi_settings()
-    sessions = [s for s in _open_sessions() if s.snapshot().get("format") != "FL-NATIVE"
-                or s.snapshot().get("is_instrument")]
+    from app import patcher_service
+    engine = patcher_service.active_engine()
+    if engine is not None:
+        engine.set_block_pitchbend(midi.get('block_pitchbend', False))
+    sessions = _open_sessions()
     if sessions:
         _release_midi()
     for s in sessions:
@@ -2436,6 +2795,11 @@ def apply_midi_settings() -> None:
                       block_pitchbend=midi.get("block_pitchbend", False), reserved=midi.get("reserved", []))
         except HostError:
             pass
+        if "output" in midi:
+            try:
+                s.command("midi_output", timeout=10, port=midi.get("output") or "")
+            except HostError:
+                pass
 
 
 def test_tone() -> dict | None:
@@ -2464,15 +2828,18 @@ def open_midi_inputs() -> dict | None:
 
 def browser_target() -> tuple[int, str, int] | None:
     """Where the browser's audio goes: (port, key, rate) of the open plugin's
-    live input while its source is the browser and live playback runs."""
+    live input while its source is the browser (or an open instrument's backing mix)."""
     for s in list(_sessions.values()):
         if not s.alive():
             continue
         with s.lock:
             st = s.state
-            if (st["state"] == "open" and st["source_kind"] == "browser" and st["live"] is not None
-                    and s.live_port and s.live_key):
+            if st["state"] != "open" or not (s.live_port and s.live_key):
+                continue
+            if st["source_kind"] == "browser" and st["live"] is not None:
                 return s.live_port, s.live_key, int(st["live"].get("rate") or 48000)
+            if st["source_kind"] == "instrument" and st["audio"] is not None:
+                return s.live_port, s.live_key, int((st["audio"].get("rate")) or 48000)
     return None
 
 
@@ -2538,15 +2905,20 @@ def _capture_to(s: _Session, path: str) -> None:
         raise HostError("capturing the editor timed out")
 
 
-def capture(plugin_id: int, host_path: str, name: str, target: str = "picture") -> str | None:
-    """Screenshots the editor. 'picture': the plugin's picture (keyed by path);
+def capture(plugin_id: int, host_path: str, name: str, target: str = "picture",
+            dest: str | None = None) -> str | None:
+    """Screenshots the editor. 'picture': the plugin's picture (keyed by path; `dest` captures to that
+    file instead, for the caller to install with pictures.set_picture);
     'file': a new PNG in Pictures\\VEXT; 'clipboard': copied as an image.
     Returns the PNG's path (None for the clipboard)."""
+    return _capture_session(_loaded_session(plugin_id), host_path, name, target, dest)
+
+
+def _capture_session(s: _Session, host_path: str, name: str, target: str, dest: str | None = None):
     if target not in CAPTURE_TARGETS:
         raise HostError(f"target must be one of: {', '.join(CAPTURE_TARGETS)}")
-    s = _loaded_session(plugin_id)
     if target == "picture":
-        path = image_path(host_path)
+        path = dest or image_path(host_path)
     elif target == "file":
         stamp = datetime.datetime.now().strftime("%Y-%m-%d %H-%M-%S")
         folder = _pictures_dir() / "VEXT"
@@ -2637,8 +3009,6 @@ def close(plugin_id: int) -> None:
     with _sessions_lock:
         s = _sessions.pop(plugin_id, None)
     if s and s.alive():
-        from app import tempo
-        tempo.release_transport(s.proc.pid)
         s.closing = True
         try:
             s.proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
@@ -2681,25 +3051,36 @@ def audio_devices() -> list[dict]:
 atexit.register(close_all)
 
 
-def _apply_tempo(settings):
-    for session in list(_sessions.values()):
-        if not session.alive() or session.snapshot().get("state") != "open":
-            continue
-        try:
-            session.send("tempo", bpm=settings["bpm"])
-        except HostError:
-            pass
-
-
-from app import tempo as _tempo
-_tempo.listen(_apply_tempo)
+def set_browser_rate(rate: int) -> None:
+    """Updates the incoming browser sample rate on any active browser-source live session."""
+    rate = int(rate or 48000)
+    def apply():
+        audio = _audio_settings()
+        for session in _open_sessions():
+            snap = session.snapshot()
+            if snap.get("source_kind") == "browser" and int((snap.get("live") or {}).get("rate") or 0) != rate:
+                try:
+                    session.command("live", timeout=10, on=True, rate=rate, **audio)
+                except HostError:
+                    pass
+            elif snap.get("source_kind") == "instrument":
+                try:
+                    session.send("live_rate", rate=rate)
+                except HostError:
+                    pass
+        from app import browser_direct, patcher_service
+        browser_direct.set_rate(rate)
+        engine = patcher_service.active_engine()
+        if engine is not None and engine.source == "browser" and engine.player._mode == "live":
+            if int(getattr(engine.player, "_live_rate", 0) or 0) != rate:
+                try:
+                    engine.player.live(audio, rate)
+                except Exception:  # noqa: BLE001
+                    pass
+    threading.Thread(target=apply, daemon=True).start()
 
 
 def browser_transport(playing, position):
-    if playing:
-        _tempo.set_transport(True, position, owner="browser")
-    else:
-        _tempo.release_transport("browser", position, claim_idle=True)
     for session in _open_sessions():
         if session.snapshot().get("source_kind") == "browser":
             try:
@@ -2709,21 +3090,629 @@ def browser_transport(playing, position):
                 pass
 
 
-def page_transport(playing, position):
-    """The main page plays files/recordings directly when no audio plugin is active."""
-    if playing:
-        _tempo.set_transport(True, position, owner="page")
-    else:
-        _tempo.release_transport("page", position, claim_idle=True)
+class GraphPluginProxy:
+    """Independent worker and bounded shared-buffer RPC for one graph instance."""
+    DEFAULT_MAX_TIMEOUTS = 5
 
+    def __init__(self, instance_id, host_path, fmt, name=None, max_frames=4096, timeout=0.25):
+        import mmap
+        import tempfile
+        self.instance_id = int(instance_id)
+        self.max_frames = int(max_frames)
+        if not 0 < self.max_frames <= 262144:
+            raise ValueError('invalid graph buffer size')
+        path, args = launch_target(host_path, fmt, name)
+        fd, self._path = tempfile.mkstemp(prefix='vext-graph-', suffix='.bin')
+        try:
+            os.ftruncate(fd, self.max_frames * 16)
+            self._mapping = mmap.mmap(fd, self.max_frames * 16)
+        finally:
+            os.close(fd)
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._close_lock = threading.Lock()
+        self._close_requested = threading.Event()
+        self._closed_event = threading.Event()
+        self._close_thread = None
+        self._attached = False
+        self._failed = False
+        self._closed = False
+        self._timeouts = 0
+        self.max_timeouts = self.DEFAULT_MAX_TIMEOUTS
+        self.timeout = timeout
+        self.latency_samples = 0
+        try:
+            self.session = _Session(host_path, (path, [*args, '--hidden', '--graph']))
+            self.session.label = name
+        except BaseException:
+            self._mapping.close()
+            os.unlink(self._path)
+            raise
 
-def _editor_transport(settings):
-    for session in list(_sessions.values()):
-        if session.alive() and session.snapshot().get("editor_only") and session.snapshot().get("state") == "open":
+    def snapshot(self):
+        return {**self.session.snapshot(), 'instance_id': self.instance_id}
+
+    def host_state(self):
+        return self.snapshot()
+
+    def capture(self, target='picture', dest=None):
+        with self._lock:
+            self._ready()
+            return _capture_session(self.session, self.session.host_path, self.session.label or 'Plugin', target, dest)
+
+    def prepare(self):
+        """Load and warm the worker outside the real-time render callback."""
+        import numpy as np
+        with self._lock:
+            self._ready()
+        # JUCE can activate on its first block and needs its editor ready
+        # first; initialization can take much longer than an ordinary block.
+        deadline = time.monotonic() + 15
+        while not self.session.snapshot().get('editor_hwnd') and self.session.alive() and time.monotonic() < deadline:
+            if self._close_requested.wait(0.02):
+                raise HostError(GRAPH_WORKER_UNAVAILABLE)
+        if self._close_requested.is_set():
+            raise HostError(GRAPH_WORKER_UNAVAILABLE)
+        if not self.session.snapshot().get('editor_hwnd'):
+            raise HostError('graph plugin editor did not become ready')
+        old_timeout, old_max = self.timeout, self.max_timeouts
+        try:
+            self.timeout = max(old_timeout, 10.0)
+            self.max_timeouts = 1
+            self.process(np.zeros((2, min(128, self.max_frames)), dtype=np.float32), [], 48000)
+        finally:
+            self.timeout = old_timeout
+            self.max_timeouts = old_max
+        return self.snapshot()
+
+    def _ready(self):
+        if self._close_requested.is_set() or self._closed or self._failed:
+            raise HostError(GRAPH_WORKER_UNAVAILABLE)
+        if not self._attached:
+            deadline = time.monotonic() + LOAD_TIMEOUT_S
+            while not self.session._loaded and self.session.alive() and time.monotonic() < deadline:
+                if self._close_requested.wait(0.01):
+                    raise HostError(GRAPH_WORKER_UNAVAILABLE)
+            if self._close_requested.is_set():
+                raise HostError(GRAPH_WORKER_UNAVAILABLE)
+            if not self.session._loaded:
+                raise HostError('graph plugin did not finish loading')
+            self.session.command('graph_attach', timeout=5, strict=True, name=self._path, max_frames=self.max_frames)
+            self._attached = True
+
+    def _block_timeout(self, frames, rate):
+        block_s = frames / max(1, int(rate))
+        return max(self.timeout, block_s * 3.0 + min(self.timeout, 0.25))
+
+    def _is_timeout_error(self, exc):
+        if not self.session.alive():
+            return False
+        if isinstance(exc, TimeoutError):
+            return True
+        return isinstance(exc, HostError) and 'timed out' in str(exc).lower()
+
+    @staticmethod
+    def _encode_events(events):
+        encoded = []
+        for event in events or ():
+            if isinstance(event, dict):
+                encoded.append({'offset': int(event['offset']), 'data': list(event['data'])})
+            else:
+                encoded.append({'offset': int(event[0]), 'data': list(event[1])})
+        return encoded
+
+    def _handle_process_error(self, exc, frames):
+        import numpy as np
+        if self._is_timeout_error(exc):
+            self._timeouts += 1
+            if self._timeouts < self.max_timeouts:
+                return np.zeros((2, frames), dtype=np.float32)
+        self._failed = True
+        threading.Thread(target=kill_tree, args=(self.session.proc,), daemon=True).start()
+        raise exc
+
+    def set_transport(self, transport):
+        """The Patcher's master tempo (bpm) and play state, sent now rather than with the next block (the worker
+        keeps what it was last given and skips unchanged values). Engine.broadcast_transport calls it."""
+        if not self._attached or self._close_requested.is_set() or self._failed:
+            return
+        self.session.command('graph_transport', timeout=5, strict=True, transport=transport)
+
+    def process(self, audio, events, rate, transport=None):
+        import numpy as np
+        block = np.asarray(audio, dtype=np.float32)
+        if block.ndim != 2 or block.shape[0] != 2 or not 0 < block.shape[1] <= self.max_frames:
+            raise ValueError('expected a stereo planar graph block within max_frames')
+        if not self._lock.acquire(blocking=False):
+            raise HostError('graph plugin is busy with another operation')
+        try:
+            if not self._attached:
+                raise HostError("graph plugin is not prepared")
+            self._ready()
+            frames = block.shape[1]
+            source = np.ndarray((2, self.max_frames), dtype=np.float32, buffer=self._mapping, offset=0)
+            source[:, :frames] = block
+            del source
+            self._seq += 1
             try:
-                session.send("transport", **settings)
-            except HostError:
-                pass
+                result = self.session.command(
+                    'graph_process', timeout=self._block_timeout(frames, rate), strict=True,
+                    seq=self._seq, frames=frames, rate=int(rate),
+                    events=self._encode_events(events), transport=transport or {})
+                if not result or result.get('seq') != self._seq:
+                    raise HostError('invalid graph worker sequence')
+                self._timeouts = 0
+                self.latency_samples = int(result.get('latency_samples') or 0)
+                output = np.ndarray((2, self.max_frames), dtype=np.float32, buffer=self._mapping,
+                                    offset=self.max_frames * 8)
+                return output[:, :frames].copy()
+            except Exception as exc:
+                return self._handle_process_error(exc, frames)
+        finally:
+            self._lock.release()
+
+    def healthy(self):
+        """False once the worker has crashed, timed out or been told to close.
+        The engine polls this to notice a dead node and reopen it, instead of
+        leaving every future render/state-save failing against it forever."""
+        return not (self._closed or self._failed or self._close_requested.is_set()) and self.session.alive()
+
+    def close(self):
+        # Cancellation must not wait for a slow load or a blocked worker RPC.
+        # Cleanup owns the mapping only after the current operation releases it.
+        with self._close_lock:
+            if self._close_requested.is_set():
+                return
+            self._close_requested.set()
+            self.session.closing = True
+            self._close_thread = threading.Thread(target=self._finish_close, daemon=True)
+            self._close_thread.start()
+
+    def wait_closed(self, timeout=2.0):
+        """Wait up to timeout seconds for worker termination and shared buffer cleanup."""
+        return self._closed_event.wait(timeout)
+
+    def _finish_close(self):
+        try:
+            if self.session.alive():
+                kill_tree(self.session.proc, immediate=True)
+            with self._lock:
+                if self._closed:
+                    return
+                self._mapping.close()
+                for attempt in range(50):
+                    try:
+                        os.unlink(self._path)
+                        break
+                    except FileNotFoundError:
+                        break
+                    except PermissionError:
+                        if attempt < 49:
+                            time.sleep(.1)  # Windows may still be releasing the worker's mapping.
+                self._closed = True
+        finally:
+            self._closed_event.set()
 
 
-_tempo.listen_transport(_editor_transport)
+def open_graph_instance(instance_id, host_path, fmt, name=None, max_frames=4096):
+    return GraphPluginProxy(instance_id, host_path, fmt, name, max_frames)
+
+
+def _new_picture_job(replace, share_layouts, on_saved):
+    global _capture_job
+    from app import metadata_jobs
+    job_id = f"c{max(_capture_counter[0], metadata_jobs.next_counter(_db_path(), 'c')) + 1}"
+    _capture_counter[0] = int(job_id[1:])
+    options = {"replace": bool(replace), "share_layouts": bool(share_layouts)}
+    started_at = datetime.datetime.now().isoformat(timespec="seconds")
+    job = _capture_job = _PictureJob(job_id, on_saved,
+                                     metadata_jobs.JobWriter(_db_path(), job_id))
+    options['concurrency'] = job.capacity['lanes']
+    options['capacity'] = job.capacity
+    _pictures.update(running=True, total=0, done=0, ok=0, failed=0, skipped=0, current=None,
+                     cancelled=False, started_at=started_at, finished_at=None, results=[],
+                     id=job_id, verb="recapture" if replace else "capture", options=options,
+                     items=[])
+    _pictures_current["names"] = []
+    created = True
+    return job, started_at, created
+
+
+def _share_captured_group(job, row, result, members, failed_before):
+    source = "vst3-snapshot" if result.get("method") == "vst3-snapshot" else "auto-capture"
+    for sibling in members + [r for r, _ in failed_before]:
+        state, error = _share_picture(row, sibling, source)
+        with job.turn:
+            job.deferred.pop(sibling["id"], None)
+        shared = {"ok": state != "failed", "code": None if state != "failed" else "failed",
+                  "reason": error if state == "failed" else None, "method": "layout"}
+        _finish_item(job, sibling, shared, skipped=error if state == "skipped" else None)
+
+
+def _record_finished_picture(skipped, ok, row, result, job):
+    if skipped is None:
+        if ok:
+            _record_picture(row["host_path"], ok=True, method=result.get("method"), vendor=_vendor_key(row),
+                            timings=result.get("timings"))
+            if job.on_saved:
+                try:
+                    job.on_saved(row)
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            _record_picture(row["host_path"], ok=False, reason=result.get("reason"), code=result.get("code"),
+                            vendor=_vendor_key(row), timings=result.get("timings"))
+
+
+def _queue_picture_groups(self, found):
+    for key, members in found.items():
+        members.sort(key=lambda m: m[0])   # stable: the caller's order breaks ties
+        ordered = [m[1] for m in members]
+        open_group = self.open_groups.get(key)
+        if open_group is not None:
+            # Its representative hasn't started: one capture serves these too.
+            previous = open_group["rep"]
+            together = [previous, *open_group["members"], *ordered]
+            together.sort(key=lambda r: _layout_group(r)[1])
+            rep = together[0]
+            open_group["rep"], open_group["members"] = rep, together[1:]
+            if rep["id"] != previous["id"]:
+                self.pending[self.pending.index(previous)] = rep
+                self.groups.pop(previous["id"])
+                self.groups[rep["id"]] = open_group
+            self.cls[rep["id"]] = min(self.cls[r["id"]] for r in together)
+            continue
+        rep = ordered[0]
+        group = {"key": key, "rep": rep, "members": ordered[1:], "failed": []}
+        self.groups[rep["id"]] = group
+        if key[0] != "#":
+            self.open_groups[key] = group
+        self.cls[rep["id"]] = min(self.cls[r["id"]] for r in ordered)
+        self.pending.append(rep)
+
+
+def _finish_capture_worker(finished, job, reusable_ready, proc):
+    finished.set()
+    memory = memory_reason(job)
+    reusable_ready = reusable_ready and not memory and not _pictures['cancelled'] and proc.poll() is None
+    if not reusable_ready:
+        kill_tree(proc)
+    if job and not reusable_ready:
+        job.close()
+    with _pictures_lock:
+        _pictures_current["procs"].discard(proc)
+    return memory, reusable_ready
+
+
+def _read_capture_events(proc, reusable, phase, timings, started, row, observed):
+    for line in proc.stdout:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        event = msg.get("event")
+        if _capture_event_stops(msg, reusable, observed, proc):
+            break
+        if event == "loaded":
+            _capture_loaded_event(phase, timings, started, row, msg)
+        elif event == "error" and observed['result'] is None:
+            observed['result'] = _capture_error_event(msg, phase, row)
+        elif event == "captured_auto":
+            timings["draw_s"] = msg.get("seconds")
+            observed['result'] = {"ok": True, "code": None, "reason": None, "method": msg.get("method")}
+
+
+def _capture_event_stops(msg, reusable, observed, proc):
+    if msg.get("event") == 'capture_ready' and reusable:
+        observed['reusable_ready'] = bool(observed['result'] and observed['result'].get('ok'))
+        return True
+    if msg.get("event") == "status" and msg.get("dialog"):
+        observed['result'] = {"ok": False, "code": "dialog", "reason": _dialog_reason(msg.get("message") or "")}
+        kill_tree(proc)
+        return True
+    return False
+
+
+def _capture_loaded_event(phase, timings, started, row, msg):
+    phase.update(loaded=True, since=time.monotonic())
+    timings.update(loaded_s=round(time.monotonic() - started, 2), load_s=msg.get("load_s"))
+    record_result(row["host_path"], ok=True, load_s=msg.get("load_s"))
+
+
+def _capture_watchdog(finished, proc, phase):
+    def watchdog():
+        while not finished.wait(0.25) and proc.poll() is None:
+            limit = PICTURE_DRAW_TIMEOUT_S if phase["loaded"] else PICTURE_LOAD_TIMEOUT_S
+            if time.monotonic() - phase["since"] > limit:
+                phase["timed_out"] = True
+                kill_tree(proc)
+                return
+    return watchdog
+
+
+def _capture_worker(row, spares, path, args):
+    reusable = bool(row['format'] == 'WAVES' and _arg(args, '--format') == 'VST3'
+                    and spares is not None and hasattr(spares, 'waves_worker') and worker_arch(path) == 'x64')
+    shell_reused = False
+    if reusable:
+        spare, shell_reused = spares.waves_worker(path)
+    else:
+        spare = spares.take() if spares is not None and worker_arch(path) == "x64" else None
+    if spare is not None:
+        proc, job = spare
+        try:
+            proc.stdin.write(json.dumps({"cmd": "load", "path": path, "args": args}) + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            kill_tree(proc)
+            if job:
+                job.close()
+            spare = None
+            reusable = False
+    if spare is None:
+        proc, job = _spawn_worker(path, args)
+    if spares is not None and not reusable:
+        spares.fill()  # the next plugin's worker warms up while this one loads
+    return proc, job, spare, reusable, shell_reused
+
+
+def _log_probe_outcome(outcome, row, proc):
+    if not outcome.get("ok"):
+        lines = [f"Check failed for {row['name'] or os.path.basename(row['host_path'])}: "
+                 f"{outcome['reason']} [{outcome['code']}]",
+                 f"  File:      {row['host_path']} ({row['format']})"]
+        if describe_exit(proc.returncode):
+            lines.append(f"  Exit code: {describe_exit(proc.returncode)}")
+        tail = list(_stderr_tails.pop(proc.pid, ()))
+        if tail:
+            lines.append("  Last worker output:")
+            lines += [f"    {t}" for t in tail[-10:]]
+        logbuf.add(f"check:{row['name'] or os.path.basename(row['host_path'])}", "\n".join(lines), "warning")
+    else:
+        _stderr_tails.pop(proc.pid, None)
+
+
+def _probe_sound_result(result, instrument, rendered, proc, row):
+    if result.get("ok") and instrument and not _check["cancelled"]:
+        # It loaded; whether it survives playing decides if its sound starts by itself.
+        if rendered is None and proc.returncode not in (None, 0, 1):
+            record_sound_crash(row["host_path"])
+        elif rendered:
+            clear_sound_crash(row["host_path"])
+
+
+def _read_probe_events(proc, observed):
+    for line in proc.stdout:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        event = msg.get("event")
+        if event == "rendered":
+            observed['rendered'] = bool(msg.get("ok"))
+        if event == "probed":
+            observed['instrument'] = bool(msg.get("is_instrument"))
+            observed['result'] = {"ok": True, "load_s": msg.get("load_s")}
+        elif event == "error" and not observed['result']:
+            observed['result'] = {"ok": False, "code": msg.get("code") or "failed",
+                      "reason": (msg.get("message") or "").removeprefix(CANNOT_OPEN_PREFIX)}
+        elif event == "status" and msg.get("dialog"):
+            observed['dialog'] = msg.get("message")
+
+
+def _session_reader_closed(self, clean_exit):
+    try:
+        self.proc.wait(timeout=5)  # the job reports a hit memory limit before the process is gone
+    except subprocess.TimeoutExpired:
+        pass
+    self._drop_tap()
+    memory = memory_reason(self.job)
+    if self.state.get("recording"):
+        _record_news({"on": False, "ended": True})
+    with self.lock:
+        self.state.update(_ENDED, editor_hidden=False)
+        _set_session_exit_error(self, memory, clean_exit)
+        self._sound_crash(clean_exit)
+        _record_load_failure(self)
+        for waiter in self._acks.values():
+            waiter["done"].set()
+        if self.job:
+            self.state["memory"] = {"limit_gb": self.job.limit_gb, "peak_mb": self.job.peak_mb()}
+        error = self.state.get("error") if not self.closing else None
+        crashed = error is not None and not clean_exit and bool(self.proc.returncode)
+        _describe_session_crash(self, crashed, error)
+    if error:
+        report = self._failure_report(error, clean_exit)
+        logbuf.add(self._log_source(), report, "error")
+        if crashed:
+            threading.Thread(target=self._log_windows_report, args=(self.proc.pid,), daemon=True).start()
+    _stderr_tails.pop(self.proc.pid, None)
+    if self.job:
+        self.job.close()
+    _changed()
+
+
+def _set_session_exit_error(self, memory, clean_exit):
+    if memory and not self.closing:
+        # Whatever it reported, the cause is the limit: say so.
+        self._issue = {"code": "memory", "reason": memory}
+        self.state["error"] = f"Can't open this plugin: {memory}." if not self._loaded else (
+            f"The plugin stopped: {memory}.")
+    elif not clean_exit and not self.closing and not self._issue:
+        self.state["error"] = "The plugin host stopped unexpectedly (the plugin may have crashed)."
+
+
+def _session_loaded_event(self, event, msg):
+    if event == "loaded":
+        # Only interactive sessions reach this reader; probes and picture captures do not.
+        # A worker should emit loaded once, but guard against duplicate events.
+        if not getattr(self, "_usage_recorded", False):
+            self._usage_recorded = True
+            try:
+                from app import db
+                from app.config import DB_PATH
+                with db.connect(DB_PATH) as conn:
+                    conn.execute("INSERT INTO plugin_loads (host_path) VALUES (?)", (self.host_path,))
+            except Exception as exc:
+                logbuf.add(self._log_source(), f"Could not record plugin usage: {exc}", "warning")
+        # Recorded now, not at close: the Playground lists it again at once.
+        record_result(self.host_path, ok=True, load_s=msg.get("load_s"))
+        if not self.graph:
+            threading.Thread(target=self._after_load, daemon=True).start()
+
+
+def _session_result_event(self, s, event, msg, clean_exit):
+    if event == "error":
+        s["error"] = msg.get("message") or "unknown error"
+        self._log_error(s["error"], msg.get("code"))
+        if not self._loaded and msg.get("code"):
+            reason = (msg.get("message") or "").removeprefix(CANNOT_OPEN_PREFIX)
+            self._issue = {"code": msg["code"], "reason": reason}
+    elif event == "ack":
+        waiter = self._acks.get(msg.get("id"))
+        if waiter:
+            waiter["error"] = msg.get("error")
+            waiter["result"] = msg.get("result")
+            waiter["done"].set()
+    elif event == "closed":
+        clean_exit = True
+        s.update(_ENDED)
+    return clean_exit
+
+
+def _session_live_event(self, s, event, msg):
+    if event == "live_started":
+        s.update(playing=False, paused=False, source_kind="browser", error=None,
+                 live={"rate": msg.get("rate"), "out_rate": msg.get("out_rate"), "block": msg.get("block"),
+                       "frames_in": 0, "frames_out": 0, "underruns": 0, "dropped": 0, "buffer_ms": 0.0,
+                       "latency_ms": None, "peak_in": 0.0, "peak_out": 0.0, "connected": False},
+                 message=" ".join(filter(None, ["Playing the browser's audio through the plugin.",
+                                                msg.get("note")])))
+    elif event == "live":
+        if s["live"] is not None:
+            s["live"] = {**s["live"], **{k: v for k, v in msg.items() if k != "event"}}
+    elif event == "live_stopped":
+        s["live"] = None
+        if s["source_kind"] == "browser":
+            s.update(source_kind=None, message="")
+    elif event == "bypass":
+        s["bypass"] = bool(msg.get("on"))
+    elif event == "mix":
+        s["mix"] = bool(msg.get("on"))
+    elif event == "hotkey":
+        s["space_seq"] = int(msg.get("seq") or 0)
+    elif event == "stopped":
+        s.update(playing=False, paused=False, mix=False, buffering=False,
+                 message="Finished" if msg.get("finished") else "")
+        self._set_position(msg)
+
+
+def _session_playback_event(self, s, event, msg):
+    if event == "playing":
+        # The note says why playback differs from the settings (device gone, rate refused).
+        self._now_playing = " ".join(filter(None, [f"Playing {msg.get('file', '')}.", msg.get("note")]))
+        paused = bool(msg.get("paused"))
+        s.update(playing=True, paused=paused, duration_s=msg.get("duration_s"), source=msg.get("source"),
+                 source_kind="file", live=None, message="Paused" if paused else self._now_playing,
+                 error=None, dry=bool(msg.get("dry")), loop=msg.get("loop"), mix=bool(msg.get("mix")),
+                 buffering=True)  # the Plugin buffer fills first
+        self._set_position(msg)
+    elif event == "position":
+        self._set_position(msg)
+        if msg.get("rec_dirty"):
+            _record_news({"dirty": msg["rec_dirty"]})
+    elif event == "record":
+        s["recording"] = bool(msg.get("on"))
+        _record_news({k: v for k, v in msg.items() if k != "event"})
+    elif event == "paused":
+        s.update(paused=True, message="Paused")
+        self._set_position(msg)
+    elif event == "resumed":
+        s.update(paused=False, message=self._now_playing if s["playing"] else s["message"])
+        self._set_position(msg)
+
+
+def _session_window_event(self, s, event, msg):
+    if event == "loaded":
+        self._loaded = True
+        self.timings.setdefault("loaded", round(time.monotonic() - self.started_at, 3))
+        self.live_port, self.live_key = msg.get("live_port"), msg.get("live_key")
+        s.update(state="open", is_instrument=msg.get("is_instrument", False), message="", error=None,
+                 dialog=False, format=msg.get("format"), plugin_name=msg.get("plugin_name"),
+                 load_s=msg.get("load_s"), host_issue=None, no_output=bool(msg.get("no_output")),
+                 no_output_note=NO_OUTPUT_NOTE if msg.get("no_output") else None,
+                 tempo_hint=tempo_hint.sanitize(msg.get("tempo_hint")))
+    elif event == "editor":
+        if "editor" not in self.timings and not self.graph:
+            ensure_standby(delay=1.0)  # ready for the next plugin, once this one is up
+        self.timings.setdefault("editor", round(time.monotonic() - self.started_at, 3))
+        s.update(editor_hwnd=msg.get("hwnd"), editor_width=msg.get("width"),
+                 editor_height=msg.get("height"))
+        if "hidden" in msg and not self.timings.get("revealed"):
+            s["editor_hidden"] = bool(msg.get("hidden"))
+    elif event == "gain":
+        s["gain"] = {k: msg.get(k) for k in ("in_db", "out_db", "auto_balance", "balance_db",
+                                             "reduction_db")}
+    elif event == "revealed":
+        self.timings.setdefault("revealed", round(time.monotonic() - self.started_at, 3))
+        s["editor_hidden"] = False
+    elif event == "status":
+        s["message"] = msg.get("message", "")
+        s["dialog"] = bool(msg.get("dialog"))
+
+
+
+
+def _record_load_failure(self):
+    if not self._loaded and not self.closing:
+        issue = self._issue or {"code": "crashed", "reason": "the plugin crashed while loading"}
+        self.state.update(host_issue={**issue, "retry": issue["code"] in RETRY_CODES}, dialog=False)
+        record_result(self.host_path, ok=False, **issue)
+
+
+def _capture_error_event(msg, phase, row):
+    code = msg.get("code") or "failed"
+    reason = (msg.get("message") or "it failed").removeprefix(CANNOT_OPEN_PREFIX)
+    if code == "dialog":
+        reason = _dialog_reason(msg.get("message") or "")
+    result = {"ok": False, "code": code, "reason": reason}
+    if not phase["loaded"] and code not in ("dialog", "blank", "no_editor"):
+        record_result(row["host_path"], ok=False, code=code, reason=reason)
+    return result
+
+
+def _enqueue_picture_job(job, rows, label, classes, share_layouts, created, started_at):
+    if job.ended:
+        retry, end = True, False
+    else:
+        retry = False
+        job.add(rows, label, classes, share_layouts)
+        if created:
+            job.writer.start("capture", _pictures["verb"], "pictures", None, None, _pictures["options"],
+                             job.snapshot_items(), started_at)
+        job.spawn_lanes()
+        end = job.should_end()
+    return retry, end
+
+
+def _capture_outcome(result, phase, memory, timings):
+    if _pictures["cancelled"] and not (result and result["ok"]):
+        return None
+    if memory:
+        return {"ok": False, "code": "memory", "reason": memory, "timings": timings}
+    if result is not None:
+        return {**result, "timings": timings}
+    if phase["timed_out"]:
+        return {"ok": False, "code": "timeout", "timings": timings,
+                "reason": "its editor didn't draw itself in time" if phase["loaded"]
+                else f"it didn't finish loading in {PICTURE_LOAD_TIMEOUT_S} s"}
+    return {"ok": False, "code": "crashed", "timings": timings,
+            "reason": "the plugin crashed" + ("" if phase["loaded"] else " while loading")}
+
+
+def _describe_session_crash(self, crashed, error):
+    if crashed and error.startswith("The plugin host stopped unexpectedly"):
+        # The status line says what kind of crash; the Log has the rest.
+        kind = _EXIT_CODES.get((self.proc.returncode or 0) & 0xFFFFFFFF)
+        if kind:
+            self.state["error"] = f"The plugin host crashed: {kind.split(':')[0]}. Details are in the Log."

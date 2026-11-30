@@ -93,3 +93,66 @@
 @media (prefers-reduced-motion: reduce) {
   .tb-midi.is-hit .tb-icon { animation: none; }
 }
+
+/* The plugin chip (js/plugin-chip.js), beside Bubble mode: the open plugin of the desktop app, shown or
+   minimized, on every tab. A click toggles its frame. Its equalizer moves while the plugin is open
+   (a loaded plugin runs with the sound); minimized, it rests. The name gives way on narrow windows. */
+.tb-plugin {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 220px;
+  height: 28px; /* the height of the header's buttons (style.css), Bubble mode's included */
+  padding: 0 10px;
+  border: 1px solid var(--separator);
+  border-radius: 10px;
+  background: var(--bg-control);
+  color: var(--fg);
+  font: 600 12px/1 var(--font);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color .15s, border-color .15s;
+}
+.tb-plugin[hidden] { display: none; }
+.tb-plugin[aria-pressed="true"] { border-color: var(--accent); }
+.tb-plugin:hover { background: var(--bg-control-hover); }
+.tb-plugin:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tb-plugin-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  width: 12px;
+  height: 14px;
+  flex: none;
+}
+.tb-plugin-eq span {
+  width: 3px;
+  height: 100%;
+  border-radius: 1px;
+  background: var(--accent);
+  transform-origin: 50% 100%;
+  animation: tb-plugin-eq 1.8s ease-in-out infinite;
+}
+.tb-plugin-eq span:nth-child(2) { animation-delay: -.6s; }
+.tb-plugin-eq span:nth-child(3) { animation-delay: -1.2s; }
+.tb-plugin.is-minimized .tb-plugin-eq span { animation: none; transform: scaleY(.4); opacity: .55; }
+.tb-plugin-name {
+  min-width: 0;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes tb-plugin-eq {
+  0%, 100% { transform: scaleY(.35); }
+  50% { transform: scaleY(1); }
+}
+@media (max-width: 760px) {
+  .tb-plugin { max-width: none; padding: 0 8px; }
+  .tb-plugin-name { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tb-plugin-eq span { animation: none; transform: scaleY(.7); }
+}

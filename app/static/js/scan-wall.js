@@ -13,9 +13,9 @@
 // (a dimmed background doesn't need more); about 100 tiles take ~10-30 ms once. The canvas
 // is released when the Scan section is left and drawn again on return. Fewer than MIN_PICS
 // pictures: no wall, the palette gradient and dot grid under it (style.css) show alone.
-// Classic script, loaded after js/fx.js; uses only window.VEXT and the DOM.
+// Classic script, loaded after js/fx.js; uses only globalThis.VEXT and the DOM.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   const canvas = document.getElementById('scan-wall-canvas');
   const hero = document.getElementById('scan-hero');
   if (!V || !canvas || !hero) return;
@@ -39,7 +39,19 @@
   const seed = (Date.now() ^ (Math.random() * 0x7fffffff)) >>> 0;
 
   // ---------- colours from the stylesheet ----------
-  const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const clamp01 = v => {
+    let clampedValue;
+
+    if (v < 0) {
+      clampedValue = 0;
+    } else if (v > 1) {
+      clampedValue = 1;
+    } else {
+      clampedValue = v;
+    }
+
+    return clampedValue;
+  };
   function parseColor(s) {
     const nums = (String(s).match(/-?[\d.]+(?:e-?\d+)?/g) || []).map(Number);
     if (/^color\(srgb/i.test(s) && nums.length >= 3) return nums.slice(0, 3).map(v => Math.round(clamp01(v) * 255));
@@ -109,6 +121,56 @@
   }
 
   // ---------- drawing ----------
+  function tileInBounds(x, y, tw, geom) {
+    // On screen? The tile's centre back in canvas coordinates, with its half diagonal.
+    const cx = x + tw / 2, cy = y + geom.rowH / 2;
+    const sx = geom.w / 2 + cx * geom.cos - cy * geom.sin;
+    const sy = geom.h / 2 + cx * geom.sin + cy * geom.cos;
+    const reach = Math.hypot(tw, geom.rowH) / 2;
+    return sx + reach > 0 && sx - reach < geom.w && sy + reach > 0 && sy - reach < geom.h;
+  }
+
+  function drawWallTile(ctx, p, x, y, tw, geom) {
+    // Whole: an aspect outside the clamp is fitted inside its tile, not stretched.
+    let dw = tw, dh = geom.rowH;
+    if (p.aspect > tw / geom.rowH) dh = tw / p.aspect;
+    else dw = geom.rowH * p.aspect;
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(x, y, tw, geom.rowH, geom.radius);
+    ctx.clip();
+    ctx.fillStyle = rgba(geom.dark ? [0, 0, 0] : [255, 255, 255], 0.35);
+    ctx.fillRect(x, y, tw, geom.rowH);
+    ctx.drawImage(p.img, x + (tw - dw) / 2, y + (geom.rowH - dh) / 2, dw, dh);
+    ctx.restore();
+  }
+
+  function drawWallRows(ctx, w, h, dark) {
+    // Rows of whole pictures, tilted; each row starts further along the list (and shifted),
+    // so neighbours differ. Tiles outside the canvas are skipped.
+    const rowH = Math.max(84, Math.min(150, Math.round(h / 6.5)));
+    const gap = Math.round(rowH * 0.1);
+    const half = Math.hypot(w, h) / 2;
+    const geom = { w, h, rowH, radius: Math.max(6, Math.round(rowH * 0.07)), cos: Math.cos(ANGLE), sin: Math.sin(ANGLE), dark };
+    const n = pics.length;
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.rotate(ANGLE);
+    let row = 0;
+    for (let y = -half - rowH / 2; y < half; y += rowH + gap, row++) {
+      let x = -half - (row % 3) * rowH * 0.45;
+      let i = (row * 11) % n;
+      while (x < half) {
+        const p = pics[i % n];
+        i++;
+        const tw = Math.round(rowH * Math.max(0.5, Math.min(3.2, p.aspect)));
+        if (tileInBounds(x, y, tw, geom)) drawWallTile(ctx, p, x, y, tw, geom);
+        x += tw + gap;
+      }
+    }
+    ctx.restore();
+  }
+
   function render() {
     if (!shown) return;
     const w = Math.round(canvas.clientWidth);
@@ -133,47 +195,7 @@
     ctx.fillStyle = rgba(c.bg);
     ctx.fillRect(0, 0, w, h);
 
-    // Rows of whole pictures, tilted; each row starts further along the list (and shifted),
-    // so neighbours differ. Tiles outside the canvas are skipped.
-    const rowH = Math.max(84, Math.min(150, Math.round(h / 6.5)));
-    const gap = Math.round(rowH * 0.1);
-    const radius = Math.max(6, Math.round(rowH * 0.07));
-    const half = Math.hypot(w, h) / 2;
-    const cos = Math.cos(ANGLE), sin = Math.sin(ANGLE);
-    const n = pics.length;
-    ctx.save();
-    ctx.translate(w / 2, h / 2);
-    ctx.rotate(ANGLE);
-    let row = 0;
-    for (let y = -half - rowH / 2; y < half; y += rowH + gap, row++) {
-      let x = -half - (row % 3) * rowH * 0.45;
-      let i = (row * 11) % n;
-      while (x < half) {
-        const p = pics[i % n];
-        i++;
-        const tw = Math.round(rowH * Math.max(0.5, Math.min(3.2, p.aspect)));
-        // On screen? The tile's centre back in canvas coordinates, with its half diagonal.
-        const cx = x + tw / 2, cy = y + rowH / 2;
-        const sx = w / 2 + cx * cos - cy * sin;
-        const sy = h / 2 + cx * sin + cy * cos;
-        const reach = Math.hypot(tw, rowH) / 2;
-        if (sx + reach > 0 && sx - reach < w && sy + reach > 0 && sy - reach < h) {
-          // Whole: an aspect outside the clamp is fitted inside its tile, not stretched.
-          let dw = tw, dh = rowH;
-          if (p.aspect > tw / rowH) dh = tw / p.aspect; else dw = rowH * p.aspect;
-          ctx.save();
-          ctx.beginPath();
-          ctx.roundRect(x, y, tw, rowH, radius);
-          ctx.clip();
-          ctx.fillStyle = rgba(c.dark ? [0, 0, 0] : [255, 255, 255], 0.35);
-          ctx.fillRect(x, y, tw, rowH);
-          ctx.drawImage(p.img, x + (tw - dw) / 2, y + (rowH - dh) / 2, dw, dh);
-          ctx.restore();
-        }
-        x += tw + gap;
-      }
-    }
-    ctx.restore();
+    drawWallRows(ctx, w, h, c.dark);
 
     // Toned with the palette: the pictures keep their light and shade, take the taupe's hue.
     ctx.globalCompositeOperation = 'color';
@@ -211,17 +233,17 @@
 
   // Drawn only while the hero shows: Scan section, Scan tab (app.js showScanTab hides it for Plug-ins).
   document.addEventListener('vext:sectionchange', (e) => {
-    const section = e && e.detail && e.detail.section;
+    const section = e?.detail?.section;
     if (section === 'scan' && !hero.hidden) show(); else if (shown) hide();
   });
   document.addEventListener('vext:scantab', (e) => {
-    const tab = e && e.detail && e.detail.tab;
+    const tab = e?.detail?.tab;
     if (tab === 'scan' && V.currentSection && V.currentSection() === 'scan') show(); else if (shown) hide();
   });
   const redraw = () => { if (shown) { drawnKey = ''; render(); } };
   document.addEventListener('vext:themechange', redraw);
   const darkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-  if (darkQuery && darkQuery.addEventListener) darkQuery.addEventListener('change', redraw);
+  darkQuery?.addEventListener?.('change', redraw);
   // A new picture shows on the next visit; the size follows the window.
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(() => {
