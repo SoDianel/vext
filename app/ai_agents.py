@@ -29,6 +29,7 @@ and fetch only for Claude and Gemini CLI (a policy file denies every other tool)
 print mode denies commands and runs in its terminal sandbox, in an empty temporary folder.
 """
 
+import contextvars
 import json
 import os
 import shutil
@@ -40,6 +41,9 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+NOT_SIGNED_IN_MESSAGE = "Not signed in."
+
 
 CALL_TIMEOUT_SECONDS = 240
 INSTALL_TIMEOUT_SECONDS = 900
@@ -70,15 +74,28 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # ---------- cancelling ----------
 
-_active: set = set()
-_active_lock = threading.Lock()
-_cancelled = False
+class CancelScope:
+    """What one Stop button cancels: the AI calls made under it. A batch has its own scope, so
+    stopping one batch leaves the others running."""
+
+    def __init__(self):
+        self.cancelled = False
+        self.procs: set = set()
+        self.lock = threading.Lock()
+
+
+_DEFAULT_SCOPE = CancelScope()   # single runs outside any batch
+_scope_var: contextvars.ContextVar = contextvars.ContextVar("research_scope", default=_DEFAULT_SCOPE)
+
+
+def use_scope(scope: CancelScope) -> None:
+    """Makes the calling thread's AI calls belong to `scope` (a batch worker calls this first)."""
+    _scope_var.set(scope)
 
 
 def begin_batch() -> None:
-    """Clears a previous Stop so new calls can start."""
-    global _cancelled
-    _cancelled = False
+    """Clears a previous Stop so new single calls can start."""
+    _DEFAULT_SCOPE.cancelled = False
 
 
 def _kill_tree(proc) -> None:
@@ -94,63 +111,35 @@ def _kill_tree(proc) -> None:
         pass
 
 
-def cancel_running() -> None:
-    """Stop button: kills every call in flight (and its child processes), so no more tokens are spent."""
-    global _cancelled
-    _cancelled = True
-    with _active_lock:
-        procs = list(_active)
+def cancel_scope(scope: CancelScope) -> None:
+    """Stop button: kills every call in flight under `scope` (and its child processes), so no more
+    tokens are spent."""
+    scope.cancelled = True
+    with scope.lock:
+        procs = list(scope.procs)
     for proc in procs:
         _kill_tree(proc)
 
 
+def cancel_running() -> None:
+    cancel_scope(_DEFAULT_SCOPE)
+
+
 def is_cancelled() -> bool:
-    return _cancelled
+    return _scope_var.get().cancelled
 
 
-def _run_cancellable(cmd: list, prompt: str | None, env: dict | None = None, cwd: str | None = None,
-                     timeout: int = CALL_TIMEOUT_SECONDS, watch=None):
-    """Runs a CLI to completion. The process is registered so cancel_running() can kill it.
-    `prompt` goes to stdin (None: stdin is closed at once). `watch(line)` sees every stderr line as
-    it arrives and may return a message: the call is then stopped and fails with that message (used
-    to stop Gemini CLI's minutes-long retry loops on a quota or overload error)."""
-    if _cancelled:
-        raise ResearchCancelled("Stopped.")
-    proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE if prompt is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        # Pinned to UTF-8 in both directions. The prompt asks for Spanish text, and the CLIs
-        # reject non-UTF-8 stdin on a machine with a locale-default encoding.
-        encoding="utf-8", errors="replace", text=True, env=env, cwd=cwd, creationflags=_NO_WINDOW,
-    )
-    with _active_lock:
-        _active.add(proc)
-    out, err, abort = [], [], []
+def _read_cli_stderr(proc, watch, err, abort) -> None:
+    for line in proc.stderr:
+        err.append(line)
+        if watch and not abort:
+            msg = watch(line)
+            if msg:
+                abort.append(msg)
+                _kill_tree(proc)
 
-    def read_out():
-        out.append(proc.stdout.read())
 
-    def read_err():
-        for line in proc.stderr:
-            err.append(line)
-            if watch and not abort:
-                msg = watch(line)
-                if msg:
-                    abort.append(msg)
-                    _kill_tree(proc)
-
-    def write_in():
-        try:
-            proc.stdin.write(prompt)
-            proc.stdin.close()
-        except (BrokenPipeError, OSError, ValueError):
-            pass
-
-    threads = [threading.Thread(target=read_out, daemon=True), threading.Thread(target=read_err, daemon=True)]
-    if prompt is not None:
-        threads.append(threading.Thread(target=write_in, daemon=True))
-    for t in threads:
-        t.start()
+def _wait_cli_process(proc, threads, scope, timeout) -> None:
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -163,9 +152,50 @@ def _run_cancellable(cmd: list, prompt: str | None, env: dict | None = None, cwd
     finally:
         for t in threads:
             t.join(timeout=10)
-        with _active_lock:
-            _active.discard(proc)
-    if _cancelled:
+        with scope.lock:
+            scope.procs.discard(proc)
+
+
+def _run_cancellable(cmd: list, prompt: str | None, env: dict | None = None, cwd: str | None = None,
+                     timeout: int = CALL_TIMEOUT_SECONDS, watch=None):
+    """Runs a CLI to completion. The process is registered so cancel_scope() can kill it.
+    `prompt` goes to stdin (None: stdin is closed at once). `watch(line)` sees every stderr line as
+    it arrives and may return a message: the call is then stopped and fails with that message (used
+    to stop Gemini CLI's minutes-long retry loops on a quota or overload error)."""
+    scope = _scope_var.get()
+    if scope.cancelled:
+        raise ResearchCancelled("Stopped.")
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE if prompt is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        # Pinned to UTF-8 in both directions. The prompt asks for Spanish text, and the CLIs
+        # reject non-UTF-8 stdin on a machine with a locale-default encoding.
+        encoding="utf-8", errors="replace", text=True, env=env, cwd=cwd, creationflags=_NO_WINDOW,
+    )
+    with scope.lock:
+        scope.procs.add(proc)
+    out, err, abort = [], [], []
+
+    def read_out():
+        out.append(proc.stdout.read())
+
+    def read_err():
+        _read_cli_stderr(proc, watch, err, abort)
+
+    def write_in():
+        try:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    threads = [threading.Thread(target=read_out, daemon=True), threading.Thread(target=read_err, daemon=True)]
+    if prompt is not None:
+        threads.append(threading.Thread(target=write_in, daemon=True))
+    for t in threads:
+        t.start()
+    _wait_cli_process(proc, threads, scope, timeout)
+    if scope.cancelled:
         raise ResearchCancelled("Stopped.")
     if abort:
         raise ResearchError(abort[0])
@@ -248,6 +278,13 @@ def extract_json(text: str):
             return value
     except ValueError:
         pass
+    fenced = _json_from_fences(text)
+    if fenced is not None:
+        return fenced
+    return _last_json_object(text)
+
+
+def _json_from_fences(text) -> dict | None:
     if "```" in text:
         for block in text.split("```")[1::2]:
             block = block.strip()
@@ -259,6 +296,10 @@ def extract_json(text: str):
                     return value
             except ValueError:
                 continue
+    return None
+
+
+def _last_json_object(text) -> dict | None:
     decoder = json.JSONDecoder()
     found = None
     i = text.find("{")
@@ -283,7 +324,9 @@ _TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool
 
 def _types_of(schema: dict) -> list:
     t = schema.get("type")
-    return t if isinstance(t, list) else ([t] if t else [])
+    if isinstance(t, list):
+        return t
+    return [t] if t else []
 
 
 def _matches(value, types: list) -> bool:
@@ -308,37 +351,51 @@ def conform(value, schema: dict, path: str = "answer") -> tuple:
     if value is None and "null" in types:
         return None, problems
     if "object" in types and isinstance(value, dict):
-        props = schema.get("properties", {})
-        out = {}
-        for key, sub in props.items():
-            if key in value:
-                out[key], sub_problems = conform(value[key], sub, f"{path}.{key}")
-                problems += sub_problems
-            elif key in schema.get("required", []):
-                sub_types = _types_of(sub)
-                if "null" in sub_types:
-                    out[key] = None
-                elif "array" in sub_types:
-                    out[key] = []
-                else:
-                    problems.append(f"{path}.{key} is missing")
-        if schema.get("additionalProperties", True) is not False:
-            out.update({k: v for k, v in value.items() if k not in props})
-        return out, problems
+        return _conform_object(value, schema, path)
     if "array" in types:
         if isinstance(value, str) and _types_of(schema.get("items", {})) == ["string"]:
             value = [value]
         if isinstance(value, list):
-            out = []
-            for i, item in enumerate(value):
-                fixed, sub_problems = conform(item, schema.get("items", {}), f"{path}[{i}]")
-                problems += sub_problems
-                out.append(fixed)
-            return out, problems
+            return _conform_array(value, schema, path)
     if not _matches(value, types):
         problems.append(f"{path} should be {' or '.join(types)}, got {type(value).__name__}")
         return value, problems
-    enum = schema.get("enum")
+    return _conform_enum(value, schema.get("enum"), path)
+
+
+def _conform_object(value, schema, path) -> tuple:
+    problems = []
+    props = schema.get("properties", {})
+    out = {}
+    for key, sub in props.items():
+        if key in value:
+            out[key], sub_problems = conform(value[key], sub, f"{path}.{key}")
+            problems += sub_problems
+        elif key in schema.get("required", []):
+            sub_types = _types_of(sub)
+            if "null" in sub_types:
+                out[key] = None
+            elif "array" in sub_types:
+                out[key] = []
+            else:
+                problems.append(f"{path}.{key} is missing")
+    if schema.get("additionalProperties", True) is not False:
+        out.update({k: v for k, v in value.items() if k not in props})
+    return out, problems
+
+
+def _conform_array(value, schema, path) -> tuple:
+    problems = []
+    out = []
+    for i, item in enumerate(value):
+        fixed, sub_problems = conform(item, schema.get("items", {}), f"{path}[{i}]")
+        problems += sub_problems
+        out.append(fixed)
+    return out, problems
+
+
+def _conform_enum(value, enum, path) -> tuple:
+    problems = []
     if enum is not None and value not in enum:
         if isinstance(value, str) and value.lower() in enum:
             return value.lower(), problems
@@ -458,7 +515,11 @@ class CodexAgent(Agent):
         if proc is None:
             return False, "Couldn't check the sign-in."
         text = (proc.stdout or proc.stderr or "").strip()
-        return proc.returncode == 0, text.splitlines()[0] if text else ("Signed in" if proc.returncode == 0 else "Not signed in")
+        if text:
+            status_text = text.splitlines()[0]
+        else:
+            status_text = "Signed in" if proc.returncode == 0 else "Not signed in"
+        return proc.returncode == 0, status_text
 
     def signin_command(self):
         return "codex login"
@@ -562,7 +623,7 @@ class ClaudeAgent(Agent):
         except ResearchError:
             return False, "Couldn't read the sign-in status."
         if not data.get("loggedIn"):
-            return False, "Not signed in."
+            return False, NOT_SIGNED_IN_MESSAGE
         method = data.get("authMethod") or ""
         return True, "Signed in with a Claude subscription." if method == "claude.ai" else f"Signed in ({method or 'unknown method'})."
 
@@ -591,7 +652,7 @@ class ClaudeAgent(Agent):
                 if models:
                     return {"models": models, "source": "Anthropic's official models API (key found in your environment variables).", "note": ""}
                 note = "Anthropic's models API returned no models, so the built-in list is shown."
-            except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
+            except (OSError, ValueError, KeyError) as exc:
                 note = f"Couldn't read Anthropic's models API ({exc}), so the built-in list is shown."
         else:
             note = ("A Claude subscription can't list models. Set ANTHROPIC_API_KEY in your user or system "
@@ -683,7 +744,7 @@ class AntigravityAgent(Agent):
         models, why = self._list_models()
         if models:
             return True, "Signed in with a Google account."
-        return False, f"Not signed in ({why})" if why else "Not signed in."
+        return False, f"Not signed in ({why})" if why else NOT_SIGNED_IN_MESSAGE
 
     def signin_command(self):
         # agy has no login command: its first interactive start opens Google's sign-in in the browser.
@@ -982,7 +1043,7 @@ class FreebuffAgent(Agent):
                 return True, "Signed in to Freebuff."
         except OSError:
             pass
-        return False, "Not signed in."
+        return False, NOT_SIGNED_IN_MESSAGE
 
     def signin_command(self):
         return "freebuff login"
@@ -1069,7 +1130,7 @@ def warm() -> None:
     """Fills the status/model cache in the background (at startup), so the first
     'Which AI?' popup doesn't wait for every CLI."""
     def run():
-        for agent_id in list(AGENTS):
+        for agent_id in AGENTS:
             try:
                 st = status_for(agent_id)
                 if st["installed"] and get(agent_id).supported:
