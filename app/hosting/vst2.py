@@ -1,6 +1,6 @@
 """A minimal VST2 host (the AEffect C ABI, driven through ctypes): load, audio
 processing and the embedded editor. Used by the host worker (app/host_worker.py)
-for `.dll` plugins; it mirrors the part of pedalboard's plugin object the worker
+for `.dll` plugins; it has the same plugin interface as the other hosts: what the worker
 uses (`name`, `is_instrument`, `__call__(audio, rate, reset)`, `reset()`,
 `show_editor(close_event)`), plus `editor_hwnd`, `close()`, and MIDI:
 `accepts_midi` and `__call__(..., midi=[(frame offset, bytes)])`, delivered as
@@ -21,7 +21,7 @@ import sys
 import threading
 from ctypes import POINTER, c_char_p, c_double, c_float, c_int16, c_int32, c_void_p
 
-from app.hosting import win_editor
+from app.hosting import tempo_hint, win_editor
 
 VstIntPtr = ctypes.c_ssize_t
 kVstMagic = 0x56737450  # 'VstP'
@@ -34,6 +34,7 @@ effOpen, effClose, effSetSampleRate, effSetBlockSize, effMainsChanged = 0, 1, 10
 effEditGetRect, effEditOpen, effEditClose, effEditIdle = 13, 14, 15, 19
 effGetPlugCategory, effGetEffectName, effGetVendorString, effGetProductString = 35, 45, 47, 48
 effCanDo, effShellGetNextPlugin, effStartProcess, effStopProcess = 51, 70, 71, 72
+effGetParamName = 8
 effProcessEvents = 25
 kPlugCategShell = 10
 kVstMidiType, kVstMidiEventIsRealtime = 1, 1
@@ -161,18 +162,7 @@ class Vst2Plugin:
             raise Vst2Error("not a VST2 plugin (no VSTPluginMain entry point)")
         self._instantiate()
         if self._dispatch(effGetPlugCategory) == kPlugCategShell:
-            names = self.shell_plugins()
-            pick = _pick_shell(names, shell_name)
-            if pick is None:
-                if not names:
-                    raise Vst2Error("this shell exposes no plugins (none of them is licensed or installed)")
-                if shell_name:
-                    what = "that plugin" if callable(shell_name) else f"'{shell_name}'"
-                    raise Vst2Error(f"this shell doesn't expose {what} (not licensed or not installed)")
-                raise Vst2Error("this is a shell with several plugins: " + ", ".join(n for n, _ in names[:20]))
-            self._dispatch(effClose)
-            self._shell_id = pick[1]
-            self._instantiate()
+            self._open_shell_plugin(shell_name)
         e = self._eff
         self.num_inputs, self.num_outputs = e.numInputs, e.numOutputs
         self.is_instrument = bool(e.flags & effFlagsIsSynth) or e.numInputs == 0
@@ -188,8 +178,28 @@ class Vst2Plugin:
         self.name = (self._string(effGetEffectName) or self._string(effGetProductString)
                      or os.path.splitext(os.path.basename(path))[0])
         self.vendor = self._string(effGetVendorString)
+        can_receive_time = self._dispatch(effCanDo, ptr=ctypes.create_string_buffer(b"receiveVstTimeInfo")) > 0
+        self.tempo_hint = (tempo_hint.from_can_do(can_receive_time)
+                           or tempo_hint.from_names(self._parameter_names()))
         self._alloc()
         self._resume()
+
+    @property
+    def tempo(self) -> float:
+        """The host tempo (BPM) the plugin sees."""
+        return float(self._time.tempo)
+
+    def _parameter_names(self) -> list[str]:
+        """Names of the first MAX_PARAMS parameters (effGetParamName), for tempo_hint. Best effort."""
+        names: list[str] = []
+        try:
+            for index in range(max(0, min(int(self._eff.numParams), tempo_hint.MAX_PARAMS))):
+                buf = ctypes.create_string_buffer(256)  # plugins may write past the 8 the SDK suggests
+                self._dispatch(effGetParamName, index=index, ptr=buf)
+                names.append(buf.value.decode("mbcs", errors="replace"))
+        except Exception:  # noqa: BLE001 - the names listed so far
+            return names
+        return names
 
     def set_transport(self, bpm=None, playing=None, position=None):
         """Update host time without restarting or reloading the plugin."""
@@ -204,18 +214,26 @@ class Vst2Plugin:
             if position is not None:
                 self._time.samplePos = max(0, float(position) * self.sample_rate)
                 self._time.ppqPos = self._time.samplePos / self.sample_rate * self._time.tempo / 60
-            native = getattr(self._dll, "VEXTNativeSetTransport", None)
-            if native is not None:
-                native.argtypes = [c_void_p, c_double, c_int32, ctypes.c_int64]
-                native.restype = None
-                native(self._effp, self._time.tempo, bool(self._time.flags & kVstTransportPlaying),
-                       int(self._time.samplePos) if position is not None else -1)
         if position is not None and bpm is None and playing is None:
             apply()  # render-thread timeline updates only touch host counters
         else:
             self.main.call(apply)
 
     # ---- setup ----
+
+    def _open_shell_plugin(self, shell_name):
+        names = self.shell_plugins()
+        pick = _pick_shell(names, shell_name)
+        if pick is None:
+            if not names:
+                raise Vst2Error("this shell exposes no plugins (none of them is licensed or installed)")
+            if shell_name:
+                what = "that plugin" if callable(shell_name) else f"'{shell_name}'"
+                raise Vst2Error(f"this shell doesn't expose {what} (not licensed or not installed)")
+            raise Vst2Error("this is a shell with several plugins: " + ", ".join(n for n, _ in names[:20]))
+        self._dispatch(effClose)
+        self._shell_id = pick[1]
+        self._instantiate()
 
     def _instantiate(self) -> None:
         ptr = self._entry(self._callback)
@@ -239,6 +257,37 @@ class Vst2Plugin:
 
     def _dispatch(self, opcode: int, index: int = 0, value: int = 0, ptr=None, opt: float = 0.0) -> int:
         return self._eff.dispatcher(self._effp, opcode, index, value, ptr, opt)
+
+    def graph_get_state(self):
+        import base64
+        with self._lock:
+            if self._eff.flags & (1 << 5):  # effFlagsProgramChunks
+                data = c_void_p()
+                size = self._dispatch(23, index=0, ptr=ctypes.byref(data))  # effGetChunk, bank
+                if size > 0 and size <= 64 * 1024 * 1024 and data.value:
+                    return {"version": 1, "kind": "vst2_chunk", "complete": True,
+                            "data": base64.b64encode(ctypes.string_at(data, size)).decode("ascii")}
+            values = [float(self._eff.getParameter(self._effp, i)) for i in range(self._eff.numParams)]
+            return {"version": 1, "kind": "vst2_parameters", "complete": False, "values": values}
+
+    def graph_set_state(self, state):
+        import base64
+        if state.get("version") != 1:
+            raise Vst2Error("unsupported VST2 state version")
+        with self._lock:
+            if state.get("kind") == "vst2_chunk":
+                data = base64.b64decode(state["data"], validate=True)
+                if not data or len(data) > 64 * 1024 * 1024:
+                    raise Vst2Error("invalid VST2 state chunk")
+                buf = ctypes.create_string_buffer(data)
+                self._dispatch(24, index=0, value=len(data), ptr=buf)  # effSetChunk, bank
+                return {"complete": True}
+            values = state.get("values")
+            if state.get("kind") != "vst2_parameters" or not isinstance(values, list) or len(values) != self._eff.numParams:
+                raise Vst2Error("VST2 parameter state does not match this plugin")
+            for i, value in enumerate(values):
+                self._eff.setParameter(self._effp, i, float(value))
+            return {"complete": False}
 
     def _string(self, opcode: int) -> str:
         buf = ctypes.create_string_buffer(256)
@@ -276,12 +325,17 @@ class Vst2Plugin:
 
     def _reconfigure(self, rate: int) -> None:
         def apply():
-            self._suspend()
-            self.sample_rate = rate
-            self._time.sampleRate = rate
-            self._dispatch(effSetSampleRate, opt=float(rate))
-            self._dispatch(effSetBlockSize, value=self.block_size)
-            self._resume()
+            if not self._lock.acquire(timeout=0.5):
+                return  # render thread busy in processReplacing: skip, never block the main thread
+            try:
+                self._suspend()
+                self.sample_rate = rate
+                self._time.sampleRate = rate
+                self._dispatch(effSetSampleRate, opt=float(rate))
+                self._dispatch(effSetBlockSize, value=self.block_size)
+                self._resume()
+            finally:
+                self._lock.release()
 
         self.main.call(apply)
 
@@ -306,36 +360,62 @@ class Vst2Plugin:
                 return 1
             if opcode == amCanDo:
                 return 1 if ptr and ctypes.string_at(ptr) in HOST_CAN_DO else 0
-            if opcode == amGetVendorString:
-                _copy_str(ptr, b"VEXT", 64)
-                return 1
-            if opcode == amGetProductString:
-                _copy_str(ptr, b"VEXT Plugin Host", 64)
-                return 1
-            if opcode == amGetVendorVersion:
-                return 1000
-            if opcode == amGetLanguage:
-                return 1  # English
-            if opcode == amGetDirectory:
-                return ctypes.addressof(self._dir)
-            if opcode in (amWantMidi, amIOChanged, amNeedIdle, amUpdateDisplay, amBeginEdit, amEndEdit,
-                          amAutomate):
-                return 1
-            if opcode == amGetAutomationState:
-                return 1  # off
-            return 0
+            return self._host_info(opcode, ptr)
         except Exception as e:  # noqa: BLE001 - never unwind into the plugin
             _log(f"host callback {opcode} failed: {e!r}")
             return 0
 
+    def _host_info(self, opcode, ptr):
+        if opcode == amGetVendorString:
+            _copy_str(ptr, b"VEXT", 64)
+            return 1
+        if opcode == amGetProductString:
+            _copy_str(ptr, b"VEXT Plugin Host", 64)
+            return 1
+        if opcode == amGetVendorVersion:
+            return 1000
+        if opcode == amGetLanguage:
+            return 1  # English
+        if opcode == amGetDirectory:
+            return ctypes.addressof(self._dir)
+        if opcode in (amWantMidi, amIOChanged, amNeedIdle, amUpdateDisplay, amBeginEdit, amEndEdit,
+                      amAutomate):
+            return 1
+        if opcode == amGetAutomationState:
+            return 1  # off
+        return 0
+
     # ---- audio ----
+
+    def set_block_size(self, block: int) -> None:
+        """Updates effSetBlockSize (suspend + set + resume, on the main thread)."""
+        target = max(1, min(int(block), self.MAX_BLOCK))
+        if target == self.block_size:
+            return
+
+        def apply():
+            if not self._lock.acquire(timeout=0.5):
+                return
+            try:
+                self._suspend()
+                self.block_size = target
+                self._dispatch(effSetBlockSize, value=self.block_size)
+                self._resume()
+            finally:
+                self._lock.release()
+
+        self.main.call(apply)
 
     def reset(self) -> None:
         """Clears tails and state (suspend + resume, on the main thread)."""
         def apply():
-            with self._lock:
+            if not self._lock.acquire(timeout=0.5):
+                return
+            try:
                 self._suspend()
                 self._resume()
+            finally:
+                self._lock.release()
 
         self.main.call(apply)
 
@@ -360,8 +440,8 @@ class Vst2Plugin:
             self._dispatch(effProcessEvents, ptr=ctypes.byref(self._events))
 
     def __call__(self, audio, sample_rate, reset: bool = False, midi=None):
-        """(channels, n) float32 in, (2, n) float32 out; like pedalboard's plugin
-        call. `midi`: [(frame offset, bytes)] channel messages for this block."""
+        """(channels, n) float32 in, (2, n) float32 out; like the other hosts'
+        plugin call. `midi`: [(frame offset, bytes)] channel messages for this block."""
         np = self._np
         audio = np.asarray(audio, dtype=np.float32)
         if audio.ndim == 1:
@@ -377,13 +457,7 @@ class Vst2Plugin:
         with self._lock:
             for start in range(0, n_total, self.block_size):
                 n = min(self.block_size, n_total - start)
-                chunk = audio[:, start:start + n]
-                self._in[:, :n] = 0.0
-                if self.num_inputs == 1:
-                    self._in[0, :n] = chunk.mean(axis=0)
-                elif self.num_inputs >= 2:
-                    self._in[0, :n] = chunk[0]
-                    self._in[1, :n] = chunk[1] if chunk.shape[0] > 1 else chunk[0]
+                self._fill_inputs(audio[:, start:start + n], n)
                 self._out[:, :n] = 0.0
                 if midi:
                     self._send_midi(midi, start, n)
@@ -401,6 +475,14 @@ class Vst2Plugin:
                 t.ppqPos = t.samplePos / max(self.sample_rate, 1) * t.tempo / 60.0
                 t.barStartPos = (t.ppqPos // 4.0) * 4.0
         return out
+
+    def _fill_inputs(self, chunk, n):
+        self._in[:, :n] = 0.0
+        if self.num_inputs == 1:
+            self._in[0, :n] = chunk.mean(axis=0)
+        elif self.num_inputs >= 2:
+            self._in[0, :n] = chunk[0]
+            self._in[1, :n] = chunk[1] if chunk.shape[0] > 1 else chunk[0]
 
     # ---- editor ----
 

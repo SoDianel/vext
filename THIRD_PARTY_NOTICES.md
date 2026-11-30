@@ -2,8 +2,7 @@
 
 VEXT is free software under the **GNU General Public License v3.0 or later** (see [LICENSE](LICENSE)).
 The distributed builds (installer and portable folder) bundle the components below, each under its own
-license. The builds are GPL-3.0 as a whole because they include `pedalboard` (GPL-3.0), and every license
-below is compatible with that.
+license. Every license below is compatible with that.
 
 Versions are the ones pinned in `requirements.txt` / `requirements-x86.txt` and `desktop/src-tauri/Cargo.lock`
 at the time of the 1.0.0 build. Common license texts are at <https://spdx.org/licenses/>; the full text of
@@ -14,7 +13,7 @@ reproduced from there on request (open an issue).
 
 | Package | Version | License | Notes |
 |---|---|---|---|
-| [pedalboard](https://github.com/spotify/pedalboard) | 0.9.26 | GPL-3.0 | Spotify. Hosts VST3 plugins. Source: link, and the sdist on PyPI. It is the reason the builds are GPL-3.0. |
+| [VST 3 SDK interfaces](https://github.com/steinbergmedia/vst3_pluginterfaces) | 3.8.0 | MIT | Steinberg Media Technologies GmbH. VEXT's own VST3 host (app/hosting/vst3_abi.py) transcribes interface IDs and structure layouts from it; no SDK code is compiled in. |
 | [PyAV](https://github.com/PyAV-Org/PyAV) (`av`) | 19.0.1 | BSD-3-Clause | Bindings only. Its wheel carries FFmpeg, see "FFmpeg" below. |
 | [sounddevice](https://github.com/spatialaudio/python-sounddevice) | 0.5.6 | MIT | Plus PortAudio, see below. |
 | [cffi](https://github.com/python-cffi/cffi) | 2.1.1 | MIT-0 | |
@@ -41,7 +40,7 @@ reproduced from there on request (open an issue).
 ## Python packages (32-bit plugin host `host32\vext-host32.exe`)
 
 A subset of the above: pefile, sounddevice (+ PortAudio 32-bit), numpy, Pillow, cffi, pycparser, and the
-32-bit Python runtime (PSF-2.0), bundled with PyInstaller. No pedalboard and no PyAV (neither has a 32-bit
+32-bit Python runtime (PSF-2.0), bundled with PyInstaller. No PyAV (it has no 32-bit
 Windows build).
 
 ## FFmpeg (inside PyAV's wheel)
@@ -366,6 +365,15 @@ GPL or LGPL; the five MPL-2.0 crates are used unmodified (source on crates.io).
 These are Microsoft's, not VEXT's: they are not covered by the GPL, and they sit next to VEXT as separate
 programs (the installer runs them; VEXT does not link to their source).
 
+## FL Studio integration
+
+FL-NATIVE and AAX entries are catalog-only and unavailable for hosting in VEXT.
+The official FL Studio VSTi remains supported through ordinary VST2/VST3 hosting.
+FL Studio database scanning, indexing and reviewed reorganization remain available.
+VEXT does not bundle Image-Line plugin binaries or factory content. The former
+experimental FL Native runtime and FLEX pack cache feature have been removed;
+existing user caches, downloaded packs and FL Studio data are not deleted.
+
 ## Trademarks
 
 FL Studio and Image-Line are trademarks of Image-Line Software. VST is a trademark of Steinberg Media
@@ -398,3 +406,37 @@ except the SVGs, which were cleaned of scripts, links and editor metadata; the m
   Studio Logo.svg"). Commons license field: "Public domain", restriction "trademarked".
 
 Logos are trademarks of their owners, shown only to identify the DAW; no endorsement implied.
+
+
+## Dashboard graphics
+
+[Three.js](https://threejs.org/) 0.160.1 is bundled for the dashboard under the MIT license. The full license is included at `app/static/vendor/three/LICENSE`.
+
+## VST 3 SDK interfaces (MIT license text)
+
+The VST 3 interface headers (`pluginterfaces`) are reproduced under the MIT license below. Only the interface IDs and
+structure layouts are transcribed, into `app/hosting/vst3_abi.py`.
+
+```
+MIT License
+
+Copyright (c) 2026, Steinberg Media Technologies GmbH
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
