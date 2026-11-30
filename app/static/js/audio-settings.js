@@ -12,7 +12,7 @@
 // sample rates the chosen device opens at), POST /api/audio/test, GET /api/midi/devices.
 // Classic script in an IIFE; talks to the rest of the app only via window.VEXT.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || typeof V.registerSection !== 'function') return;
 
   const esc = (v) => V.escHtml(v);
@@ -22,8 +22,8 @@
 
   const DEFAULTS = {
     audio_driver: 'wasapi', audio_output_device: '', audio_sample_rate: '48000',
-    audio_block_size: '512', audio_safe_mode: '0', audio_plugin_buffer: 'auto', midi_inputs: '', midi_channel: '0',
-    midi_block_pitchbend: '0', plugin_memory_limit_gb: '1',
+    audio_block_size: '512', audio_safe_mode: '0', audio_plugin_buffer: 'auto', audio_priority: 'high', midi_inputs: '', midi_output: '',
+    midi_channel: '0', midi_block_pitchbend: '0', plugin_memory_limit_gb: '1',
     audio_auto_fade: '1', audio_auto_normalize: '0', audio_auto_balance: '0',
   };
   // Configuration > Audio's automatic switches: [setting, label, tooltip, toast when on, toast when off].
@@ -36,8 +36,9 @@
       'New files and recordings are normalized.', 'No automatic normalize.'],
   ];
   const BLOCKS = ['64', '128', '256', '512', '1024', '2048', '4096'];
-  const PLUGIN_BUFFERS = ['auto', '25', '50', '100', '200', '400', '800']; // host_worker.PLUGIN_BUFFERS (ms)
-  const AUTO_START_MS = 60; // host_worker.AUTO_START_S: where Auto starts
+  // audio_priority (app/hosting/rt_priority.py): process and audio-thread scheduling. Default high.
+  const PRIORITY_OPTIONS = [['normal', 'Normal'], ['high', 'High'], ['highest', 'Highest']]
+    .map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
   const MEMORY_GB = ['1', '2', '4', '8', '12', '16']; // plugin_host.MEMORY_LIMITS_GB
   const SAFE_EXTRA = 2; // buffers Safe Mode adds (host_worker.SAFE_EXTRA_BLOCKS)
   const DRIVER_NOTES = {
@@ -56,12 +57,13 @@
   let configBusy = false;
   let midi = null;            // GET /api/midi/devices
   let midiError = '';
-  let loopback = null;
   let midiRequest = 0;
   let decoding = null;        // GET /api/playground/decoding
   let decodingError = '';
   let test = null;            // last Test result
   let testing = false;
+  let panel = null;           // last Driver control panel result
+  let panelBusy = false;
   let seq = 0;
   const bound = new WeakSet();
 
@@ -70,7 +72,7 @@
   // ---------- markup ----------
 
   function driverOptions() {
-    const drivers = (config && config.drivers) || [
+    const drivers = (config?.drivers) || [
       { id: 'wasapi', label: 'WASAPI', available: true }, { id: 'wasapi_exclusive', label: 'WASAPI (exclusive)', available: true },
       { id: 'directsound', label: 'DirectSound', available: true }, { id: 'mme', label: 'MME', available: true },
       { id: 'asio', label: 'ASIO', available: false },
@@ -80,12 +82,23 @@
   }
 
   function deviceOptions() {
-    const list = (config && config.outputs) || [];
+    const list = (config?.outputs) || [];
     const saved = values.audio_output_device || '';
-    const resolved = list.find(d => d.id === (config && config.device));
+    const resolved = list.find(d => d.id === (config?.device));
     const driver = values.audio_driver;
-    const dflt = driver === 'asio' ? 'First ASIO driver' : driver.startsWith('wasapi') ? 'System default' : 'Default device';
-    let html = `<option value="">${dflt}${!saved && resolved ? ` (${esc(resolved.name)})` : ''}</option>`;
+    let defaultDeviceLabel;
+
+    if (driver === 'asio') {
+      defaultDeviceLabel = 'First ASIO driver';
+    } else if (driver.startsWith('wasapi')) {
+      defaultDeviceLabel = 'System default';
+    } else {
+      defaultDeviceLabel = 'Default device';
+    }
+
+    const dflt = defaultDeviceLabel;
+    const resolvedDeviceSuffix = !saved && resolved ? ` (${esc(resolved.name)})` : '';
+    let html = `<option value="">${dflt}${resolvedDeviceSuffix}</option>`;
     if (saved && !list.some(d => d.id === saved)) {
       // Stored as "name, host API"; shown as "name (not connected)".
       const name = saved.replace(/, (Windows WASAPI|Windows DirectSound|MME|ASIO)$/, '');
@@ -105,8 +118,9 @@
     }
     const version = [decoding.ffmpeg ? `FFmpeg ${esc(decoding.ffmpeg)}` : '', decoding.pyav ? `PyAV ${esc(decoding.pyav)}` : '']
       .filter(Boolean).join(' · ');
+    const versionHtml = version ? ` <span class="hint">${version}</span>` : '';
     return `<p class="aud-decoding-line"><span class="aud-ok" aria-hidden="true">✓</span>
-        <span><strong>${esc(decoding.engine)}</strong>${version ? ` <span class="hint">${version}</span>` : ''}</span></p>
+        <span><strong>${esc(decoding.engine)}</strong>${versionHtml}</span></p>
       <p class="hint aud-note">The Playground's Audio tab opens ${esc(decoding.formats || 'any format FFmpeg reads')}.
         It comes with VEXT: nothing to install, and the separate FFmpeg program isn't needed (decoding, fades and saving
         the recording all run inside VEXT).</p>`;
@@ -115,7 +129,7 @@
   function deviceNote() {
     if (configBusy && !config) return '<p class="hint aud-note"><span class="spinner" aria-hidden="true"></span> Listing the devices…</p>';
     if (configError) return `<p class="hint aud-note is-warn">${esc(configError)}</p>`;
-    if (config && config.error) return `<p class="hint aud-note is-warn">${esc(config.error)}</p>`;
+    if (config?.error) return `<p class="hint aud-note is-warn">${esc(config.error)}</p>`;
     const saved = values.audio_output_device;
     const parts = [];
     if (config && saved && !(config.outputs || []).some(d => d.id === saved)) {
@@ -131,11 +145,23 @@
   // The rates the chosen device opens at. Shared modes open at any rate (Windows
   // converts); the device's own rate is marked when it's known.
   function rateOptions() {
-    const r = (config && config.rates) || { rates: [44100, 48000, 88200, 96000, 176400, 192000], native: [] };
+    const r = (config?.rates) || { rates: [44100, 48000, 88200, 96000, 176400, 192000], native: [] };
     const native = r.native || [];
     const converted = native.length && native.length < r.rates.length;
     let html = r.rates.map(rate => {
-      const note = converted ? (native.includes(rate) ? ' (device rate)' : ' (converted by Windows)') : '';
+      let rateConversionNote;
+
+      if (converted) {
+        if (native.includes(rate)) {
+          rateConversionNote = ' (device rate)';
+        } else {
+          rateConversionNote = ' (converted by Windows)';
+        }
+      } else {
+        rateConversionNote = '';
+      }
+
+      const note = rateConversionNote;
       return `<option value="${rate}">${fmtHz(rate)}${note}</option>`;
     }).join('');
     const saved = Number(values.audio_sample_rate);
@@ -146,9 +172,9 @@
   }
 
   function rateNote() {
-    const r = config && config.rates;
+    const r = config?.rates;
     const saved = Number(values.audio_sample_rate);
-    if (r && r.rates && r.rates.length && !r.rates.includes(saved)) {
+    if (r?.rates?.length && !r.rates.includes(saved)) {
       const at = config.device_rate ? fmtHz(config.device_rate) : 'its own rate';
       return `<p class="hint aud-note is-warn">This device doesn't play at ${fmtHz(saved)}: the Playground falls back to ${esc(at)}. Choose one of its rates.</p>`;
     }
@@ -161,22 +187,45 @@
     return BLOCKS.map(b => `<option value="${b}">${Number(b).toLocaleString('en-US')} samples (${fmtMs(blockMs(b, rate))})</option>`).join('');
   }
 
-  function pluginBufferOptions() {
-    return PLUGIN_BUFFERS.map(b => `<option value="${b}">${b === 'auto' ? 'Auto (recommended)' : `${b} ms`}</option>`).join('');
+  // The one Buffer length (FL Studio style): ASIO gets its size from the
+  // driver's own panel, every other driver type from VEXT's options.
+  function asioBufferSize() {
+    return Number(panel?.buffer_size) || Number(config?.buffer_size) || Number(values.audio_block_size) || 512;
+  }
+
+  function bufferControlHtml() {
+    if (values.audio_driver === 'asio') {
+      const rate = Number(values.audio_sample_rate) || 48000;
+      const asioBuf = asioBufferSize();
+      const label = panelBusy
+        ? 'Waiting for ASIO panel…'
+        : `${Number(asioBuf).toLocaleString('en-US')} samples (${fmtMs(blockMs(asioBuf, rate))}) · Show ASIO panel`;
+      return `
+        <label>Buffer length
+          <button type="button" id="aud-asio-buffer" class="aud-asio-btn" data-act="panel"${panelBusy ? ' disabled' : ''}>
+            ${label}
+          </button>
+        </label>`;
+    }
+    return `
+      <label>Buffer length
+        <select id="aud-block" data-key="audio_block_size">${blockOptions()}</select>
+      </label>`;
   }
 
   function latencyHtml() {
     const rate = Number(values.audio_sample_rate) || 48000;
-    const buf = blockMs(values.audio_block_size, rate);
+    const setting = values.audio_driver === 'asio' ? asioBufferSize() : values.audio_block_size;
+    const buf = blockMs(setting, rate);
     const safe = values.audio_safe_mode === '1';
-    const extra = SAFE_EXTRA * buf;
-    const auto = values.audio_plugin_buffer === 'auto';
-    const plugin = auto ? AUTO_START_MS : Number(values.audio_plugin_buffer);
-    let html = `<p class="hint aud-latency">Each buffer is <strong>${fmtMs(buf)}</strong>. VEXT adds ${safe
-      ? `${SAFE_EXTRA + 1} buffers (${fmtMs(buf + extra)}, Safe Mode)` : `one buffer (${fmtMs(buf)})`} to the device's own latency.
-      Through a plugin, the Plugin buffer adds <strong>${fmtMs(plugin)}</strong>${auto ? ' (Auto starts there and grows only if a plugin needs it)' : ''}.
-      Below 256 samples, heavy plugins may crackle: use a bigger buffer or Safe Mode.</p>`;
-    const a = test && test.ok && test.audio;
+    const bufferSummary = safe
+      ? `${SAFE_EXTRA + 1} buffers (${fmtMs(buf * (SAFE_EXTRA + 1))}, Safe Mode)` : `one buffer (${fmtMs(buf)})`;
+
+    let html = `<p class="hint aud-latency"><strong>${Number(setting).toLocaleString('en-US')} samples</strong> (${fmtMs(buf)}) per buffer.
+      VEXT adds ${bufferSummary} to the device's own latency. Safe Mode queues ${SAFE_EXTRA} extra buffers ahead of the device
+      (like Triple buffer), so heavy plugins and busy moments keep playing without crackles, at ${fmtMs(SAFE_EXTRA * buf)} more latency.
+      Smaller buffers may crackle with heavy plugins: choose a bigger one, or turn Safe Mode on.</p>`;
+    const a = test?.ok && test.audio;
     if (a) {
       html += `<p class="hint aud-latency">Last test: <strong>${fmtMs(a.latency_ms)}</strong> output latency measured by the device
         (${esc(a.device_name || 'default device')}, ${fmtHz(a.rate)}, ${Number(a.block).toLocaleString('en-US')} samples${a.safe ? ', Safe Mode' : ''}).</p>`;
@@ -189,57 +238,78 @@
     if (!test) return '';
     if (!test.ok) return `<div class="pg-error">${esc(test.error || 'The test failed.')}</div>`;
     const a = test.audio || {};
-    const label = ((config && config.drivers) || []).find(d => d.id === a.driver);
+    const label = ((config?.drivers) || []).find(d => d.id === a.driver);
     const parts = [a.device_name || 'the default device', label ? label.label : a.hostapi, fmtHz(a.rate),
       `${Number(a.block).toLocaleString('en-US')} samples`].filter(Boolean);
+    let dropoutSummary;
+
+    if (a.xruns) {
+      dropoutSummary = ` · ${a.xruns} dropout${a.xruns === 1 ? '' : 's'}`;
+    } else {
+      dropoutSummary = '';
+    }
+
     let html = `<span class="aud-test-ok">Played a test tone through ${esc(parts.join(' · '))}${a.safe ? ' · Safe Mode' : ''}.
-      Output latency ${fmtMs(a.latency_ms)}${a.xruns ? ` · ${a.xruns} dropout${a.xruns === 1 ? '' : 's'}` : ''}.</span>`;
+      Output latency ${fmtMs(a.latency_ms)}${dropoutSummary}.</span>`;
     if (test.via === 'plugin') html += '<span class="hint">Mixed into the sound of the plugin open in the Playground (it holds the device).</span>';
     for (const n of test.notes || []) html += `<span class="aud-test-note">${esc(n)}</span>`;
     return html;
+  }
+
+  function panelHtml() {
+    if (panelBusy) return '<span class="aud-test-run"><span class="spinner" aria-hidden="true"></span> Waiting for the driver\'s control panel to close…</span>';
+    if (!panel) return '';
+    if (!panel.ok) return `<div class="pg-error">${esc(panel.error || "The driver's control panel couldn't open.")}</div>`;
+    const panelBufferSuffix = panel.buffer_size ? `: ${Number(panel.buffer_size).toLocaleString('en-US')} samples` : '';
+    return `<span class="aud-test-ok">Buffer size set in the driver's panel${panelBufferSuffix}.
+      VEXT's Buffer size now follows it.</span>`;
   }
 
   // ---------- MIDI markup ----------
 
   function savedMidi() {
     const v = values.midi_inputs;
-    if (v === '*') return '*';
-    try { const ids = JSON.parse(v || '[]'); return Array.isArray(ids) ? ids : []; } catch { return []; }
+    if (v === '*') return { all: true, ids: [] };
+    try { const ids = JSON.parse(v || '[]'); return { all: false, ids: Array.isArray(ids) ? ids : [] }; }
+    catch { return { all: false, ids: [] }; }
   }
 
   function midiListHtml() {
     if (midiError) return `<p class="hint aud-note is-warn">Couldn't list the MIDI inputs: ${esc(midiError)}</p>`;
     if (!midi) return '<p class="hint aud-note"><span class="spinner" aria-hidden="true"></span> Listing the MIDI inputs…</p>';
-    const saved = savedMidi();
-    const all = saved === '*';
+    const { all, ids: saved } = savedMidi();
     const connected = midi.inputs || [];
-    const ids = connected.map(d => d.id);
-    const extra = all ? [] : saved.filter(id => !ids.includes(id));
-    let html = `<label class="aud-check aud-check-all"><input type="checkbox" data-midi="all"${all ? ' checked' : ''}> Every connected MIDI input</label>`;
+    const ids = new Set(connected.map(d => d.id));
+    const extra = all ? [] : saved.filter(id => !ids.has(id));
+    let html = `<label class="aud-device aud-device-all"><input type="checkbox" data-midi="all"${all ? ' checked' : ''}>
+      <span class="aud-device-name">Every connected MIDI input</span></label>`;
     if (!connected.length && !extra.length) {
       html += '<p class="hint aud-note">No MIDI inputs are connected. Plug in a keyboard and press Refresh; the Playground\'s on-screen keyboard works without one.</p>';
       return html;
     }
     html += '<div class="aud-midi-list">';
-    for (const d of connected) {
-      if ((midi.reserved_inputs || [midi.reserved || '']).some(name => name.toLowerCase() === d.name.toLowerCase())) {
-        html += `<label class="aud-check"><input type="checkbox" disabled> ${esc(d.name)} <span class="hint">(reserved for MIDI commands)</span></label>`;
-        continue;
-      }
-      const on = all || saved.includes(d.id);
-      html += `<label class="aud-check"><input type="checkbox" data-midi-id="${esc(d.id)}"${on ? ' checked' : ''}${all ? ' disabled' : ''}> ${esc(d.name)}${d.id !== d.name ? ` <span class="hint">(${esc(d.id.slice(d.name.length).trim())})</span>` : ''}</label>`;
-    }
+    html = connectedMidiHtml(connected, midi, all, saved, html, esc);
     for (const id of extra) {
-      html += `<label class="aud-check is-missing"><input type="checkbox" data-midi-id="${esc(id)}" checked> ${esc(id)} <span class="hint">(not connected)</span></label>`;
+      html += `<label class="aud-device is-missing"><input type="checkbox" data-midi-id="${esc(id)}" checked>
+        <span class="aud-device-name">${esc(id)}</span><span class="aud-device-meta">Not connected</span></label>`;
     }
     return html + '</div>';
   }
 
-  function loopbackHtml() {
-    if (!loopback) return '<p class="hint">Checking MIDI devices...</p>';
-    return `<p role="status">Command output: ${esc(loopback.port)}: ${esc(loopback.message)}</p>
-      <p class="hint">${esc(loopback.managed?.message || 'Managed MIDI status unavailable.')}</p>
-      <p class="hint">Matching inputs: ${esc(String(loopback.input_matches ?? 'unknown'))}; outputs: ${esc(String(loopback.output_matches ?? 'unknown'))}. A matching pair does not prove a working cable. FL controller: ${esc(loopback.fl_connection?.message || 'unavailable')}.</p>`;
+  function connectedMidiHtml(connected, midi, all, saved, html, esc) {
+    for (const d of connected) {
+      const detail = d.id === d.name ? '' : esc(d.id.slice(d.name.length).trim());
+      if ((midi.reserved_inputs || [midi.reserved || '']).some(name => name.toLowerCase() === d.name.toLowerCase())) {
+        html += `<label class="aud-device is-reserved"><input type="checkbox" disabled>
+          <span class="aud-device-name">${esc(d.name)}</span><span class="aud-device-meta">Reserved for MIDI commands</span></label>`;
+        continue;
+      }
+      const on = all || saved.includes(d.id);
+      const deviceDetailHtml = detail ? `<span class="aud-device-meta">${detail}</span>` : '';
+      html += `<label class="aud-device"><input type="checkbox" data-midi-id="${esc(d.id)}"${on ? ' checked' : ''}${all ? ' disabled' : ''}>
+        <span class="aud-device-name">${esc(d.name)}</span>${deviceDetailHtml}</label>`;
+    }
+    return html;
   }
 
   function midiStatusHtml() {
@@ -258,19 +328,53 @@
     return html;
   }
 
+  function midiOutputOptions() {
+    const list = midi?.outputs || [];
+    const reserved = new Set((midi?.reserved_outputs || []).map(n => String(n).toLowerCase()));
+    const saved = values.midi_output || '';
+    let html = '<option value="">Off</option>';
+    if (saved && !list.some(d => d.id === saved)) {
+      html += `<option value="${esc(saved)}">${esc(saved)}${midi ? ' (not connected)' : ''}</option>`;
+    }
+    for (const d of list) {
+      const name = String(d.name || d.id || '');
+      if (reserved.has(name.toLowerCase())) {
+        html += `<option value="${esc(d.id)}" disabled>${esc(name)} (used by FL Studio control)</option>`;
+      } else {
+        html += `<option value="${esc(d.id)}">${esc(name)}</option>`;
+      }
+    }
+    return html;
+  }
+
+  function midiOutputNote() {
+    const saved = values.midi_output || '';
+    if (midi && saved && !(midi.outputs || []).some(d => d.id === saved)) {
+      return '<p class="hint aud-note is-warn">The saved MIDI output isn\'t connected right now.</p>';
+    }
+    return '';
+  }
+
   function render() {
     if (!root) return;
-    // One Configuration tab per part (owner, 2026-10-15): Audio (device, rate, buffer),
-    // MIDI and Performance. load() gets the part; the helpers skip what isn't drawn.
+
+    const automaticSwitchesHtml = AUTO_SWITCHES.map(([key, label, title]) => `
+            <label class="switch-row" title="${esc(title)}">
+              <input type="checkbox" class="switch" data-auto-key="${key}"${values[key] === '1' ? ' checked' : ''}> ${label}
+            </label>`).join('');
+
     const parts = {
       audio: `
         <div class="subsection first">
           <h3>Audio device</h3>
-          <p class="hint">Where the Playground plays the plugin you're testing. Changes apply at once: whatever is playing restarts
-            with them (a short gap).</p>
+          <p class="hint">Where VEXT plays the Playground's browser, files, signals and plugins. Changes apply at once:
+            whatever is playing restarts on the chosen device.</p>
           <div class="aud-fields">
             <label>Driver type
               <select id="aud-driver" data-key="audio_driver" aria-label="Driver type">${driverOptions()}</select>
+            </label>
+            <label>Priority
+              <select id="aud-priority" data-key="audio_priority" aria-label="Priority">${PRIORITY_OPTIONS}</select>
             </label>
             <label class="aud-grow">Output device
               <span class="aud-row">
@@ -280,6 +384,8 @@
             </label>
           </div>
           <div class="aud-device-note">${deviceNote()}</div>
+          <p class="hint">Priority: how firmly Windows schedules VEXT's audio. High is the default; Highest is the most
+            glitch-proof but can slow other apps.</p>
         </div>
 
         <div class="subsection">
@@ -288,24 +394,13 @@
             <label>Sample rate
               <select id="aud-rate" data-key="audio_sample_rate">${rateOptions()}</select>
             </label>
-            <label>Buffer size
-              <select id="aud-block" data-key="audio_block_size">${blockOptions()}</select>
-            </label>
-            <label>Plugin buffer
-              <select id="aud-plugin-buffer" data-key="audio_plugin_buffer">${pluginBufferOptions()}</select>
-            </label>
+            <div class="aud-buffer-slot">${bufferControlHtml()}</div>
             <label class="switch-row aud-safe" title="Trades latency for stability">
               <input type="checkbox" class="switch" id="aud-safe"${values.audio_safe_mode === '1' ? ' checked' : ''}> Safe Mode
             </label>
           </div>
+          ${values.audio_driver === 'asio' ? `<div class="aud-panel-note">${panelHtml()}</div>` : ''}
           <div class="aud-rate-note">${rateNote()}</div>
-          <p class="hint aud-note">Heavy plugins (iZotope RX, spectral and linear-phase processors) are run ahead of the sound by
-            this much, so their slow moments never reach your ears as gaps. Auto starts at ${AUTO_START_MS} ms and grows only if a
-            plugin needs it. Knobs, Bypass and edits are heard after this delay; Play, Stop and seeking are immediate.
-            Instruments aren't buffered.</p>
-          <p class="hint aud-note">Safe Mode keeps ${SAFE_EXTRA} more buffers queued ahead of the device (and a bigger cushion for the web
-            browser's sound), so heavy plugins and busy moments don't crackle. It adds
-            <strong class="aud-safe-ms">${fmtMs(SAFE_EXTRA * blockMs(values.audio_block_size, values.audio_sample_rate))}</strong> of latency.</p>
           <div class="aud-latency-box">${latencyHtml()}</div>
           <div class="aud-test">
             <button type="button" data-act="test">Test</button>
@@ -316,10 +411,7 @@
         <div class="subsection">
           <h3>Automatic</h3>
           <div class="aud-auto">
-            ${AUTO_SWITCHES.map(([key, label, title]) => `
-            <label class="switch-row" title="${esc(title)}">
-              <input type="checkbox" class="switch" data-auto-key="${key}"${values[key] === '1' ? ' checked' : ''}> ${label}
-            </label>`).join('')}
+            ${automaticSwitchesHtml}
           </div>
           <p class="hint aud-note"><strong>Auto Fade In/Out</strong>: a file you load and a recording of the browser get a fade in
             and a fade out, as long as the Fade length chosen in the Playground's Audio tab. <strong>Auto Level Compensation</strong>:
@@ -336,29 +428,40 @@
 `,
       midi: `
         <div class="subsection first">
-          <h3>Virtual MIDI</h3>
-          <div class="aud-loopback">${loopbackHtml()}</div>
-          <button type="button" data-act="refresh-midi">Refresh</button>
-          <button type="button" data-act="fl-setup">FL controller setup</button>
-          <p class="hint">VEXT creates its MIDI port at startup when the installed driver is available. Other apps select the VEXT input. If unavailable, select an external output in FL controller setup; a provider such as loopMIDI must remain running. Configuring FL's controller is a separate step.</p>
+          <div class="subsection-head">
+            <h3>MIDI input</h3>
+            <div class="section-actions"><button type="button" data-act="refresh-midi">Refresh</button></div>
+          </div>
+          <p class="hint">Connect a MIDI keyboard to play Playground instruments. It plays the instrument open in the
+            Playground (and effects that take MIDI). Changes apply at once.</p>
+          <div class="aud-midi">${midiListHtml()}</div>
+          <div class="aud-midi-status">${midiStatusHtml()}</div>
         </div>
         <div class="subsection">
-          <h3>MIDI input</h3>
-          <p class="hint">MIDI keyboards play the instrument open in the Playground (and effects that take MIDI). Changes apply at once.</p>
-          <div class="aud-midi">${midiListHtml()}</div>
-          <div class="aud-fields aud-midi-fields">
-            <label>Listen to
-              <select id="aud-channel" data-key="midi_channel">${channelOptions()}</select>
+          <h3>MIDI output</h3>
+          <p class="hint">Where plugins' MIDI output (arpeggiators, MIDI effects, instruments that echo notes) is sent.</p>
+          <div class="aud-fields">
+            <label class="aud-grow">MIDI output
+              <select id="aud-midi-output" data-key="midi_output" aria-label="MIDI output">${midiOutputOptions()}</select>
             </label>
-            <button type="button" data-act="refresh-midi">Refresh</button>
           </div>
-          <label class="switch-row aud-bend" title="Keeps the keyboard's pitch wheel from bending the plugin">
-            <input type="checkbox" class="switch" id="aud-bend"${values.midi_block_pitchbend === '1' ? ' checked' : ''}> Bypass pitch bend
-          </label>
-          <p class="hint aud-note">Pitch bend is the standard MIDI message (status <code>En</code>, 14-bit, centred at 8192) a
-            keyboard's pitch wheel sends. Bypassed, it never reaches the plugin: useful when a wheel drifts off centre or
-            jitters and leaves the instrument slightly out of tune. Turning it on recentres any bend already applied.</p>
-          <div class="aud-midi-status">${midiStatusHtml()}</div>
+          <div class="aud-midi-output-note">${midiOutputNote()}</div>
+        </div>
+        <div class="subsection">
+          <h3>Keyboard</h3>
+          <div class="aud-options">
+            <div class="aud-option">
+              <div class="aud-option-text"><strong>Listen to</strong>
+                <span class="hint">The MIDI channel the Playground answers to.</span></div>
+              <select id="aud-channel" data-key="midi_channel">${channelOptions()}</select>
+            </div>
+            <label class="aud-option aud-bend" title="Keeps the keyboard's pitch wheel from bending the plugin">
+              <div class="aud-option-text"><strong>Bypass pitch bend</strong>
+                <span class="hint">The pitch wheel never reaches the plugin. Useful when a wheel drifts off centre or
+                  jitters and leaves the instrument slightly out of tune. Turning it on recentres any bend already applied.</span></div>
+              <input type="checkbox" class="switch" id="aud-bend"${values.midi_block_pitchbend === '1' ? ' checked' : ''}>
+            </label>
+          </div>
         </div>
 `,
       performance: `
@@ -395,9 +498,26 @@ ${parts[part] || parts.audio}
     }
   }
 
+  // The ASIO panel result/note follows the driver choice: created when ASIO is
+  // picked (without a full re-render), removed when another driver type is.
+  function refreshPanelNote() {
+    let note = root.querySelector('.aud-panel-note');
+    if (values.audio_driver !== 'asio') {
+      if (note) note.remove();
+      return;
+    }
+    if (!note) {
+      const fields = root.querySelector('.aud-buffer-slot')?.closest('.aud-fields');
+      if (!fields) return;
+      fields.insertAdjacentHTML('afterend', '<div class="aud-panel-note"></div>');
+      note = root.querySelector('.aud-panel-note');
+    }
+    if (note) note.innerHTML = panelHtml();
+  }
+
   // Parts that change without rebuilding the whole pane (keeps focus where it is).
   function refreshParts() {
-    if (!root || !root.querySelector('.aud')) { render(); return; }
+    if (!root?.querySelector('.aud')) { render(); return; }
     const set = (sel, html) => { const el = root.querySelector(sel); if (el) el.innerHTML = html; };
     set('#aud-driver', driverOptions());
     set('#aud-device', deviceOptions());
@@ -405,13 +525,14 @@ ${parts[part] || parts.audio}
     set('.aud-decoding', decodingHtml());
     set('#aud-rate', rateOptions());
     set('.aud-rate-note', rateNote());
-    set('#aud-block', blockOptions());
-    set('.aud-safe-ms', fmtMs(SAFE_EXTRA * blockMs(values.audio_block_size, values.audio_sample_rate)));
+    set('.aud-buffer-slot', bufferControlHtml());
+    refreshPanelNote();
     set('.aud-latency-box', latencyHtml());
     set('.aud-test-result', testHtml());
-    set('.aud-loopback', loopbackHtml());
     set('.aud-midi', midiListHtml());
     set('.aud-midi-status', midiStatusHtml());
+    set('#aud-midi-output', midiOutputOptions());
+    set('.aud-midi-output-note', midiOutputNote());
     const safe = root.querySelector('#aud-safe');
     if (safe) safe.checked = values.audio_safe_mode === '1';
     const bend = root.querySelector('#aud-bend');
@@ -434,6 +555,10 @@ ${parts[part] || parts.audio}
       if (s !== seq) return null;
       config = c;
       configError = '';
+      // ASIO's buffer is set in the driver's panel: follow the exact size reported.
+      if (values.audio_driver === 'asio' && Number.isInteger(c?.buffer_size) && c.buffer_size > 0) {
+        values.audio_block_size = String(c.buffer_size);
+      }
     } catch (err) {
       if (s !== seq) return null;
       configError = `Couldn't list the audio devices: ${errText(err)}`;
@@ -454,13 +579,12 @@ ${parts[part] || parts.audio}
 
   async function loadMidi() {
     const request = ++midiRequest;
-    let nextLoopback, nextMidi, nextError = '';
-    try { nextLoopback = await V.api('/api/midi/loopback'); }
-    catch (_) { nextLoopback = { port: 'unknown', message: 'MIDI diagnostics unavailable.' }; }
+    let nextMidi, nextError = '';
+    try { await V.api('/api/midi/loopback'); }
+    catch { /* Optional diagnostics may fail; the device picker still works. */ }
     try { nextMidi = await V.api('/api/midi/devices'); }
     catch (err) { nextMidi = null; nextError = errText(err); }
     if (request !== midiRequest) return;
-    loopback = nextLoopback;
     midi = nextMidi;
     midiError = nextError;
   }
@@ -474,11 +598,11 @@ ${parts[part] || parts.audio}
 
   // The saved rate must be one the device opens at: otherwise the nearest one it has (48 kHz first).
   async function fitRate() {
-    const r = config && config.rates;
-    if (!r || !r.rates || !r.rates.length) return;
+    const r = config?.rates;
+    if (!r?.rates?.length) return;
     const saved = Number(values.audio_sample_rate);
     if (r.rates.includes(saved)) return;
-    const pick = (r.native && r.native.includes(48000)) || r.rates.includes(48000) ? 48000
+    const pick = (r.native?.includes(48000)) || r.rates.includes(48000) ? 48000
       : r.rates.reduce((a, b) => (Math.abs(b - saved) < Math.abs(a - saved) ? b : a));
     try {
       await put('audio_sample_rate', String(pick));
@@ -496,6 +620,7 @@ ${parts[part] || parts.audio}
       await put(key, value);
       if (key === 'audio_driver') {
         // Devices belong to one driver type: start from its default device.
+        panel = null;
         test = null;
         if (values.audio_output_device) await put('audio_output_device', '');
         config = null;
@@ -503,6 +628,7 @@ ${parts[part] || parts.audio}
         await loadConfig();
         await fitRate();
       } else if (key === 'audio_output_device') {
+        panel = null;
         test = null;
         await loadConfig();
         await fitRate();
@@ -568,7 +694,7 @@ ${parts[part] || parts.audio}
   async function saveMidi() {
     const all = root.querySelector('[data-midi="all"]');
     let value;
-    if (all && all.checked) value = '*';
+    if (all?.checked) value = '*';
     else {
       const ids = [...root.querySelectorAll('[data-midi-id]')].filter(c => c.checked).map(c => c.dataset.midiId);
       value = ids.length ? JSON.stringify(ids) : '';
@@ -599,6 +725,36 @@ ${parts[part] || parts.audio}
     }
   }
 
+  // Shows the ASIO driver's own control panel (blocks until closed), then follows
+  // whatever buffer size it left active: the exact number the driver reports.
+  async function runPanel() {
+    const prevBuf = asioBufferSize();
+    const prevSaved = String(values.audio_block_size);
+    panelBusy = true;
+    refreshParts();
+    try {
+      panel = await V.api('/api/audio/panel', { method: 'POST' });
+      if (panel.ok) {
+        if (panel.rates) config = { ...config, rates: panel.rates };
+        if (Number(panel.buffer_size) > 0) {
+          const actual = Math.round(Number(panel.buffer_size));
+          config = { ...(config || {}), buffer_size: actual };
+          if (String(actual) !== String(values.audio_block_size)) {
+            await put('audio_block_size', String(actual));
+          }
+          if (actual !== prevBuf || String(actual) !== prevSaved) {
+            V.toast(`Buffer size updated to ${actual.toLocaleString('en-US')} samples.`);
+          }
+        }
+      }
+    } catch (err) {
+      panel = { ok: false, error: errText(err) };
+    } finally {
+      panelBusy = false;
+      refreshParts();
+    }
+  }
+
   function bind(el) {
     if (bound.has(el)) return;
     bound.add(el);
@@ -612,20 +768,21 @@ ${parts[part] || parts.audio}
       else if (t.matches('[data-midi], [data-midi-id]')) saveMidi();
     });
     el.addEventListener('click', async (e) => {
-      const btn = e.target.closest && e.target.closest('[data-act]');
+      const btn = e.target.closest?.('[data-act]');
       if (!btn || btn.disabled || !el.contains(btn)) return;
       const s = seq;
       btn.disabled = true;
       try {
         if (btn.dataset.act === 'refresh') {
+          panel = null;
           await loadConfig({ refresh: true });
           await fitRate();
         } else if (btn.dataset.act === 'refresh-midi') {
           await loadMidi();
-        } else if (btn.dataset.act === 'fl-setup') {
-          V.navigate('config', { pane: 'daws' });
         } else if (btn.dataset.act === 'test') {
           await runTest();
+        } else if (btn.dataset.act === 'panel') {
+          await runPanel();
         }
       } finally {
         btn.disabled = false;
@@ -636,19 +793,19 @@ ${parts[part] || parts.audio}
 
   async function load(el, params) {
     root = el;
-    part = (params && params.part) || 'audio';
+    part = (params?.part) || 'audio';
     bind(el);
     const s = ++seq;
     if (!el.querySelector('.aud')) el.innerHTML = '<p class="hint">Loading…</p>';
     const getSettings = typeof V.settings === 'function' ? V.settings(true) : V.api('/api/settings');
     const settings = await getSettings.catch(err => ({ __error: err }));
     if (s !== seq) return;
-    if (settings && settings.__error) {
+    if (settings?.__error) {
       V.toast('Could not load the audio settings: ' + errText(settings.__error), true);
     } else {
       values = { ...DEFAULTS };
       for (const k of Object.keys(DEFAULTS)) {
-        if (settings && settings[k] != null) values[k] = String(settings[k]);
+        if (settings?.[k] != null) values[k] = String(settings[k]);
       }
     }
     render();

@@ -21,14 +21,14 @@
 // keep sending zeros for a moment after the sound stops); a quiet block is not "playing".
 // `same`: the page's Before and After are the same samples (no plugin in between).
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || V.audioBus) return;
 
   const LOCAL_WINS_MS = 300;       // local frames this recent make the stream's frames ignored
   const PLAYING_MS = 300;          // non-quiet frames this recent = playing
   const RECONNECT_MS = 1000;
   const WATCH_MS = 100;            // how often "playing" is re-evaluated while subscribed
-  const MODE_SOURCE = { 1: 'file', 2: 'browser', 3: 'instrument', 4: 'browser', 5: 'dry' };
+  const MODE_SOURCE = { 1: 'file', 2: 'browser', 3: 'instrument', 4: 'browser', 5: 'dry', 6: 'signal' };
   const MAGIC = 0x4e415856;        // "VXAN" read as a little-endian u32
   const HEAD = 32;
   const SILENT = 1e-6;             // a sample under this (in magnitude) is silence
@@ -69,7 +69,7 @@
   const localActive = () => now() - lastLocalAt < LOCAL_WINS_MS;
 
   function status() {
-    const local = localActive();
+    const local = localActive() && !(V.playground?.isPatcher?.());
     if (local) {
       return { source: 'page', plugin: null, rate: localRate, has_before: true, bypass: false, playing: isPlaying() };
     }
@@ -77,7 +77,9 @@
     const live = isPlaying() && frame0;
     return {
       source: (live && frame0.source) || server.source || null, plugin: server.plugin || null, rate: server.rate || 0,
-      has_before: live ? frame0.has_before : server.has_before !== false,
+      has_before: frame0 ? frame0.has_before : server.has_before !== false,
+      has_after: frame0 ? frame0.has_after : server.has_after !== false,
+      patcher: frame0 ? frame0.patcher : !!server.patcher,
       bypass: live ? frame0.bypass : !!server.bypass, playing: isPlaying(),
     };
   }
@@ -85,7 +87,7 @@
   // Tells the status listeners when anything they could show has changed.
   function notifyStatus() {
     const s = status();
-    const key = `${s.source}|${s.plugin}|${s.rate}|${s.has_before}|${s.bypass}|${s.playing}`;
+    const key = `${s.source}|${s.plugin}|${s.rate}|${s.has_before}|${s.has_after}|${s.patcher}|${s.bypass}|${s.playing}`;
     if (key === lastKey) return;
     lastKey = key;
     for (const fn of [...statusSubs]) {
@@ -105,8 +107,9 @@
     if (typeof ev.data === 'string') {
       let msg = null;
       try { msg = JSON.parse(ev.data); } catch { /* not ours */ }
-      if (msg && msg.status && typeof msg.status === 'object') {
+      if (msg?.status && typeof msg.status === 'object') {
         server = { ...server, ...msg.status };
+        frame0 = null; // status is authoritative even when no samples are flowing
         notifyStatus();
       }
       return;
@@ -117,23 +120,22 @@
     if (head.getUint32(0, true) !== MAGIC) return;
     const n = head.getUint32(28, true);
     if (!n || buf.byteLength < HEAD + n * 16) return;
-    if (localActive()) return;   // the page's own player wins
     const rate = head.getUint32(4, true);
     const mode = head.getUint32(8, true);
     const flags = head.getUint32(12, true);
     const gen = head.getUint32(16, true);
+    if (localActive() && !(flags & 4) && !(V.playground?.isPatcher?.())) return;
     const before = flags & 1 ? new Float32Array(buf, HEAD, n * 2) : null;
-    const after = new Float32Array(buf, HEAD + n * 8, n * 2);
+    const after = !(flags & 4) || (flags & 8) ? new Float32Array(buf, HEAD + n * 8, n * 2) : null;
     const quiet = quietOf(before, n * 2) && quietOf(after, n * 2);
     const frame = {
       rate, mode, source: MODE_SOURCE[mode] || null, flags, gen, n, before, after, quiet,
+      endFrame: Number(head.getBigUint64(20, true)),
       // The plugin is the ring's name (null for the browser's ring): two rings can both be at gen 1.
       run: `stream:${server.plugin || ''}:${mode}:${gen}:${rate}`, same: false,
     };
-    if (!quiet) {
-      lastFrameAt = now();
-      frame0 = { source: frame.source, has_before: (flags & 1) !== 0, bypass: (flags & 2) !== 0 };
-    }
+    frame0 = { source: frame.source, has_before: !!(flags & 1), has_after: !(flags & 4) || !!(flags & 8), patcher: !!(flags & 4), bypass: !!(flags & 2) };
+    if (!quiet) lastFrameAt = now();
     emit(frame);
     notifyStatus();
   }
@@ -177,9 +179,9 @@
   // The in-page player's frames: {rate, before, after} (interleaved stereo Float32Arrays, the same
   // length; `before` defaults to `after`). Only worth calling while wanted().
   function pushLocal(f) {
-    if (!f || !f.after || !subs.size) return;
+    if (!f?.after || !subs.size || (V.playground?.isPatcher?.())) return;
     const t = now();
-    const rate = f.rate | 0;
+    const rate = Math.trunc(f.rate) || 0;
     // A gap, or a new rate, is a new run for the views (the run key changes with the gen).
     if (t - lastLocalAt > LOCAL_WINS_MS || rate !== localRate) localGen++;
     localRate = rate;

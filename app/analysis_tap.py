@@ -13,7 +13,7 @@ signals, "before" (what goes into the plugin) and "after" (what comes out):
     8  I   rate            Hz of the frames
    12  I   mode            0 idle, 1 file, 2 live (the browser through the plugin),
                           3 instrument, 4 browser (no plugin), 5 dry (the Audio tab's
-                          recording played back)
+                          recording played back), 6 continuous generated signal
    16  I   flags           bit0 has_before, bit1 bypass
    20  I   capacity        frames (a power of two), default 1 << 18 (~5 s at 48 kHz)
    24  I   gen             bumped on every (re)start, rate or mode change
@@ -52,8 +52,8 @@ _MAGIC = struct.unpack("<I", MAGIC)[0]
 _VERSION_I, _RATE_I, _MODE_I, _FLAGS_I, _CAPACITY_I, _GEN_I = 1, 2, 3, 4, 5, 6  # uint32 slots
 _WRITTEN_I, _WALL_I = 4, 5  # 64-bit slots (offsets 32 and 40)
 CAPACITY = 1 << 18
-IDLE, FILE, LIVE, INSTRUMENT, BROWSER, DRY = range(6)
-SOURCES = {FILE: "file", LIVE: "browser", INSTRUMENT: "instrument", BROWSER: "browser", DRY: "dry"}
+IDLE, FILE, LIVE, INSTRUMENT, BROWSER, DRY, SIGNAL = range(7)
+SOURCES = {FILE: "file", LIVE: "browser", INSTRUMENT: "instrument", BROWSER: "browser", DRY: "dry", SIGNAL: "signal"}
 SILENCE = 1e-6  # peak below this = silence
 SILENCE_S = 0.5  # silence that is still written before the writer stops
 FRESH_S = 0.3  # a ring written to less than this long ago is playing
@@ -131,8 +131,9 @@ class _Ring:
             n = after.shape[1]
             if not n:
                 return
-            quiet = float(np.abs(after).max()) < SILENCE and (
-                before is None or float(np.abs(before).max()) < SILENCE)
+            after_peak = max(abs(float(after.min())), abs(float(after.max())))
+            before_peak = 0.0 if before is None or not before.size else max(abs(float(before.min())), abs(float(before.max())))
+            quiet = after_peak < SILENCE and (before is None or before_peak < SILENCE)
             if quiet:
                 self._quiet += n
                 if self._quiet > SILENCE_S * self._rate:
@@ -144,22 +145,25 @@ class _Ring:
                 after = after[:, n - cap:]
                 before = None if before is None else before[:, n - cap:]
                 n = cap
-            pos = self._written % cap
-            k = min(n, cap - pos)
-            self._after[pos:pos + k] = after[:, :k].T
-            if before is not None and self._flags & 1:
-                self._before[pos:pos + k] = before[:, :k].T
-            if k < n:
-                self._after[:n - k] = after[:, k:].T
-                if before is not None and self._flags & 1:
-                    self._before[:n - k] = before[:, k:].T
-            flags = (self._flags & 1) | (2 if bypass else 0)
+            self._write_samples(before, after, n, cap)
+            flags = (self._flags & 13) | (2 if bypass else 0)
             if flags != self._flags:
                 self._flags = flags
                 self._u32[_FLAGS_I] = flags
             self._written += n
             self._f64[_WALL_I] = time.time()
             self._u64[_WRITTEN_I] = self._written  # last: the data is in place
+
+    def _write_samples(self, before, after, n, cap):
+        pos = self._written % cap
+        k = min(n, cap - pos)
+        self._after[pos:pos + k] = after[:, :k].T
+        if before is not None and self._flags & 1:
+            self._before[pos:pos + k] = before[:, :k].T
+        if k < n:
+            self._after[:n - k] = after[:, k:].T
+            if before is not None and self._flags & 1:
+                self._before[:n - k] = before[:, k:].T
 
     # ---- reader ----
 
@@ -216,8 +220,8 @@ class _Ring:
         pos = start % cap
         k = min(count, cap - pos)
         if k == count:
-            return np.array(data[pos:pos + count], dtype=np.float32)
-        return np.concatenate((data[pos:], data[:count - k])).astype(np.float32, copy=False)
+            return data[pos:pos + count].copy()
+        return np.concatenate((data[pos:], data[:count - k]))
 
 
 class InProcessTap(_Ring):
@@ -311,7 +315,7 @@ def add_listener(fn) -> None:
 
 
 def _wanted_changed() -> None:
-    for fn in list(_listeners):
+    for fn in _listeners:
         try:
             fn()
         except Exception:  # noqa: BLE001 - a listener must never break the tap
@@ -347,9 +351,57 @@ def wanted() -> bool:
 # ---------- choosing what to read ----------
 
 browser = InProcessTap()  # the browser's sound when no plugin takes it (app/browser_audio.py)
+patcher = InProcessTap()
+patcher_output = InProcessTap()
+_patcher_active = False
+_patcher_presence = (False, False)
+
+
+def set_patcher_presence(graph):
+    global _patcher_presence
+    sinks = {n['kind']: n['id'] for n in graph.get('nodes', []) if n.get('kind') in ('analyzer_a', 'analyzer_b')}
+    connected = {e.get('to') for e in graph.get('edges', []) if e.get('type') == 'audio'}
+    _patcher_presence = (sinks.get('analyzer_a') in connected, sinks.get('analyzer_b') in connected)
+
+
+def set_patcher_active(active):
+    global _patcher_active
+    _patcher_active = bool(active)
+    if not active:
+        patcher.idle()
+        patcher_output.idle()
+
+
+def recording_pick(modes=None):
+    if _patcher_active:
+        return (patcher_output, 'Patcher') if _fresh(patcher_output, modes) else (None, None)
+    return pick(modes)
+
+
+def recording_rings():
+    return [(patcher_output, 'Patcher')] if _patcher_active else rings()
 _readers: dict = {}
 _readers_lock = threading.Lock()
 _last = {"rate": 0}
+_signal_path = None
+
+
+def set_signal_path(path):
+    """The editor-free generator worker's ring, when Signal plays without a plugin."""
+    global _signal_path
+    _signal_path = path
+
+
+def read_path(path):
+    if not path:
+        return None
+    with _readers_lock:
+        if path not in _readers:
+            try:
+                _readers[path] = TapReader(path)
+            except (OSError, ValueError):
+                return None
+        return _readers[path]
 
 
 def _session_reader():
@@ -433,8 +485,11 @@ def select():
 def rings() -> list:
     """Every ring that exists now, [(reader, plugin name | None)]: the open plugin's,
     then the browser's (the recording takes a snapshot of them when it starts)."""
+    if _patcher_active:
+        return [(patcher, 'Patcher')]
     reader, name = _session_reader()
-    return ([(reader, name)] if reader is not None else []) + [(browser, None)]
+    generated = read_path(_signal_path)
+    return ([(reader, name)] if reader is not None else []) + ([(generated, None)] if generated else []) + [(browser, None)]
 
 
 def status(picked=None) -> dict:
@@ -442,11 +497,17 @@ def status(picked=None) -> dict:
     mode 0, source None). `picked`: a pick() result already at hand."""
     reader, name = picked if picked is not None else pick()
     if reader is None:
+        if _patcher_active:
+            return {"mode": 0, "rate": _last["rate"], "has_before": _patcher_presence[0],
+                    "has_after": _patcher_presence[1], "bypass": False, "plugin": "Patcher", "source": None,
+                    "patcher": True}
         return {"mode": 0, "rate": _last["rate"], "has_before": False, "bypass": False, "plugin": None,
                 "source": None}
     h = reader.header()
     _last["rate"] = h["rate"]
     return {"mode": h["mode"], "rate": h["rate"], "has_before": bool(h["flags"] & 1), "bypass": bool(h["flags"] & 2),
+            "has_after": bool(h["flags"] & 8) if h["flags"] & 4 else True,
+            "patcher": bool(h["flags"] & 4),
             "plugin": name, "source": SOURCES.get(h["mode"])}
 
 

@@ -40,6 +40,9 @@ from pathlib import Path
 from app import host_worker
 from app.config import PROJECT_ROOT
 
+LOAD_AUDIO_FIRST_MESSAGE = "Load an audio file first."
+
+
 CACHE_DIR = PROJECT_ROOT / "cache" / "playground"
 STATE_FILE = CACHE_DIR / "state.json"
 BUCKET = 256  # frames per level-0 peak
@@ -148,8 +151,8 @@ class _Track:
             data = self.read(start, end)
             if ops:
                 t = (start + np.arange(len(data), dtype=np.float64)) / self.rate
-                data = data * host_worker.envelope_gain(ops, t)[:, None]
-            return _HEADER.pack(b"VXPK", KIND_SAMPLES, self.channels, len(data)) + data.astype("<f4").tobytes()
+                data *= host_worker.envelope_gain(ops, t)[:, None]
+            return _HEADER.pack(b"VXPK", KIND_SAMPLES, self.channels, len(data)) + data.astype("<f4", copy=False).tobytes()
         edges = start + np.floor(np.arange(width + 1, dtype=np.float64) * spp).astype(np.int64)
         edges[-1] = end
         if spp < BUCKET:
@@ -175,7 +178,7 @@ class _Track:
         if ops:
             t = (start + (np.arange(width, dtype=np.float64) + 0.5) * spp) / self.rate
             out *= host_worker.envelope_gain(ops, t)[:, None, None]
-        return _HEADER.pack(b"VXPK", KIND_PEAKS, self.channels, width) + out.astype("<f4").tobytes()
+        return _HEADER.pack(b"VXPK", KIND_PEAKS, self.channels, width) + out.astype("<f4", copy=False).tobytes()
 
     def info(self) -> dict:
         return {"rate": self.rate, "channels": self.channels, "frames": self.frames,
@@ -191,12 +194,12 @@ def _minmax(data, size: int):
     out = np.empty((-(-n // size), ch, 2), dtype=np.float32)
     if full:
         d = data[:full * size].reshape(full, size, ch)
-        out[:full, :, 0] = d.min(axis=1)
-        out[:full, :, 1] = d.max(axis=1)
+        d.min(axis=1, out=out[:full, :, 0])
+        d.max(axis=1, out=out[:full, :, 1])
     if n % size:
         rest = data[full * size:]
-        out[full, :, 0] = rest.min(axis=0)
-        out[full, :, 1] = rest.max(axis=0)
+        rest.min(axis=0, out=out[full, :, 0])
+        rest.max(axis=0, out=out[full, :, 1])
     return out
 
 
@@ -209,12 +212,12 @@ def _reduce(level, factor: int):
     out = np.empty((-(-n // factor), ch, 2), dtype=np.float32)
     if full:
         d = level[:full * factor].reshape(full, factor, ch, 2)
-        out[:full, :, 0] = d[:, :, :, 0].min(axis=1)
-        out[:full, :, 1] = d[:, :, :, 1].max(axis=1)
+        d[:, :, :, 0].min(axis=1, out=out[:full, :, 0])
+        d[:, :, :, 1].max(axis=1, out=out[:full, :, 1])
     if n % factor:
         rest = level[full * factor:]
-        out[full, :, 0] = rest[:, :, 0].min(axis=0)
-        out[full, :, 1] = rest[:, :, 1].max(axis=0)
+        rest[:, :, 0].min(axis=0, out=out[full, :, 0])
+        rest[:, :, 1].max(axis=0, out=out[full, :, 1])
     return out
 
 
@@ -299,7 +302,6 @@ def open_file(path: str, name: str | None = None) -> dict:
 
 def _decode(token: str, path: str, cancel: threading.Event) -> None:
     import av
-    import numpy as np
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     final = _source_path(token)
@@ -311,48 +313,8 @@ def _decode(token: str, path: str, cancel: threading.Event) -> None:
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"FFmpeg can't read this file ({e})") from None
         try:
-            if not container.streams.audio:
-                raise ValueError("This file has no audio.")
-            stream = container.streams.audio[0]
-            ctx = stream.codec_context
-            rate = int(ctx.sample_rate or stream.rate or 0)
-            if rate <= 0:
-                raise ValueError("FFmpeg couldn't tell this file's sample rate.")
-            source_channels = int(getattr(ctx, "channels", 0) or getattr(getattr(ctx, "layout", None), "nb_channels", 0)
-                                  or 2)
-            channels = 1 if source_channels == 1 else 2
-            resampler = av.AudioResampler(format="flt", layout="mono" if channels == 1 else "stereo", rate=rate)
-            duration = None
-            if container.duration:
-                duration = container.duration / av.time_base
-            elif stream.duration and stream.time_base:
-                duration = float(stream.duration * stream.time_base)
-            frames = 0
-            with open(part, "wb") as f:
-                f.write(host_worker.float_wav_header(channels, rate, 0))
-
-                def put(chunks):
-                    nonlocal frames
-                    for out in chunks:
-                        data = out.to_ndarray()
-                        f.write(np.ascontiguousarray(data, dtype="<f4").tobytes())
-                        frames += out.samples
-                    if frames * channels * 4 > MAX_DATA_BYTES:
-                        raise ValueError("This file is too long for the Audio tab (more than 4 GB once decoded).")
-
-                for frame in container.decode(stream):
-                    if cancel.is_set():
-                        raise _Cancelled()
-                    put(resampler.resample(frame))
-                    if duration and frame.time is not None:
-                        with _lock:
-                            if _job["token"] == token:
-                                _state["progress"] = round(min(0.97, max(0.0, frame.time / duration)), 3)
-                put(resampler.resample(None))
-                if not frames:
-                    raise ValueError("FFmpeg found no audio samples in this file.")
-                f.seek(0)
-                f.write(host_worker.float_wav_header(channels, rate, frames))
+            stream, ctx, rate, source_channels, channels, resampler, duration = _decode_stream(container, av)
+            _decode_frames(container, stream, part, channels, rate, resampler, cancel, duration, token)
             info = {
                 "format": container.format.long_name or container.format.name,
                 "codec": (ctx.codec.long_name or ctx.codec.name) if ctx.codec else "",
@@ -373,18 +335,9 @@ def _decode(token: str, path: str, cancel: threading.Event) -> None:
             _source = track
             _state.update(status="ready", progress=1.0, token=token, info=info, version=_state["version"] + 1)
             _save_state()
-        from app import tempo
-        try:
-            tempo.analyze_file(final, lambda: _job["token"] == token)
-        except (OSError, ValueError):
-            pass  # analysis cannot prevent opening a decoded file
         _cleanup({final.name})
     except _Cancelled:
-        for p in (part, final):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+        _remove_cancelled_decode(part, final)
     except Exception as e:  # noqa: BLE001 - shown in the Audio tab
         try:
             part.unlink()
@@ -432,9 +385,6 @@ def _restore() -> None:
         if rec_layout:
             _recording = _Track(rec, rec_layout)
             _recording.mark(0, _recording.frames)
-        from app import tempo
-        threading.Thread(target=tempo.analyze_file,
-                         args=(track.path, lambda: _state.get("token") == token), daemon=True).start()
 
 
 def _empty() -> None:
@@ -496,25 +446,9 @@ def source_for_play() -> tuple[str, list, float]:
     _restore()
     with _lock:
         if _state["status"] != "ready" or _source is None:
-            raise ValueError("Load an audio file first.")
+            raise ValueError(LOAD_AUDIO_FIRST_MESSAGE)
         return str(_source.path), [dict(e) for e in _state["edits"]], _source.duration
 
-
-def detect_tempo() -> None:
-    """Re-evaluate the current file when the user switches back to Auto."""
-    try:
-        path, _, _ = source_for_play()
-    except ValueError:
-        return
-
-    def analyze():
-        from app import tempo
-        try:
-            tempo.analyze_file(path, lambda: state()["source_path"] == path)
-        except (OSError, ValueError):
-            pass
-
-    threading.Thread(target=analyze, daemon=True).start()
 
 
 def heard_source_path() -> str:
@@ -526,7 +460,7 @@ def heard_source_path() -> str:
     _restore()
     with _lock:
         if _state["status"] != "ready" or _source is None:
-            raise ValueError("Load an audio file first.")
+            raise ValueError(LOAD_AUDIO_FIRST_MESSAGE)
         track, ops = _source, [dict(e) for e in _state["edits"]]
         out = CACHE_DIR / f"heard-{_state['token']}-v{_state['version']}.wav"
     if out.exists():
@@ -547,8 +481,8 @@ def heard_source_path() -> str:
                 break
             if ops:
                 t = (pos + np.arange(len(data), dtype=np.float64)) / track.rate
-                data = data * host_worker.envelope_gain(ops, t)[:, None]
-            f.write(np.ascontiguousarray(data, dtype=np.float32).tobytes())
+                data *= host_worker.envelope_gain(ops, t)[:, None]
+            f.write(data.astype("<f4", copy=False).tobytes())
             pos += len(data)
     os.replace(tmp, out)
     return str(out)
@@ -594,8 +528,10 @@ def _peak(track: _Track, ops: list, a: float, b: float) -> float:
             break
         if ops:
             t = (pos + np.arange(len(data), dtype=np.float64)) / track.rate
-            data = data * host_worker.envelope_gain(ops, t)[:, None]
-        peak = max(peak, float(np.abs(data).max()))
+            data *= host_worker.envelope_gain(ops, t)[:, None]
+        chunk_peak = max(abs(float(data.min())), abs(float(data.max())))
+        if chunk_peak > peak:
+            peak = chunk_peak
         pos += len(data)
     return peak
 
@@ -606,7 +542,7 @@ def edit(op: str, start_s=None, end_s=None, length_s=None) -> dict:
     whole file. Non-destructive: one more gain op (see envelope_gain)."""
     with _lock:
         if _state["status"] != "ready" or _source is None:
-            raise ValueError("Load an audio file first.")
+            raise ValueError(LOAD_AUDIO_FIRST_MESSAGE)
         if len(_state["edits"]) >= MAX_EDITS:
             raise ValueError("That's a lot of edits: undo some first.")
         duration = _source.duration
@@ -646,6 +582,16 @@ def undo() -> dict:
 
 # ---------- the recording ----------
 
+def _refresh_recording_track(news: dict, current: str) -> None:
+    global _recording
+    layout = host_worker.read_wav_layout(current)
+    if layout:
+        if news.get("created") or _recording is None or _recording.rate != layout["rate"]:
+            _recording = _Track(Path(current), layout)  # all silence so far
+            if not news.get("created"):
+                _recording.mark(0, _recording.frames)
+
+
 def on_record(news: dict) -> None:
     """The worker's news about the recording (plugin_host's record_tap):
     armed or not, its file (re)opened, frames written."""
@@ -658,19 +604,11 @@ def on_record(news: dict) -> None:
         if "on" in news:
             _rec["armed"] = bool(news["on"])
         if news.get("rate") and current:
-            layout = host_worker.read_wav_layout(current)
-            if layout:
-                if news.get("created") or _recording is None or _recording.rate != layout["rate"]:
-                    _recording = _Track(Path(current), layout)  # all silence so far
-                    if not news.get("created"):
-                        _recording.mark(0, _recording.frames)
+            _refresh_recording_track(news, current)
         dirty = news.get("dirty")
         if dirty and _recording is not None:
             _recording.mark(int(dirty[0]), int(dirty[1]))
         _rec["version"] += 1
-    if news.get("on") is False and current and Path(current).is_file():
-        from app import tempo
-        threading.Thread(target=tempo.analyze_file, args=(current,), daemon=True).start()
 
 
 def clear_recording(busy: bool) -> dict:
@@ -733,3 +671,62 @@ def upload_target(name: str) -> Path:
     folder = CACHE_DIR / f"upload-{uuid.uuid4().hex[:8]}"
     folder.mkdir(parents=True, exist_ok=True)
     return folder / plugin_host.safe_file_name(os.path.basename((name or "audio").replace("\\", "/")))
+
+
+def _decode_frames(container, stream, part, channels, rate, resampler, cancel, duration, token):
+    frames = 0
+    with open(part, "wb") as f:
+        f.write(host_worker.float_wav_header(channels, rate, 0))
+
+        def put(chunks):
+            nonlocal frames
+            for out in chunks:
+                data = out.to_ndarray()
+                f.write(data.astype("<f4", copy=False).tobytes())
+                frames += out.samples
+            if frames * channels * 4 > MAX_DATA_BYTES:
+                raise ValueError("This file is too long for the Audio tab (more than 4 GB once decoded).")
+
+        for frame in container.decode(stream):
+            if cancel.is_set():
+                raise _Cancelled()
+            put(resampler.resample(frame))
+            if duration and frame.time is not None:
+                with _lock:
+                    if _job["token"] == token:
+                        _state["progress"] = round(min(0.97, max(0.0, frame.time / duration)), 3)
+        put(resampler.resample(None))
+        if not frames:
+            raise ValueError("FFmpeg found no audio samples in this file.")
+        f.seek(0)
+        f.write(host_worker.float_wav_header(channels, rate, frames))
+
+
+def _decode_stream(container, av):
+    if not container.streams.audio:
+        raise ValueError("This file has no audio.")
+    stream = container.streams.audio[0]
+    ctx = stream.codec_context
+    rate = int(ctx.sample_rate or stream.rate or 0)
+    if rate <= 0:
+        raise ValueError("FFmpeg couldn't tell this file's sample rate.")
+    source_channels = int(getattr(ctx, "channels", 0) or getattr(getattr(ctx, "layout", None), "nb_channels", 0)
+                          or 2)
+    channels = 1 if source_channels == 1 else 2
+    resampler = av.AudioResampler(format="flt", layout="mono" if channels == 1 else "stereo", rate=rate)
+    duration = None
+    if container.duration:
+        duration = container.duration / av.time_base
+    elif stream.duration and stream.time_base:
+        duration = float(stream.duration * stream.time_base)
+    return stream, ctx, rate, source_channels, channels, resampler, duration
+
+
+
+
+def _remove_cancelled_decode(part, final):
+    for p in (part, final):
+        try:
+            p.unlink()
+        except OSError:
+            pass
