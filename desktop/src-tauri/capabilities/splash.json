@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "splash",
+  "description": "The local VEXT launch screen can listen for startup status and restart or close the app.",
+  "webviews": ["splash"],
+  "permissions": ["core:event:default", "allow-startup-restart", "allow-startup-quit"]
+}

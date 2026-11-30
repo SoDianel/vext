@@ -1,0 +1,40 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Starting VEXT</title>
+<style>
+:root{color-scheme:dark;background:#0f1314;color:#ecefe9;font-family:Segoe UI,Arial,sans-serif}*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:#0f1314}body{display:grid;place-items:center;box-shadow:inset 0 0 0 1px #22333b}.launch{width:240px;display:flex;flex-direction:column;align-items:center;gap:20px}.logo{display:block;width:143px;height:143px;object-fit:contain}.bar{height:8px;width:220px;border-radius:4px;background:rgba(143,151,154,.32);overflow:hidden}.bar:after{content:'';display:block;height:100%;width:40%;background:#e65a39;animation:travel 1.8s ease-in-out infinite}.error{display:none;width:240px;padding:12px;background:#0f1314;color:#ecefe9}.error p{font-size:12px;line-height:1.4;margin:0 0 10px}.actions{display:flex;gap:8px}button{background:none;color:inherit;border:1px solid #69736e;padding:6px 9px;font-size:12px;cursor:pointer}button:focus-visible{outline:2px solid #e65a39;outline-offset:3px}.failed .logo{width:100px;height:100px}.failed .launch{gap:12px}.failed .error{display:block}.failed .bar:after{animation:none;transform:none;width:100%}@keyframes travel{from{transform:translateX(-100%)}to{transform:translateX(350%)}}@media(prefers-reduced-motion:reduce){.bar:after{animation:none;width:100%}}
+</style>
+</head>
+<body>
+<div class="launch">
+  <img class="logo" src="/static/splash-logo.png" width="143" height="143" alt="VEXT">
+  <div class="bar" role="progressbar" aria-label="Opening VEXT"></div>
+  <div class="error" role="alert">
+    <p id="status"></p>
+    <div class="actions"><button type="button" id="retry" hidden>Restart VEXT</button><button type="button" id="close">Close</button></div>
+  </div>
+</div>
+<script>
+(() => {
+  const T = globalThis.__TAURI__;
+  const failure = message => {
+    document.body.classList.add('failed');
+    document.getElementById('status').textContent = message;
+    document.getElementById('retry').hidden = false;
+  };
+  T?.event?.listen('startup:error', event => failure(event.payload));
+  for (const [id, command] of [['close', 'startup_quit'], ['retry', 'startup_restart']]) {
+    document.getElementById(id).onclick = async event => {
+      if (!T?.core?.invoke) return;
+      event.currentTarget.disabled = true;
+      try { await T.core.invoke(command); }
+      catch (_) { event.target.disabled = false; failure('VEXT could not restart. Close the app and open it again.'); }
+    };
+  }
+})();
+</script>
+</body>
+</html>
