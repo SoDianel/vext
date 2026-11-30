@@ -226,11 +226,13 @@ def write_wav(name: str, src: np.ndarray) -> str:
     return path
 
 
-def compare(dev: np.ndarray, src: np.ndarray) -> dict:
+def compare(dev: np.ndarray, src: np.ndarray, fade_out: int = 0) -> dict:
     """What the device played (dev) against the source `src` (at half level), run by run. A run is a
     stretch of sound between silences. Each run is placed in the source by an exact match of its first
     unfaded frame, then checked frame by frame. The first FADE frames after a silence are the fade-in
     (the first of them is exactly zero: the source frame it belongs to is skipped by the device, not lost).
+    When `fade_out` > 0 (live runs decay the last sample into a starve), the trailing fade-out tail is
+    excluded from the source-sample check.
     gaps: silent frames between the runs. jumps: runs that don't follow on from the one before (source
     skipped or repeated). first / end: the source frames the device played first and up to (exclusive)."""
     scaled = src * np.float32(0.5)
@@ -246,14 +248,16 @@ def compare(dev: np.ndarray, src: np.ndarray) -> dict:
         if silent_before:
             out["gaps"] += s - prev_end
         prev_end = e
+        tail = min(fade_out, max(0, e - s - FADE - 2)) if fade_out > 0 and e < len(dev) else 0
+        e_src = e - tail
         r = s + FADE + 1  # the first frame that is not faded
-        i = lut.get(float(dev[r, 0])) if r < e else None
+        i = lut.get(float(dev[r, 0])) if r < e_src else None
         if i is None:
-            out["bad"] += max(0, e - r)
+            out["bad"] += max(0, e_src - r)
             prev_next = None
             continue
         base = i - (r - s)  # the source frame at the run's first sample
-        n = min(e - r, len(scaled) - i)
+        n = min(e_src - r, len(scaled) - i)
         same = np.all(np.isclose(dev[r:r + n], scaled[i:i + n], atol=1e-6), axis=1)
         out["checked"] += n
         out["bad"] += int(np.count_nonzero(~same))
@@ -264,8 +268,8 @@ def compare(dev: np.ndarray, src: np.ndarray) -> dict:
                 out["jumps"] += 1
         if out["first"] is None:
             out["first"] = base
-        out["end"] = base + (e - s)
-        prev_next = base + (e - s)
+        out["end"] = base + (e_src - s)
+        prev_next = base + (e_src - s)
     return out
 
 
@@ -388,23 +392,86 @@ def case_pause_resume():
     return ok, f"position_held={still} resumed_from_frame_offset={best} held_at={held:.4f}s"
 
 
+def case_graph_pause_monitor():
+    class Graph:
+        is_instrument = True
+        graph_taps = (None, None)
+        def __init__(self):
+            self.note = threading.Event()
+            self.note_heard = threading.Event()
+            self.monitor_blocks = 0
+        def set_transport(self, position=None):
+            self.position = position
+        def __call__(self, data, rate, reset=False):
+            if self.note.is_set() and not np.any(data):
+                self.note.clear()
+                self.note_heard.set()
+                return np.full_like(data, .25)
+            return data * .5
+        def graph_consume(self, taps, output, rate, at):
+            pass
+        def graph_consume_monitor(self, taps, output, rate):
+            self.monitor_blocks += 1
+    src = make_source(3.0, seed=44)
+    graph = Graph()
+    player = hw.Player(graph, None)
+    before_streams = len(STREAMS)
+    play_file(player, write_wav('graph-pause.wav', src), buffer='auto')
+    wait_for(lambda: player.position >= .5, 6)
+    stream = STREAMS[-1]
+    player.pause()
+    time.sleep(.2)
+    held = player.position
+    graph.note.set()
+    heard = graph.note_heard.wait(2)
+    time.sleep(.1)
+    stable = player.position == held
+    cut = stream.frames()
+    player.resume()
+    advanced = wait_for(lambda: player.position >= held + .2, 6)
+    player.stop()
+    # abort() may trim the one device block still queued at resume.
+    post = stream.played()[max(0, cut - 2 * BLOCK):]
+    k = round(held * RATE)
+    resumed = False
+    for off in range(-2, 3):
+        ref = src[k + off:k + off + 2000] * .5
+        for index in np.flatnonzero(np.all(post == ref[0], axis=1)):
+            if index + 2000 <= len(post) and np.allclose(post[index:index + 2000], ref, atol=1e-6):
+                resumed = True
+                break
+    ok = heard and stable and advanced and resumed and graph.monitor_blocks > 0 and len(STREAMS) == before_streams + 1
+    return ok, f'note_processed={heard} held={stable} resumed={resumed} advanced={advanced} streams={len(STREAMS)-before_streams}'
+
+
 def case_loop():
     src = make_source(2.0, seed=5)
     player = new_player()
-    play_file(player, write_wav("loop.wav", src), buffer="auto", loop=[0.1, 0.6])
+    # This checks exact loop boundaries, independently of cold-start buffer learning.
+    # The auto/25 ms cases above exercise the 60 ms spikes explicitly; here a
+    # coverage-instrumented scheduler must not turn one into a fade inside the
+    # sample-for-sample comparison. Prebuffer across the loop boundary.
+    player.plugin.spikes = False
+    play_file(player, write_wav("loop.wav", src), buffer="400", loop=[0.1, 0.6])
     stream = STREAMS[-1]
     half = int(0.5 * RATE)
     want = LEAD_IN + 2 * half + RATE // 5
-    reached = wait_for(lambda: stream.frames() >= want, 10)
-    player.stop()
+    try:
+        reached = wait_for(lambda: stream.frames() >= want, 10)
+    finally:
+        player.stop()
     dev = stream.played()
     live = np.flatnonzero(np.any(dev != 0, axis=1))
     if not len(live):
         return False, "nothing played"
     seg = dev[live[0]:live[0] + 2 * half]
     loop_ref = src[LEAD_IN:LEAD_IN + half] * np.float32(0.5)
-    ok = reached and len(seg) == 2 * half and np.allclose(seg, np.concatenate([loop_ref, loop_ref]), atol=1e-6)
-    return ok, f"loop_played_twice={ok} frames={len(seg)}"
+    expected = np.concatenate([loop_ref, loop_ref])
+    mismatches = np.flatnonzero(~np.all(np.isclose(seg, expected[:len(seg)], atol=1e-6), axis=1))
+    ok = reached and len(seg) == 2 * half and np.allclose(seg, expected, atol=1e-6)
+    return ok, (f"loop_played_twice={ok} frames={len(seg)} reached={reached} "
+                f"mismatched_frames={len(mismatches)} first_mismatch={mismatches[0] if len(mismatches) else None} "
+                f"xruns={stream.late} starves={last_position().get('starves')}")
 
 
 def source_index(dev: np.ndarray, src: np.ndarray) -> np.ndarray:
@@ -435,6 +502,75 @@ def case_latency_aligned():
           and res["first"] == LEAD_IN and res["end"] == len(src))
     return ok, (f"recording_exact={exact} before_after_in_phase={in_phase} first={res['first']} "
                 f"end={res['end']} gaps={res['gaps']} bad={res['bad']} jumps={res['jumps']}")
+
+
+def case_graph_latency_tail():
+    class GraphLatency(LatencyPlugin):
+        WITHHELD = 0
+        graph_taps = (None, None)
+        def __init__(self):
+            super().__init__()
+            self.recorded = []
+        def set_transport(self, position=None):
+            pass
+        def graph_consume(self, taps, output, rate, at):
+            self.recorded.append((at, output.copy()))
+    src = make_source(1.0, seed=45)
+    graph = GraphLatency()
+    player = hw.Player(graph, None)
+    EVENTS.clear()
+    play_file(player, write_wav('graph-latency.wav', src), buffer='auto')
+    stopped = stopped_within(8)
+    recorded = np.zeros((len(src), 2), dtype=np.float32)
+    covered = np.zeros(len(src), dtype=bool)
+    for at, block in graph.recorded:
+        start = round(at * RATE)
+        end = min(len(src), start + block.shape[1])
+        recorded[start:end] = block[:, :end-start].T
+        covered[start:end] = True
+    exact = bool(covered.all() and np.array_equal(recorded, src * .5))
+    return stopped and exact, f'finished={stopped} recorded_frames={covered.sum()} exact_including_tail={exact}'
+
+
+def case_graph_analyzer_tail(output_delay=0):
+    class Graph:
+        graph_flush_frames = 733
+        def __init__(self):
+            self.latency_samples = output_delay
+            self.delay = np.zeros((2, self.graph_flush_frames + output_delay), np.float32)
+            self.out_delay = np.zeros((2, output_delay), np.float32)
+            self.graph_taps = (None, None)
+            self.taps = []
+            self.output_frames = 0
+        def set_transport(self, position=None):
+            pass
+        def __call__(self, data, rate, reset=False):
+            line = np.concatenate((self.delay, data), axis=1)
+            self.graph_taps = (None, line[:, :data.shape[1]].copy())
+            self.delay = line[:, data.shape[1]:]
+            out = np.concatenate((self.out_delay, data), axis=1)
+            self.out_delay = out[:, data.shape[1]:]
+            return out[:, :data.shape[1]]
+        def graph_consume(self, taps, output, rate, at):
+            self.taps.append(taps[1].copy())
+            self.output_frames += output.shape[1]
+        def graph_consume_tail(self, taps, rate):
+            self.taps.append(taps[1].copy())
+    src = np.zeros((RATE, 2), np.float32)
+    src[-1] = .5
+    graph = Graph()
+    player = hw.Player(graph, None)
+    EVENTS.clear()
+    play_file(player, write_wav('graph-analyzer-tail.wav', src), buffer='auto')
+    stopped = stopped_within(8)
+    tap = np.concatenate(graph.taps, axis=1)
+    impulse = tap.shape[1] == len(src) + graph.graph_flush_frames and np.all(tap[:, -1] == .5)
+    return stopped and impulse and graph.output_frames == len(src), (
+        f'finished={stopped} last_impulse={impulse} output_frames={graph.output_frames} tap_frames={tap.shape[1]}')
+
+
+def case_graph_analyzer_tail_with_output_delay():
+    return case_graph_analyzer_tail(300)
 
 
 def case_selection_behind_playhead():
@@ -523,7 +659,7 @@ def case_live_bursts():
     window = [f["starves"] for t, f in lives if t0 + 1.0 <= t <= t_last]
     steady = (window[-1] - window[0]) if window else None
     total = lives[-1][1]["starves"] if lives else None
-    res = compare(STREAMS[-1].played(), src)
+    res = compare(STREAMS[-1].played(), src, fade_out=max(0, int(RATE * hw.FADE_OUT_S) - 1))
     ok = steady == 0 and res["bad"] == 0 and res["jumps"] == 0 and res["checked"] > 0
     return ok, (f"starves_after_1s={steady} starves_total={total} gaps={res['gaps']} runs={res['runs']} "
                 f"checked={res['checked']} bad={res['bad']} jumps={res['jumps']} "
@@ -624,6 +760,7 @@ CASES = [
     ("record: the recording is input x 0.5 exactly", case_record),
     ("seek: lands on the sample at the seek time", case_seek),
     ("pause / resume: holds the position, resumes from the heard frame", case_pause_resume),
+    ("graph pause: instrument monitoring and file resume share one stream", case_graph_pause_monitor),
     ("loop: the selection plays twice", case_loop),
     ("until: ends at the selection's end", case_until),
     ("live: bursty browser input, Auto, no starves once learned", case_live_bursts),
@@ -633,6 +770,9 @@ CASES = [
     ("a plugin that raises: reported, the playback ends unfinished", case_plugin_fails),
     ("live at a device rate other than the browser's: resampled, no errors", case_live_resampled),
     ("a plugin with latency: heard, recorded and analysed in place, nothing lost", case_latency_aligned),
+    ("graph output latency: recording includes aligned final samples", case_graph_latency_tail),
+    ("graph analyzer-only latency: final impulse is flushed without output frames", case_graph_analyzer_tail),
+    ("graph analyzer tail after delayed output: finish-block remainder is preserved", case_graph_analyzer_tail_with_output_delay),
     ("a selection behind the playhead: heard next, not after the old buffer", case_selection_behind_playhead),
     ("Loop off while looping: plays on, no jump back", case_loop_off_while_looping),
 ]

@@ -5,8 +5,8 @@ analysis tap (app/analysis_tap.py) and appends what plays to a float WAV in
 cache/playground/captures/. Two sources:
   browser  the browser's sound: mode live (through the open plugin: the sound after it)
            or browser (no plugin). The pages are asked to send their frames.
-  signal   the Signal tab's file playing through the open plugin (mode file): the sound
-           after it. The pages are not involved.
+  signal   continuous generator output, direct or after an effect (mode signal).
+           Legacy signal-file playback remains supported. The pages are not involved.
 {on: false} stops, finalises the file and the route opens it as the Audio tab's file.
 
 The thread reads the ring one block after another (the ring holds ~5 s, polled
@@ -35,13 +35,13 @@ POLL_S = 0.04
 READ_FRAMES = 1 << 16  # frames taken per read
 MODES = {  # per source: the ring modes a recording takes
     "browser": (analysis_tap.LIVE, analysis_tap.BROWSER),
-    "signal": (analysis_tap.FILE,),
+    "signal": (analysis_tap.FILE, analysis_tap.SIGNAL),
 }
 TITLES = {"browser": "Browser recording", "signal": "Signal recording"}
 MAX_FRAMES = playground_audio.MAX_DATA_BYTES // 8  # one RIFF file (stereo float32)
 NOTHING = {
     "browser": "Nothing was recorded: play something in the browser",
-    "signal": "Nothing was recorded: play the signal through a plugin",
+    "signal": "Nothing was recorded: start the signal",
 }
 
 
@@ -75,12 +75,38 @@ def _clock(frames: int, rate: int) -> str:
     return f"{s // 60}:{s % 60:02d}"
 
 
+def _mark_recorded_sound(job: _Job, after: np.ndarray) -> None:
+    loud = np.flatnonzero(np.abs(after).max(axis=1) > analysis_tap.SILENCE)
+    if loud.size:  # where the sound is, for _finish()
+        if job.first is None:
+            job.first = job.frames + int(loud[0])
+        job.last = job.frames + int(loud[-1])
+
+
+def _append_recording(job: _Job, rate: int, after: np.ndarray, plugin) -> bool:
+    n = len(after)
+    if job.rate and rate != job.rate:
+        job.error = f"The sample rate changed: recording stopped at {_clock(job.frames, job.rate)}"
+        return False
+    if job.frames + n > MAX_FRAMES:
+        job.error = f"The recording is too long: stopped at {_clock(job.frames, job.rate)}"
+        return False
+    job.rate = rate
+    _mark_recorded_sound(job, after)
+    job.file.write(np.ascontiguousarray(after, dtype="<f4").tobytes())
+    with _lock:
+        job.frames += n
+        job.peak = max(job.peak, float(np.abs(after).max()))
+        job.through = plugin  # the browser's ring has no plugin: None
+    return True
+
+
 def _run(job: _Job) -> None:
     try:
         while not job.stop.is_set():
             # The plugin's ring or the browser's, whichever plays one of the job's modes now.
             # The other rings keep their cursors: back to one, it continues from there.
-            reader, plugin = analysis_tap.pick(job.modes)
+            reader, plugin = analysis_tap.recording_pick(job.modes)
             if reader is None:
                 job.stop.wait(POLL_S)
                 continue
@@ -94,24 +120,8 @@ def _run(job: _Job) -> None:
             if not n:
                 job.stop.wait(POLL_S)
                 continue
-            if mode in job.modes:
-                if job.rate and rate != job.rate:
-                    job.error = f"The sample rate changed: recording stopped at {_clock(job.frames, job.rate)}"
-                    return
-                if job.frames + n > MAX_FRAMES:
-                    job.error = f"The recording is too long: stopped at {_clock(job.frames, job.rate)}"
-                    return
-                job.rate = rate
-                loud = np.flatnonzero(np.abs(after).max(axis=1) > analysis_tap.SILENCE)
-                if loud.size:  # where the sound is, for _finish()
-                    if job.first is None:
-                        job.first = job.frames + int(loud[0])
-                    job.last = job.frames + int(loud[-1])
-                job.file.write(np.ascontiguousarray(after, dtype="<f4").tobytes())
-                with _lock:
-                    job.frames += n
-                    job.peak = max(job.peak, float(np.abs(after).max()))
-                    job.through = plugin  # the browser's ring has no plugin: None
+            if mode in job.modes and not _append_recording(job, rate, after, plugin):
+                return
             if n < READ_FRAMES:
                 job.stop.wait(POLL_S)
     except Exception as e:  # noqa: BLE001 - shown in the page
@@ -147,12 +157,6 @@ def _finish(job: _Job) -> None:
     f.write(host_worker.float_wav_header(2, job.rate or 48000, count))
     f.truncate(head + count * 8)
     f.close()
-    if count:
-        from app import tempo
-        try:
-            tempo.analyze_file(job.path)
-        except (OSError, ValueError):
-            pass  # tempo analysis must not lose a captured recording
     with _lock:
         job.frames = count
 
@@ -204,7 +208,7 @@ def start(source: str = "browser") -> dict:
             raise RecordError(f"Couldn't start recording ({e.strerror or e}).") from None
         # Sound that is already in the rings isn't part of it: from now on.
         cursors = {}
-        for reader, _name in analysis_tap.rings():
+        for reader, _name in analysis_tap.recording_rings():
             h = reader.header()
             cursors[id(reader)] = (h["gen"], h["written"])
         job = _job = _Job(str(path), file, cursors, source)
