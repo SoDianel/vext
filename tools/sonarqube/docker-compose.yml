@@ -1,0 +1,59 @@
+# Local SonarQube (Community Edition) for VEXT static analysis.
+# Named distinctly (vext-sonarqube*) so it never collides with other stacks
+# already running on this Docker host. Data lives in named volumes, not a
+# bind mount into the repo, so it survives independently of the checkout.
+#
+#   docker compose -f tools/sonarqube/docker-compose.yml up -d
+#   docker compose -f tools/sonarqube/docker-compose.yml down       (keeps data)
+#   docker compose -f tools/sonarqube/docker-compose.yml down -v    (wipes data)
+#
+# See tools/sonarqube/setup.ps1 (first-time bring-up + token) and
+# tools/sonarqube/run_scan.ps1 (runs a scan against the running server).
+
+services:
+  sonarqube:
+    image: sonarqube:community
+    container_name: vext-sonarqube
+    depends_on:
+      - sonar_db
+    ports:
+      - "9000:9000"
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://sonar_db:5432/sonar
+      SONAR_JDBC_USERNAME: sonar
+      SONAR_JDBC_PASSWORD: sonar
+      # Community Edition on a dev box: keep the JVM heaps modest so it coexists
+      # with whatever else is already running on this Docker host.
+      SONAR_CE_JAVAOPTS: -Xmx512m -Xms128m
+      SONAR_WEB_JAVAOPTS: -Xmx512m -Xms128m
+      SONAR_SEARCH_JAVAOPTS: -Xmx512m -Xms512m
+    volumes:
+      - vext_sonarqube_data:/opt/sonarqube/data
+      - vext_sonarqube_extensions:/opt/sonarqube/extensions
+      - vext_sonarqube_logs:/opt/sonarqube/logs
+    networks:
+      - vext-sonarqube-net
+    restart: unless-stopped
+
+  sonar_db:
+    image: postgres:15-alpine
+    container_name: vext-sonarqube-db
+    environment:
+      POSTGRES_USER: sonar
+      POSTGRES_PASSWORD: sonar
+      POSTGRES_DB: sonar
+    volumes:
+      - vext_sonarqube_db:/var/lib/postgresql/data
+    networks:
+      - vext-sonarqube-net
+    restart: unless-stopped
+
+networks:
+  vext-sonarqube-net:
+    name: vext-sonarqube-net
+
+volumes:
+  vext_sonarqube_data:
+  vext_sonarqube_extensions:
+  vext_sonarqube_logs:
+  vext_sonarqube_db:
