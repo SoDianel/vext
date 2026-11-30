@@ -1,0 +1,5 @@
+LIBRARY vextmidi
+EXPORTS
+    DriverProc
+    midMessage
+    modMessage

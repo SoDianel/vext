@@ -1,0 +1,16 @@
+[package]
+name = "vextmidi-host"
+description = "VEXT virtual MIDI: host side (owns the shared section, policy, C ABI for ctypes)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vextmidi-proto = { path = "../proto" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Diagnostics_Debug"] }

@@ -1,0 +1,3 @@
+# Each worker builds into its own target dir to avoid cargo's build-lock contention.
+target/
+target-*/

@@ -1,0 +1,11 @@
+[package]
+name = "vextmidi-proto"
+description = "VEXT virtual MIDI: private shared-memory ring protocol shared by the driver DLL and the host (no_std core)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["std"]
+std = []

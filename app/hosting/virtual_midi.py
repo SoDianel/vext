@@ -1,4 +1,9 @@
-"""Local evaluation adapter for the installed teVirtualMIDI driver; not cleared for distribution."""
+"""VEXT's virtual MIDI cable: relays only authorized VEXT requests from the fixed VEXT MIDI port.
+
+The port itself is provided by VEXT's own WinMM driver and host library (`vextmidi_host.dll`,
+see `app/hosting/midi_host_lib.py`). `native()` returns a `HostShim` that exposes the same five
+calls this module uses, so `Cable` stays independent of the host's C ABI.
+"""
 import ctypes
 from ctypes import wintypes
 import os
@@ -7,7 +12,11 @@ import threading
 import time
 from collections import deque
 
+from app import midi_protocol
+
 MAX_MESSAGE = 65535
+AUTHORIZATION_TTL = 30.0
+MAX_AUTHORIZATIONS = 32
 
 
 def validate_name(name):
@@ -17,36 +26,19 @@ def validate_name(name):
 
 
 def native():
+    """The VEXT host shim. Raises OSError ('VEXT MIDI host library not found ...') when absent."""
     if os.name != 'nt' or struct.calcsize('P') != 8:
-        raise RuntimeError('This evaluation requires 64-bit Windows Python.')
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
-    kernel.GetSystemDirectoryW.restype = wintypes.UINT
-    path = ctypes.create_unicode_buffer(32768)
-    length = kernel.GetSystemDirectoryW(path, len(path))
-    if not length or length >= len(path):
-        raise ctypes.WinError(ctypes.get_last_error())
-    dll_path = os.path.join(path.value, 'teVirtualMIDI64.dll')
-    try:
-        dll = ctypes.WinDLL(dll_path, use_last_error=True)
-    except OSError as exc:
-        raise OSError(f'Loading installed system DLL {dll_path} failed: {exc}') from exc
-    byteptr = ctypes.POINTER(ctypes.c_ubyte)
-    dll.virtualMIDICreatePortEx2.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
-    dll.virtualMIDICreatePortEx2.restype = ctypes.c_void_p
-    dll.virtualMIDIGetData.argtypes = [ctypes.c_void_p, byteptr, ctypes.POINTER(wintypes.DWORD)]
-    dll.virtualMIDIGetData.restype = wintypes.BOOL
-    dll.virtualMIDISendData.argtypes = [ctypes.c_void_p, byteptr, wintypes.DWORD]
-    dll.virtualMIDISendData.restype = wintypes.BOOL
-    dll.virtualMIDIShutdown.argtypes = [ctypes.c_void_p]
-    dll.virtualMIDIShutdown.restype = wintypes.BOOL
-    dll.virtualMIDIClosePort.argtypes = [ctypes.c_void_p]
-    dll.virtualMIDIClosePort.restype = None
-    return dll
+        raise RuntimeError('VEXT MIDI requires 64-bit Windows Python.')
+    from app.hosting import midi_host_lib
+    return midi_host_lib.HostShim(midi_host_lib.load())
 
 
 def error(operation):
+    from app.hosting import midi_host_lib
     code = ctypes.get_last_error()
+    host_text = midi_host_lib.host_error_text(code)
+    if host_text:
+        return f'{operation} failed: {host_text}'
     return f'{operation} failed (Windows error {code}): {ctypes.FormatError(code).strip()}'
 
 
@@ -60,11 +52,13 @@ class Cable:
         self.message_limit, self.byte_limit = messages_per_second, bytes_per_second
         self.events = deque()
         self.byte_count = 0
-        self.received = self.sent = self.failures = self.overflows = 0
+        self.received = self.sent = self.ignored = self.failures = self.overflows = 0
         self.muted = False
         self.problem = ''
         self.stopping = threading.Event()
         self.lock = threading.Lock()
+        self.authorization_lock = threading.Lock()
+        self.authorizations = {}
         self.close_lock = threading.Lock()
         self.handle = dll.virtualMIDICreatePortEx2(name, None, 0, MAX_MESSAGE, 1 | 12)
         if not self.handle:
@@ -77,42 +71,99 @@ class Cable:
             self.handle = None
             raise
 
+    def authorize(self, request_id):
+        """Allow exactly one copy of a current VEXT request through the cable.
+
+        The host keeps its own copy (it enforces the same rule on its receive path), so the
+        request is forwarded to it when the driver object supports that. A refusal by the host
+        raises and leaves this table unchanged.
+        """
+        midi_protocol.command(request_id)  # validate before storing an authorization
+        now = time.monotonic()
+        with self.authorization_lock:
+            self.authorizations = {key: expires for key, expires in self.authorizations.items() if expires > now}
+            if len(self.authorizations) >= MAX_AUTHORIZATIONS:
+                raise OSError('Too many pending VEXT MIDI requests.')
+            forward = getattr(self.dll, 'authorize', None)
+            if forward is not None:
+                forward(request_id)
+            self.authorizations[request_id] = now + AUTHORIZATION_TTL
+
+    def revoke(self, request_id):
+        with self.authorization_lock:
+            self.authorizations.pop(request_id, None)
+            forward = getattr(self.dll, 'revoke', None)
+            if forward is not None:
+                try:
+                    forward(request_id)
+                except (OSError, ValueError):
+                    pass  # the host is gone or never held it; the local table is already clear
+
+    def _consume(self, message):
+        request_id = midi_protocol.request_id(message)
+        if request_id is None:
+            return False
+        with self.authorization_lock:
+            expires = self.authorizations.pop(request_id, None)
+        return expires is not None and expires > time.monotonic()
+
+    def _receive(self, buffer):
+        size = wintypes.DWORD(MAX_MESSAGE)
+        if not self.dll.virtualMIDIGetData(self.handle, buffer, ctypes.byref(size)):
+            if not self.stopping.is_set():
+                self.failures += 1
+                if size.value > MAX_MESSAGE:
+                    self.overflows += 1
+                self.problem = error('Receive (driver may be disabled, unavailable or require a larger buffer)')
+                self.muted = True
+            return None
+        if self.stopping.is_set():
+            return None
+        self.received += 1
+        if not 0 < size.value <= MAX_MESSAGE:
+            self.overflows += 1
+            self.muted = True
+            self.problem = 'Invalid MIDI message size; cable muted.'
+            return None
+        return size.value
+
+    def _within_limits(self, length):
+        now = time.monotonic()
+        while self.events and now - self.events[0][0] >= 1:
+            self.byte_count -= self.events.popleft()[1]
+        if len(self.events) >= self.message_limit or self.byte_count + length > self.byte_limit:
+            self.overflows += 1
+            self.muted = True
+            self.problem = 'Rate/size limit exceeded; cable muted. Stop and restart after removing feedback.'
+            return False
+        self.events.append((now, length))
+        self.byte_count += length
+        return True
+
+    def _relay(self, buffer, length):
+        if not self._consume(bytes(buffer[:length])):
+            self.ignored += 1
+            return True
+        if not self._within_limits(length):
+            return False
+        with self.lock:
+            if self.stopping.is_set():
+                return False
+            if not self.dll.virtualMIDISendData(self.handle, buffer, length):
+                self.failures += 1
+                self.muted = True
+                self.problem = error('Send (driver may be disabled or unavailable)')
+                return False
+            self.sent += 1
+        return True
+
     def _read(self):
         buffer = (ctypes.c_ubyte * MAX_MESSAGE)()
         try:
             while not self.stopping.is_set():
-                size = wintypes.DWORD(MAX_MESSAGE)
-                if not self.dll.virtualMIDIGetData(self.handle, buffer, ctypes.byref(size)):
-                    if not self.stopping.is_set():
-                        self.failures += 1
-                        if size.value > MAX_MESSAGE:
-                            self.overflows += 1
-                        self.problem = error('Receive (driver may be disabled, unavailable or require a larger buffer)')
-                        self.muted = True
+                length = self._receive(buffer)
+                if length is None or not self._relay(buffer, length):
                     break
-                if self.stopping.is_set():
-                    break
-                now = time.monotonic()
-                while self.events and now - self.events[0][0] >= 1:
-                    self.byte_count -= self.events.popleft()[1]
-                self.received += 1
-                length = size.value
-                if not 0 < length <= MAX_MESSAGE or len(self.events) >= self.message_limit or self.byte_count + length > self.byte_limit:
-                    self.overflows += 1
-                    self.muted = True
-                    self.problem = 'Rate/size limit exceeded; cable muted. Stop and restart after removing feedback.'
-                    break
-                self.events.append((now, length))
-                self.byte_count += length
-                with self.lock:
-                    if self.stopping.is_set():
-                        break
-                    if not self.dll.virtualMIDISendData(self.handle, buffer, length):
-                        self.failures += 1
-                        self.muted = True
-                        self.problem = error('Send (driver may be disabled or unavailable)')
-                        break
-                    self.sent += 1
         except Exception as exc:
             self.failures += 1
             self.muted = True

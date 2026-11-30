@@ -1,0 +1,42 @@
+[package]
+name = "vextmidi-setup"
+description = "VEXT virtual MIDI: elevated installer / uninstaller / repair helper for the fixed WinMM port"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "vextmidi_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vextmidi-setup"
+path = "src/main.rs"
+
+
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[build-dependencies]
+embed-resource = "3.0"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_System_RestartManager",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Media_Multimedia",
+    "Win32_Media_Audio",
+    "Win32_UI_Shell",
+    "Win32_System_SystemInformation",
+] }

@@ -1,0 +1,20 @@
+[package]
+name = "vextmidi-driver"
+description = "VEXT virtual MIDI: the user-mode WinMM driver DLL (DriverProc, modMessage, midMessage)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "vextmidi"
+crate-type = ["cdylib", "rlib"]
+
+# The shared-memory protocol (claims, rings, generation tags) comes from proto.
+[dependencies]
+vextmidi-proto = { path = "../proto" }
+
+# Integration tests run the real host in-process. Not part of the DLL.
+[dev-dependencies]
+vextmidi-host = { path = "../host" }
