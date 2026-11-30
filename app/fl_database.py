@@ -99,6 +99,56 @@ def _parent_folder(path: str) -> str:
     return "\\".join(parts[:-1])
 
 
+def _nfo_entry(fields, name, i, nfo_path):
+    type_code_raw = fields.get(f"ps_file_type_{i}")
+    type_code = int(type_code_raw) if type_code_raw and type_code_raw.isdigit() else None
+    entry = {"name": name, "vendor": fields.get(f"ps_file_vendorname_{i}") or None, "type_code": type_code,
+             "nfo": str(nfo_path)}
+
+    return entry
+
+
+def _index_nfo_files(fields, name, num_files, nfo_path, by_path, by_filename, waves_versions):
+    for i in range(num_files):
+        filename = fields.get(f"ps_file_filename_{i}")
+        if not filename:
+            continue
+        entry = _nfo_entry(fields, name, i, nfo_path)
+
+        waveshell_match = _WAVESHELL_RE.search(filename)
+        if waveshell_match:
+            # Points at the shared shell wrapper, not this plugin's own
+            # file — never a useful by_path/by_filename key (see the
+            # module docstring's Waves section). What it tells us is
+            # which major Waves version FL has a working shell for.
+            waves_versions.add(waveshell_match.group(1))
+            continue
+
+        if "%FLPath%" in filename:
+            if _FL_PATH is None:
+                continue
+            resolved = filename.replace("%FLPath%", _FL_PATH)
+            key = _parent_folder(resolved).lower()
+        else:
+            key = _bundle_root(filename).lower()
+
+        by_path[key] = entry
+        base = key.rsplit("\\", 1)[-1] if "\\" in key else key.rsplit("/", 1)[-1]
+        if base:
+            by_filename.setdefault(base, []).append(entry)
+
+
+
+def _nfo_fields(text):
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            fields[key.strip()] = value.strip()
+
+    return fields
+
+
 def build_index(fl_plugin_db_root: str = FL_PLUGIN_DB_ROOT) -> dict:
     """Returns {"by_path": {...}, "by_filename": {...}} — see lookup() for why
     there are two. fl_plugin_db_root defaults to the hardcoded constant but
@@ -125,16 +175,15 @@ def build_index(fl_plugin_db_root: str = FL_PLUGIN_DB_ROOT) -> dict:
         return {"by_path": by_path, "by_filename": by_filename, "waves_versions": waves_versions}
 
     for nfo_path in root.rglob("*.nfo"):
+        relative = nfo_path.relative_to(root).parts
+        if relative[0].lower() not in ('effects', 'generators') or any(p.lower() == 'new' for p in relative[:-1]):
+            continue
         try:
             text = nfo_path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
 
-        fields = {}
-        for line in text.splitlines():
-            key, sep, value = line.partition("=")
-            if sep:
-                fields[key.strip()] = value.strip()
+        fields = _nfo_fields(text)
 
         name = fields.get("ps_name")
         if not name:
@@ -155,36 +204,7 @@ def build_index(fl_plugin_db_root: str = FL_PLUGIN_DB_ROOT) -> dict:
         num_files_raw = fields.get("ps_files")
         num_files = int(num_files_raw) if num_files_raw and num_files_raw.isdigit() else 1
 
-        for i in range(num_files):
-            filename = fields.get(f"ps_file_filename_{i}")
-            if not filename:
-                continue
-            type_code_raw = fields.get(f"ps_file_type_{i}")
-            type_code = int(type_code_raw) if type_code_raw and type_code_raw.isdigit() else None
-            entry = {"name": name, "vendor": fields.get(f"ps_file_vendorname_{i}") or None, "type_code": type_code,
-                     "nfo": str(nfo_path)}
-
-            waveshell_match = _WAVESHELL_RE.search(filename)
-            if waveshell_match:
-                # Points at the shared shell wrapper, not this plugin's own
-                # file — never a useful by_path/by_filename key (see the
-                # module docstring's Waves section). What it tells us is
-                # which major Waves version FL has a working shell for.
-                waves_versions.add(waveshell_match.group(1))
-                continue
-
-            if "%FLPath%" in filename:
-                if _FL_PATH is None:
-                    continue
-                resolved = filename.replace("%FLPath%", _FL_PATH)
-                key = _parent_folder(resolved).lower()
-            else:
-                key = _bundle_root(filename).lower()
-
-            by_path[key] = entry
-            base = key.rsplit("\\", 1)[-1] if "\\" in key else key.rsplit("/", 1)[-1]
-            if base:
-                by_filename.setdefault(base, []).append(entry)
+        _index_nfo_files(fields, name, num_files, nfo_path, by_path, by_filename, waves_versions)
 
     return {"by_path": by_path, "by_filename": by_filename, "waves_versions": waves_versions}
 
@@ -243,6 +263,10 @@ def lookup(host_path: str, vendor: str | None, index: dict, format_: str | None 
     if all(c["name"] == first["name"] and c.get("vendor") == first.get("vendor") for c in candidates):
         return first
 
+    return _lookup_vendor_candidate(candidates, vendor)
+
+
+def _lookup_vendor_candidate(candidates, vendor):
     # Candidates genuinely disagree — only safe to pick one if our own
     # scanned vendor agrees with exactly one of them.
     if vendor:

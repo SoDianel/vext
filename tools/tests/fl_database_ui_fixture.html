@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-section="flsync">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FL Database UI fixture</title>
+<link rel="stylesheet" href="/app/static/style.css">
+<link rel="stylesheet" href="/app/static/css/fl-database.css">
+<style>body{display:block;height:100vh}.workspace{height:100%;width:100%}</style>
+</head>
+<body>
+<div class="workspace"><header class="toolbar"><h1>FL Database</h1></header><main><section class="panel active" id="panel-flsync"><div class="fls" id="fl-database-root"></div></section></main></div>
+<script>
+// Synthetic data only; actions are recorded without touching plugins or a database.
+globalThis.fixtureCalls=[];globalThis.fixtureFail=false;
+const installed=Array.from({length:83},(_,i)=>({name:i===0?'Alpha <Synth>':`Plugin ${String(i).padStart(3,'0')}`,vendor:'Fixture Audio',section:i%2?'Effects':'Generators',binary_path:`C:/fixture/${i}.dll`,in_vext:i!==82,vext_picture:i<10}));
+globalThis.VEXT={escHtml:s=>String(s??'').replaceAll(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),navigate:(...args)=>globalThis.fixtureNavigation=args,api:async(path,options)=>{
+fixtureCalls.push({path,options});await new Promise(r=>setTimeout(r,25));
+if(path.includes('/inventory'))return {root:'C:/Fixture/FL Studio/Plugin database',installed_entries:installed,not_in_vext:installed.filter(r=>!r.in_vext),not_in_fl:[{id:101,name:'VEXT only',vendor:'Fixture Audio',format:'VST3',host_path:'C:/fixture/only.vst3'}]};
+if(path.includes('/setup'))return {installed:true};
+if(path.includes('/preview'))return {_revision:'fixture-revision'};
+if(path.includes('/apply')){if(fixtureFail){throw new Error('Fixture apply failed');}return {Effects:{applied:41,moved:0},Generators:{applied:42,moved:0}};}
+if(path.includes('/index'))return {state:'current',message:'FL plugin index is up to date',plugins:83,groups:3,updated_at:'2026-11-17T06:52:28Z'};
+return {ok:true};}};
+</script>
+<script src="/app/static/js/fl-database.js"></script>
+<script>VEXT.flDatabase.load();</script>
+</body>
+</html>

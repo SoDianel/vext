@@ -1,12 +1,12 @@
 // The VEXT bubble (desktop app only: the bubble window, desktop/src-tauri/src/bubble.rs). The VEXT circle is
-// the drag handle. Hovering or clicking it opens the FL plugin index panel (fl-launcher.js) inside this window,
+// the drag handle. Hovering or clicking it opens the VEXT library panel (library-bubble.js) inside this window,
 // beside the circle; the panel folds back when the pointer leaves both. Outside the desktop app the panel is
 // drawn once, so the layout can be previewed in a browser.
 (function () {
   'use strict';
 
-  const T = window.__TAURI__ || null;
-  const invoke = T && T.core && typeof T.core.invoke === 'function' ? T.core.invoke : null;
+  const T = globalThis.__TAURI__ || null;
+  const invoke = typeof T?.core?.invoke === 'function' ? T.core.invoke : null;
   const root = document.documentElement;
   const circle = document.getElementById('fb-collapsed');
   const panel = document.getElementById('fb-panel');
@@ -84,7 +84,7 @@
       panel.hidden = false;
       expanded = true;
       root.dataset.open = 'true';
-      window.VextFlLauncher.refresh();
+      globalThis.VextLibraryBubble.refresh();
       watch();
     } catch (error) {
       report('open', error);
@@ -104,7 +104,7 @@
       clearInterval(watchTimer);
       panel.hidden = true;
       root.dataset.open = 'false';
-      window.VextFlLauncher.cancelConfirm();
+      globalThis.VextLibraryBubble.cancelConfirm();
       applyGeometry(g);
     } catch (error) {
       // A failed resize leaves the panel as it was, and usable; the watch retries after a new outside interval.
@@ -120,8 +120,8 @@
     clearInterval(watchTimer);
     outsideSince = 0;
     watchTimer = setInterval(async () => {
-      // A native drag (of this bubble, or of a preset into FL) keeps the panel open whatever the pointer does.
-      if (!expanded || transitioning || cursorPending || dragging || dragDown || window.VextFlLauncher.isDragging()) return;
+      // A native drag (of this bubble) keeps the panel open whatever the pointer does.
+      if (!expanded || transitioning || cursorPending || dragging || dragDown || globalThis.VextLibraryBubble.isDragging()) return;
       cursorPending = true;
       const token = generation;
       try {
@@ -184,19 +184,34 @@
     finally { dragging = false; suppressClickUntil = Date.now() + 300; outsideSince = 0; await reflow(); }
   });
   if (T?.event?.listen) {
+    T.event.listen('bubble:visibility', event => {
+      if (event.payload) {
+        reflow();
+        globalThis.VextLibraryBubble.refresh();
+      } else {
+        generation++;
+        clearInterval(watchTimer);
+        clearTimeout(openTimer);
+        expanded = false;
+        panel.hidden = true;
+        root.dataset.open = 'false';
+        globalThis.VextLibraryBubble.cancelConfirm();
+        resize(false).then(applyGeometry).catch(error => report('park the bubble', error));
+      }
+    });
     T.event.listen('bubble:moved', () => {
       clearTimeout(moveTimer);
       moveTimer = setTimeout(() => { if (!dragging) reflow(); }, 120);
     });
   }
 
-  // The index's close button and Escape (fl-launcher.js) fold the panel back into the circle.
-  document.addEventListener('fl-index:close', () => { collapse(); });
+  // The index's close button and Escape (library-bubble.js) fold the panel back into the circle.
+  document.addEventListener('library:close', () => { collapse(); });
   document.addEventListener('contextmenu', (event) => event.preventDefault());
 
   restoreButton.hidden = !invoke;
   restoreButton.addEventListener('click', async () => {
-    if (!invoke || restoreButton.disabled || transitioning || dragging || window.VextFlLauncher.isDragging()) return;
+    if (!invoke || restoreButton.disabled || transitioning || dragging || globalThis.VextLibraryBubble.isDragging()) return;
     restoreButton.disabled = true;
     transitioning = true;
     try { await invoke('bubble_restore'); }
