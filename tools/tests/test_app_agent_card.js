@@ -1,0 +1,16 @@
+const assert = require('node:assert/strict');
+const { load } = require('./wave5_vm');
+const c = load('app/static/app.js', { escHtml: v => String(v ?? '').replaceAll('<', '&lt;').replaceAll('"', '&quot;') }, ['agentCardHtml'], ['agentStateBadges', 'agentBillingBadge', 'agentModelSettings', 'agentBillingHtml', 'agentDetailHtml']);
+const base = { id: 'agent', label: '<Agent>', models: [], supported: true, installed: false };
+let html = c.agentCardHtml({ ...base, npm_installable: true, blurb: '<optional>', recommended: true });
+assert.match(html, /Recommended/); assert.match(html, /Not installed/); assert.match(html, /&lt;optional>/); assert.match(html, /data-agent-act="install"/); assert(!html.includes('agent-settings'));
+html = c.agentCardHtml({ ...base, supported: false, installed: true, unsupported_reason: '<reason>', issue_url: 'https://issue', billing_note: 'cost', allow_billed: true });
+assert.match(html, /is-unsupported/); assert.match(html, /Installed/); assert.match(html, /Not supported yet/); assert.match(html, /&lt;reason>/); assert.match(html, /https:\/\/issue/);
+assert(!html.includes('data-agent-act')); assert(!html.includes('agent-billing')); assert(!html.includes('agent-settings'));
+html = c.agentCardHtml({ ...base, installed: true, signed_in: false, billing_note: '<cost>', version: '1', auth_detail: '<auth>', install_url: 'https://install', model: 'm', effort: 'high', models_source: '<source>', models_note: '<note>', models: [{ id: 'm', label: 'Model', description: '<desc>', efforts: ['low', 'high'] }] });
+assert.match(html, /Not signed in/); assert.match(html, /data-agent-act="signin"/); assert.match(html, /Billed: not allowed/); assert.match(html, /data-agent-consent >|data-agent-consent\s*>/);
+assert.match(html, /value="m" selected>Model \(m\)/); assert.match(html, /value="high" selected/); assert.match(html, /&lt;desc>/); assert.match(html, /&lt;source>/); assert.match(html, /&lt;note>/); assert.match(html, /&lt;auth>/);
+html = c.agentCardHtml({ ...base, installed: true, signed_in: true, billing_note: 'cost', allow_billed: true, model: 'missing', models: [{ id: 'same', label: 'same', efforts: ['high'] }] });
+assert.match(html, /Signed in/); assert.match(html, /Billed use allowed/); assert.match(html, /data-agent-consent checked/); assert.match(html, /<label hidden>Effort/); assert(!html.includes('same (same)')); assert(!html.includes('data-agent-act'));
+html = c.agentCardHtml({ ...base, install_hint: '<hint>', npm_installable: false }); assert.match(html, /&lt;hint>/); assert(!html.includes('data-agent-act'));
+console.log('PASS: agent installation, support, consent and model settings branches');

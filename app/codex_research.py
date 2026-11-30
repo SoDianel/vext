@@ -18,11 +18,17 @@ from app.ai_agents import (  # noqa: F401  (re-exported for callers)
 )
 from app.categories import CATEGORIES
 
+NAME_PLACEHOLDER = "{name}"
+CATEGORY_LIST_PLACEHOLDER = "{category_list}"
+UNKNOWN_VALUE = "(unknown)"
+NONE_VALUE = "(none)"
+
+
 DEFAULT_MODEL = ai_agents.AGENTS["codex"].default_model
 MAX_SECONDARY_VENDORS = 5
 
-REQUIRED_PLACEHOLDERS = ("{name}", "{category_list}")
-TOKENS = ("{name}", "{format}", "{vendor}", "{store_url}", "{host_path}", "{category_list}")
+REQUIRED_PLACEHOLDERS = (NAME_PLACEHOLDER, CATEGORY_LIST_PLACEHOLDER)
+TOKENS = (NAME_PLACEHOLDER, "{format}", "{vendor}", "{store_url}", "{host_path}", CATEGORY_LIST_PLACEHOLDER)
 
 _PLUGIN_SCHEMA = {
     "type": "object",
@@ -161,12 +167,12 @@ def validate_prompt(template: str) -> None:
 def render_prompt(template: str, name: str, format_: str, vendor: str | None,
                   host_path: str, store_url: str | None, focus: str | None = None) -> str:
     values = {
-        "{name}": name,
+        NAME_PLACEHOLDER: name,
         "{format}": format_,
-        "{vendor}": vendor or "(unknown)",
-        "{store_url}": store_url or "(none)",
+        "{vendor}": vendor or UNKNOWN_VALUE,
+        "{store_url}": store_url or NONE_VALUE,
         "{host_path}": host_path,
-        "{category_list}": _CATEGORY_LIST_TEXT,
+        CATEGORY_LIST_PLACEHOLDER: _CATEGORY_LIST_TEXT,
     }
     text = template
     for token in TOKENS:
@@ -194,6 +200,17 @@ def _is_web_url(url) -> bool:
     return isinstance(url, str) and url.lower().startswith(("http://", "https://")) and bool(_host(url))
 
 
+def _official_link_problem(field: str, value: str) -> str | None:
+    host = _host(value) if _is_web_url(value) else ""
+    if not host:
+        return f"{field} ({value}) isn't a web address"
+    if host.endswith(("kvraudio.com", "equipboard.com")):
+        return f"{field} ({value}) is a database page, not an official one"
+    if any(r in host for r in _RESELLERS):
+        return f"{field} ({value}) is a reseller, not the official page"
+    return None
+
+
 def sanitize_links(result: dict) -> dict:
     """Drops links that can't be right, whatever the AI said: a KVR link must be on kvraudio.com, an
     Equipboard link on equipboard.com, and a store link or website must not be a reseller or a database
@@ -208,15 +225,9 @@ def sanitize_links(result: dict) -> dict:
         value = result.get(field)
         if not value:
             continue
-        host = _host(value) if _is_web_url(value) else ""
-        if not host:
-            dropped.append(f"{field} ({value}) isn't a web address")
-            result[field] = None
-        elif host.endswith(("kvraudio.com", "equipboard.com")):
-            dropped.append(f"{field} ({value}) is a database page, not an official one")
-            result[field] = None
-        elif any(r in host for r in _RESELLERS):
-            dropped.append(f"{field} ({value}) is a reseller, not the official page")
+        reason = _official_link_problem(field, value)
+        if reason:
+            dropped.append(reason)
             result[field] = None
     if dropped:
         note = "Dropped: " + "; ".join(dropped) + "."
@@ -257,14 +268,35 @@ def focused_schema(target: str) -> dict:
     }
 
 
+def waves_hint(format_: str | None, host_path: str | None) -> str:
+    """One line for a Waves plugin: the bundle (the Waves product) and the plugin inside it. Waves
+    ships many products, so the bundle name tells the AI which one to look up. Empty for any other
+    format."""
+    if (format_ or "").upper() != "WAVES" or not host_path:
+        return ""
+    from app.hosting import waves
+    try:
+        bundle, plugin = waves.bundle_name(host_path), waves.plugin_name(host_path)
+    except Exception:  # noqa: BLE001 - a hint must never break a prompt
+        return ""
+    if not bundle:
+        return ""
+    return (f"Waves product (bundle): {bundle}. Plug-in: {plugin}. "
+            "It is one Waves product among many; the vendor is Waves Audio.")
+
+
 def run_focused(target: str, name: str, format_: str, vendor: str | None, host_path: str,
                 store_url: str | None, cfg: AgentConfig) -> dict:
     """Investigates ONE question about a plugin (store link, categories, type or vendor): a short
     prompt and an answer schema holding only that question's fields."""
     spec = _FOCUSED[target]
+    focus = FOCUS[target]
+    hint = waves_hint(format_, host_path)
+    if hint:
+        focus = focus + "\n" + hint
     prompt = _FOCUSED_PROMPT.format(
-        name=name, format=format_, vendor=vendor or "(unknown)", store_url=store_url or "(none)",
-        host_path=host_path, focus=FOCUS[target],
+        name=name, format=format_, vendor=vendor or UNKNOWN_VALUE, store_url=store_url or NONE_VALUE,
+        host_path=host_path, focus=focus,
         categories=("\nAllowed category slugs (use EXACTLY these, never invent one):\n"
                     + _CATEGORY_LIST_TEXT + "\n") if spec["categories"] else "",
     )
@@ -276,6 +308,9 @@ def run_research(name: str, format_: str, vendor: str | None, host_path: str,
                  store_url: str | None = None, focus: str | None = None) -> dict:
     """Researches one plugin. `focus` is an investigation target's extra instructions
     (see FOCUS), or None for a full research pass."""
+    hint = waves_hint(format_, host_path)
+    if hint:
+        focus = (focus + "\n" + hint) if focus else hint
     prompt = render_prompt(template or DEFAULT_PROMPT, name, format_, vendor, host_path, store_url, focus)
     return _run(cfg, prompt, _PLUGIN_SCHEMA)
 
@@ -367,8 +402,11 @@ def run_image_search(name: str, format_: str, vendor: str | None, host_path: str
     if hints:
         hint_text = ("\nFor this vendor, the owner's earlier pictures were found at addresses like these "
                      "(look there first, with this plugin's name):\n" + "\n".join(f"- {h}" for h in hints[:4]) + "\n")
-    prompt = IMAGE_PROMPT.format(name=name, format=format_, vendor=vendor or "(unknown)",
-                                 store_url=store_url or "(none)", kvr_url=kvr_url or "(none)",
+    waves = waves_hint(format_, host_path)
+    if waves:
+        hint_text += "\n" + waves + "\n"
+    prompt = IMAGE_PROMPT.format(name=name, format=format_, vendor=vendor or UNKNOWN_VALUE,
+                                 store_url=store_url or NONE_VALUE, kvr_url=kvr_url or NONE_VALUE,
                                  host_path=host_path, known=_known_images_text(known) + hint_text)
     result = ai_agents.run(cfg, prompt + "\n\n" + _FIXED_FOOTER, _IMAGE_SCHEMA)
     result["images"] = [i for i in (result.get("images") or []) if _is_web_url(i.get("image_url"))][:MAX_IMAGE_ANSWERS]
@@ -380,5 +418,5 @@ def run_vendor_research(name: str, url: str | None, status: str | None,
                         cfg: AgentConfig) -> dict:
     """Researches one vendor's website and status. One result per vendor, however many
     plugins it has."""
-    prompt = VENDOR_PROMPT.format(name=name, url=url or "(unknown)", status=status or "(unknown)")
+    prompt = VENDOR_PROMPT.format(name=name, url=url or UNKNOWN_VALUE, status=status or UNKNOWN_VALUE)
     return _run(cfg, prompt.rstrip() + "\n\n" + _FIXED_FOOTER, _VENDOR_SCHEMA)
