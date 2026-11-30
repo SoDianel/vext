@@ -54,9 +54,10 @@ pub async fn fl_drag_preset(
     plugin_id: Option<i64>,
     key: String,
 ) -> Result<bool, String> {
-    if !matches!(window.label(), "main" | "bubble") {
-        return Err("Only the main VEXT page or the VEXT bubble may drag presets".into());
+    if window.label() != "bubble" {
+        return Err("Only the VEXT bubble may drag presets".into());
     }
+    crate::fl_focus::require_drag_focus(&window)?;
     let path = tauri::async_runtime::spawn_blocking(move || resolve(plugin_id, &key))
         .await
         .map_err(|e| e.to_string())??;
@@ -68,6 +69,10 @@ pub async fn fl_drag_preset(
             // Resolution crosses IPC twice. A release during either lookup must cancel the drag.
             if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
                 let _ = sender.send(Ok(false));
+                return;
+            }
+            if let Err(error) = crate::fl_focus::require_drag_focus(&drag_window) {
+                let _ = sender.send(Err(error));
                 return;
             }
             let callback = sender.clone();

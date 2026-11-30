@@ -1,0 +1,44 @@
+// Run through the Orca browser eval command on fl_database_ui_fixture.html.
+(async () => {
+  const results = [];
+  const check = (name, pass) => { if (!pass) throw Error(name); results.push(name); };
+  const wait = async fn => { for (let i=0;i<100;i++) { if (fn()) return; await new Promise(r=>setTimeout(r,30)); } throw Error('UI timeout'); };
+  const select = (query,value) => { const e=document.querySelector(query); e.value=value; e.dispatchEvent(new Event('change',{bubbles:true})); };
+  await wait(()=>document.querySelector('#fld-details')&&!document.querySelector('#fld-details').disabled);
+  check('Inventory hidden from main view',!document.querySelector('#fl-database-root table'));
+  check('Single Details button',document.querySelectorAll('#fld-details').length===1);
+  document.querySelector('#fld-details').click();
+  check('Unified table and pagination',document.querySelectorAll('.fld-table tbody tr').length===80&&document.querySelector('[data-page]').textContent==='1 / 2');
+  check('Availability column labels',[...document.querySelectorAll('.fld-table th')].slice(-2).map(e=>e.textContent).join('|')==='In FL|In VEXT');
+  document.querySelector('[data-next]').click();
+  check('Second page includes remaining plugins',document.querySelectorAll('.fld-table tbody tr').length===4);
+  select('[data-status]','notinvext');
+  check('Missing in VEXT filter',document.querySelectorAll('.fld-table tbody tr').length===1&&document.querySelector('[data-page]').textContent==='1 / 1');
+  select('[data-status]','notinfl');
+  check('Missing in FL checkmark states',document.querySelector('.fld-table tbody').textContent.includes('VEXT only')&&document.querySelectorAll('.fld-table tbody .is-present').length===1);
+  select('[data-status]','');
+  const search=document.querySelector('.fld-filters input');search.value='Alpha';search.dispatchEvent(new Event('input'));
+  check('Search and safe display names',document.querySelector('.fld-table tbody td').textContent==='Alpha <Synth>'&&!document.querySelector('.fld-table synth'));
+  document.querySelector('.fld-inventory').close();await wait(()=>!document.querySelector('.fld-inventory'));
+  document.querySelector('#fld-organize').click();
+  check('Sizes hidden until thumbnails enabled',!document.querySelector('[name=fld-size]'));
+  document.querySelector('#fld-pictures').click();
+  check('All thumbnail sizes available',[...document.querySelectorAll('[name=fld-size]')].map(e=>e.value).join('|')==='64|128|256');
+  [...document.querySelectorAll('[name=fld-size]')].find(e=>e.value==='256').click();
+  check('Selected size visible in review',document.querySelector('.fld-organizer-review').textContent.includes('256 px'));
+  document.querySelector('[data-section=Effects]').click();document.querySelector('[data-section=Generators]').click();
+  check('No empty organization',document.querySelector('[data-organize]').disabled);
+  document.querySelector('[data-section=Effects]').click();
+  window.fixtureFail=true;document.querySelector('[data-organize]').click();
+  await wait(()=>!document.querySelector('[data-organize]').disabled);
+  check('Apply failures remain visible in organizer',document.querySelector('.fld-organizer .fld-result').textContent==='Fixture apply failed');
+  check('Size survives failure',document.querySelector('[name=fld-size]:checked').value==='256');
+  window.fixtureFail=false;document.querySelector('[data-organize]').click();
+  await wait(()=>!document.querySelector('.fld-organizer'));await wait(()=>!document.querySelector('#fld-details').disabled);
+  const apply=fixtureCalls.filter(c=>c.path.endsWith('/apply')).at(-1),body=JSON.parse(apply.options.body);
+  check('Exact thumbnail settings reach backend',body.thumb_size===256&&body.pictures===true&&body.sections.join('|')==='Effects'&&body.dangerous_wipe===false&&body.preview_revision==='fixture-revision');
+  check('Successful organization feedback',document.querySelector('#fld-result').textContent.includes('41 filed'));
+  const cards=[...document.querySelectorAll('.fld-card')].map(e=>e.getBoundingClientRect().width);
+  check('Symmetric panels',Math.abs(cards[0]-cards[1])<1);
+  return JSON.stringify({passed:results.length,results});
+})()

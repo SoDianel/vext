@@ -1,5 +1,5 @@
 // Run with node. The bubble runs in a vm sandbox with a fake DOM, a fake shell (IPC) and a fake index
-// (window.VextFlLauncher): no window, no real FL, MIDI or preset is involved.
+// (window.VextLibraryBubble): no window, no real FL, MIDI or preset is involved.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -53,7 +53,7 @@ async function runtime({ preview = false } = {}) {
     cancelConfirm() { this.cancels++; },
     isDragging() { return this.dragging; },
   };
-  const window = { innerWidth: 580, innerHeight: 400, VextFlLauncher: index };
+  const window = { innerWidth: 580, innerHeight: 400, VextLibraryBubble: index };
   if (!preview) {
     window.__TAURI__ = {
       window: { getCurrentWindow: () => ({ startDragging: () => {
@@ -79,7 +79,7 @@ async function runtime({ preview = false } = {}) {
     addEventListener(name, fn) { (docListeners[name] ||= []).push(fn); },
   };
   vm.runInNewContext(source, {
-    window, document,
+    window, ...window, document,
     setTimeout: (fn, ms = 0) => { timers.set(++id, { fn, at: now + ms }); return id; },
     clearTimeout: (key) => { timers.delete(key); },
     setInterval: (fn, ms) => { intervals.set(++id, { fn, ms }); return id; },
@@ -245,18 +245,18 @@ for (const key of ['Enter', ' ']) {
   assert.equal(rt.panel.hidden, true, 'After the drop, the outside pointer folds the panel');
 }
 
-// The index's close button and Escape both send fl-index:close; a folded panel ignores it.
+// The index's close button and Escape both send library:close; a folded panel ignores it.
 {
   const rt = await runtime();
   rt.enter();
   await rt.elapse(200);
-  rt.docEvent('fl-index:close');
+  rt.docEvent('library:close');
   await settle();
-  assert.equal(rt.panel.hidden, true, 'fl-index:close folds the panel');
+  assert.equal(rt.panel.hidden, true, 'library:close folds the panel');
   assert.equal(rt.root.dataset.open, 'false');
   assert.equal(rt.index.cancels, 1);
   const shrinks = rt.resizeCalls().length;
-  rt.docEvent('fl-index:close');
+  rt.docEvent('library:close');
   await settle();
   assert.equal(rt.resizeCalls().length, shrinks, 'A folded panel ignores a further close');
 }
@@ -346,19 +346,19 @@ for (const key of ['Enter', ' ']) {
   assert.equal(rt.calls.length, 0, 'The preview makes no IPC call');
 }
 
-// Static checks: the page stacks the circle above the panel, the status SVG and the old window commands are gone.
+// Static checks: the page stacks the circle above the panel and keeps its FL status control.
 {
   const html = read('bubble.html');
   assert.doesNotMatch(html, /fb-svg|data-tauri-drag-region|fln-light|fl-launcher\.html/, 'The status SVG, drag regions, footer light and old page are gone');
-  assert.match(html, /<section class="fb-panel fln-panel" id="fb-panel" aria-label="FL plugin index" hidden>/);
-  assert.match(html, /<span class="fln-status" id="fln-status" data-state="closed"/);
+  assert.match(html, /<section class="fb-panel fln-panel" id="fb-panel" aria-label="FL Studio preset library" hidden>/);
+  assert.match(html, /class="fln-status" id="fln-status"/);
   assert.ok(html.indexOf('id="fb-panel"') < html.indexOf('id="fb-collapsed"'), 'The circle comes after the panel, so it draws above it');
-  assert.match(html, /style\.css[\s\S]*fl-launch\.css[\s\S]*fl-launcher\.css[\s\S]*bubble\.css/, 'The bubble stylesheet loads last');
-  assert.match(html, /fl-preset\.js[\s\S]*fl-launcher\.js[\s\S]*bubble\.js/, 'The scripts load in dependency order');
+  assert.match(html, /style\.css[\s\S]*library-bubble\.css[\s\S]*bubble\.css/, 'The bubble stylesheet loads last');
+  assert.match(html, /library-bubble\.js[\s\S]*bubble\.js/, 'The scripts load in dependency order');
   const css = read('css/bubble.css');
   assert.doesNotMatch(css, /fb-svg|fb-status/);
   assert.match(css, /\.fb-collapsed \{[^}]*z-index: 2/);
-  assert.doesNotMatch(read('css/fl-launcher.css'), /^(html|body)\s*[,{]/m, 'The panel CSS never restyles the transparent page');
+  assert.doesNotMatch(read('css/library-bubble.css'), /^(html|body)\s*[,{]/m, 'The panel CSS never restyles the transparent page');
   assert.doesNotMatch(source, /fl_launcher_open|fl_launcher_close|fb-svg|loadMenu|pollConnection/);
 }
 

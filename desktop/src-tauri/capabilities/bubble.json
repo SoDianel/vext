@@ -1,15 +1,17 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "bubble",
-  "description": "The VEXT app bubble: restores the main window, drags itself, clips its canvas, reads the cursor, hands focus to FL Studio and drags presets into it.",
-  "webviews": ["bubble"],
+  "description": "The VEXT library bubble: restores the main window, drags itself and FL presets, hands focus to FL Studio, clips its canvas and reads the cursor.",
+  "webviews": [
+    "bubble"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
     "allow-bubble-restore",
     "allow-bubble-expand",
     "allow-bubble-cursor",
-    "allow-fl-focus",
-    "allow-fl-drag-preset"
+    "allow-fl-drag-preset",
+    "allow-fl-focus"
   ]
 }

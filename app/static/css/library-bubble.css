@@ -1,4 +1,4 @@
-/* The FL plugin index panel, drawn inside the bubble window (bubble.html): title bar, filter, confirm bar,
+/* The VEXT library panel, drawn inside the bubble window (bubble.html): title bar, filter, confirm bar,
    picture grid, footer. bubble.js sets its left, top, width and height. html and body stay transparent. */
 
 .fln-panel {
@@ -184,7 +184,7 @@
 .fln-group-count { flex: none; font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
 .fln-sidebar-note { margin: 0; padding: 8px 8px 0; border-top: 1px solid var(--separator); color: var(--fg-2); font-size: 11px; line-height: 1.7; }
 .fln-sidebar-note span { color: var(--fg-3); }
-.fln-results { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.fln-results { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .fln-results-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px 8px; }
 .fln-results-heading h2 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .fln-reset { flex: none; padding: 3px 0; border: 0; background: transparent; color: var(--fg-2); font-size: 11px; box-shadow: none; }
@@ -220,3 +220,85 @@ html[data-open="true"] .fln-panel[data-side="right"] { animation-name: fln-open-
   html[data-open="true"] .fln-panel,
   html[data-open="true"] .fln-panel[data-side="right"] { animation: none; }
 }
+
+/* Bubble-only sidebar and result fixes. Global style.css gives buttons a fixed
+   height, so result cards explicitly restore their intrinsic content height. */
+.fln-sidebar { flex-basis: 220px; }
+.fln-type-switch { flex: none; }
+.fln-all, .fln-group, .fln-facet-heading {
+  box-sizing: border-box; width: 100%; height: auto !important; min-height: 34px;
+  display: flex; align-items: center; text-align: left; white-space: normal;
+}
+.fln-all { justify-content: space-between; flex: none; padding: 7px 9px; border: 0; border-radius: 7px; background: transparent; color: var(--fg-2); box-shadow: none; }
+.fln-all span { color: var(--fg-3); font: 11px var(--font); font-variant-numeric: tabular-nums; }
+.fln-all:hover, .fln-all.is-selected { background: var(--accent-soft); color: var(--fg); }
+.fln-nav-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; }
+.fln-facet { margin: 0 0 8px; }
+.fln-facet-heading { min-height: 28px; gap: 7px; padding: 4px 7px; border: 0; background: transparent; color: var(--fg-3); box-shadow: none; font-size: 10px; font-weight: 700; letter-spacing: .08em; }
+.fln-facet-heading span:first-child { width: 10px; color: var(--fg-2); font-size: 15px; line-height: 1; }
+.fln-groups { display: flex; flex-direction: column; align-items: stretch; min-height: 0; overflow: visible; }
+.fln-group { flex: none; min-height: 32px; gap: 8px; margin: 1px 0; padding: 5px 7px; border: 0; border-radius: 6px; background: transparent; color: var(--fg-2); box-shadow: none; }
+.fln-group:hover { background: var(--bg-hover); color: var(--fg); }
+.fln-group:focus-visible, .fln-all:focus-visible, .fln-facet-heading:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.fln-group.is-selected { background: var(--accent-soft); color: var(--fg); }
+.fln-group-mark { width: 20px; height: 20px; }
+.fln-group-mark.is-maker { background: var(--bg-field); color: var(--fg-2); font-size: 9px; }
+.fln-group-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; overflow-wrap: normal; }
+.fln-group-count { min-width: 20px; text-align: right; font-variant-numeric: tabular-nums; }
+.fln-maker-search { display: block; margin: 2px 5px 5px; }
+.fln-maker-search input { width: 100%; height: 30px; box-sizing: border-box; padding: 5px 8px; font-size: 11px; }
+.fln-nav-empty { margin: 6px 7px; color: var(--fg-3); font-size: 11px; }
+.fln-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.fln-card { box-sizing: border-box; height: auto !important; min-height: 0; width: 100%; flex: 0 0 auto; align-items: stretch !important; justify-content: flex-start; white-space: normal !important; overflow: visible; line-height: normal; }
+.fln-pic { position: relative; width: 100%; min-height: 80px; flex: 0 0 auto; aspect-ratio: 4 / 3; }
+.fln-pic img { position: relative; z-index: 1; display: block; object-fit: contain; }
+.fln-pic img:not(.is-failed) ~ .logo-mark { display: none; }
+.fln-pic img.is-failed { display: none; }
+.fln-pic .logo-mark { position: absolute; inset: 30%; width: 40%; height: 40%; color: var(--fg-3); }
+.fln-name, .fln-vendor { width: 100%; min-width: 0; flex: 0 0 auto; }
+.fln-name { white-space: nowrap; }
+.fln-badges { flex: 0 0 auto; }
+.fln-empty-clear { display: inline; width: auto; height: auto; padding: 0; border: 0; background: transparent; color: var(--accent-text); box-shadow: none; text-decoration: underline; }
+.fln-status { cursor: pointer; }
+.fln-status:hover { background: var(--bg-hover); color: var(--fg); }
+.fln-setup { position: absolute; z-index: 5; inset: 12px; overflow: auto; padding: 16px; border: 1px solid var(--separator-strong); border-radius: 12px; background: var(--bg-window); box-shadow: var(--shadow-2, 0 8px 32px #0005); }
+.fln-setup-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--separator); }
+.fln-setup-head h2 { margin: 0 0 5px; font-size: 16px; }
+.fln-setup-head p, .fln-setup-note { margin: 0; color: var(--fg-2); font-size: 12px; }
+.fln-setup-controls { display: grid; gap: 10px; padding-top: 14px; font-size: 12px; }
+.fln-port-row, .fln-setup-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fln-port-row select { flex: 1 1 200px; min-width: 0; max-width: 100%; }
+.fln-setup-actions button, .fln-port-row button { height: auto; min-height: 30px; }
+.fln-setup #fln-setup-result { margin: 0; color: var(--fg-2); }
+.fln-confirm { margin: 2px 0 8px; padding: 9px 12px; border: 1px solid var(--separator-strong); border-radius: var(--radius-m); background: var(--bg-subtle); }
+.fln-confirm-title { margin: 0 0 4px; font-weight: 600; }
+.fln-confirm-destination { margin: 0 0 8px; color: var(--fg-2); font-size: 12px; }
+.fln-dont-ask { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.fln-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.fln-primary, .fln-primary:hover { background: var(--accent); color: var(--accent-fg); }
+.fln-primary:hover { background: var(--accent-hover); }
+.fl-launch-dialog { max-width: min(480px, calc(100vw - 40px)); max-height: min(70vh, 500px); overflow: auto; padding: 18px; border: 1px solid var(--separator-strong); border-radius: 12px; background: var(--bg-window); color: var(--fg); }
+.fl-launch-dialog::backdrop { background: #0007; }
+.fl-launch-dialog h3 { margin: 0 0 6px; }
+.fl-launch-dialog .hint { color: var(--fg-2); font-size: 12px; }
+.fl-launch-choices { display: grid; gap: 6px; margin: 12px 0; }
+.fl-launch-choices button { display: flex; flex-direction: column; align-items: flex-start; height: auto; min-height: 40px; max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+.fl-launch-choices button span { color: var(--fg-2); font-size: 11px; }
+.fln-guidance { flex: 0 1 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 760px) { .fln-guidance { display: none; } }
+.fln-grid[data-view="list"] .fln-card { height: auto !important; align-items: center !important; }
+.fln-grid[data-view="list"] .fln-pic { width: 56px; min-height: 0; flex: none; }
+.fln-grid[data-view="compact"] .fln-card { height: auto !important; align-items: center !important; }
+.fln-grid[data-view="compact"] .fln-name, .fln-grid[data-view="compact"] .fln-vendor { width: auto; }
+@media (max-width: 760px) {
+  .fln-sidebar { flex-basis: 190px; }
+  .fln-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+}
+
+@media (max-width: 760px) {
+  .fln-grid[data-view="list"] .fln-pic { width: 48px; }
+}
+.fln-sidebar { min-width: 0; box-sizing: border-box; }
+.fln-type-switch button { min-width: 0; }
+.fln-facet-heading { justify-content: flex-start; }
+.fln-card { text-align: left; }

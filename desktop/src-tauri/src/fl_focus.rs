@@ -8,26 +8,13 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE,
+    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GW_HWNDNEXT, GW_OWNER, SW_RESTORE,
 };
 
-unsafe extern "system" fn find_fl(hwnd: HWND, context: LPARAM) -> windows::core::BOOL {
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return true.into();
-    }
-    if unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null()) {
-        return true.into();
-    }
-    let mut title = [0u16; 512];
-    let length = unsafe { GetWindowTextW(hwnd, &mut title) };
-    if length <= 0 || !String::from_utf16_lossy(&title[..length as usize]).contains("FL Studio") {
-        return true.into();
-    }
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+fn is_fl_process(pid: u32) -> bool {
     let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
     else {
-        return true.into();
+        return false;
     };
     let mut image = vec![0u16; 32768];
     let mut size = image.len() as u32;
@@ -47,21 +34,77 @@ unsafe extern "system" fn find_fl(hwnd: HWND, context: LPARAM) -> windows::core:
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        if matches!(
+        matches!(
             name.as_str(),
             "fl.exe" | "fl64.exe" | "fl (scaled).exe" | "fl64 (scaled).exe"
-        ) {
-            // EnumWindows invokes this callback synchronously while the vector remains alive.
-            unsafe { &mut *(context.0 as *mut Vec<HWND>) }.push(hwnd);
-        }
+        )
+    } else {
+        false
+    }
+}
+
+unsafe extern "system" fn find_fl(hwnd: HWND, context: LPARAM) -> windows::core::BOOL {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return true.into();
+    }
+    if unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null()) {
+        return true.into();
+    }
+    let mut title = [0u16; 512];
+    let length = unsafe { GetWindowTextW(hwnd, &mut title) };
+    if length <= 0 || !String::from_utf16_lossy(&title[..length as usize]).contains("FL Studio") {
+        return true.into();
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if is_fl_process(pid) {
+        // EnumWindows invokes this callback synchronously while the vector remains alive.
+        unsafe { &mut *(context.0 as *mut Vec<HWND>) }.push(hwnd);
     }
     true.into()
 }
 
+/// The bubble may briefly become foreground on mouse-down. In that case the
+/// first ordinary window behind it identifies the app the user was working in.
+pub(crate) fn require_drag_focus(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+    if is_fl_process(pid) {
+        return Ok(());
+    }
+    let bubble = window.hwnd().map_err(|e| e.to_string())?;
+    if pid != std::process::id() || foreground != bubble {
+        return Err("Bring FL Studio to the foreground before dragging a preset.".into());
+    }
+    let mut next = unsafe { GetWindow(bubble, GW_HWNDNEXT) }.ok();
+    while let Some(hwnd) = next {
+        next = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
+        {
+            continue;
+        }
+        let mut title = [0u16; 512];
+        if unsafe { GetWindowTextW(hwnd, &mut title) } <= 0 {
+            continue;
+        }
+        let mut candidate = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut candidate)) };
+        if candidate == std::process::id() {
+            continue;
+        }
+        return if is_fl_process(candidate) { Ok(()) } else {
+            Err("Bring FL Studio to the foreground before dragging a preset.".into())
+        };
+    }
+    Err("Open FL Studio and bring it to the foreground before dragging a preset.".into())
+}
+
 #[tauri::command]
 pub async fn fl_focus(window: tauri::WebviewWindow) -> Result<(), String> {
-    if !matches!(window.label(), "main" | "bubble") {
-        return Err("Only the main VEXT page or the VEXT bubble may hand focus to FL Studio".into());
+    if window.label() != "bubble" {
+        return Err("Only the VEXT bubble may hand focus to FL Studio".into());
     }
     tauri::async_runtime::spawn_blocking(focus_fl_window)
         .await

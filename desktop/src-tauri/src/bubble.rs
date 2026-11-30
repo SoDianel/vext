@@ -13,10 +13,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::webview::NewWindowResponse;
 use tauri::{
     AppHandle, Emitter, Manager, Monitor, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
-    WindowEvent, Wry,
+    WindowEvent,
 };
 
 const MAIN: &str = "main";
@@ -318,18 +317,6 @@ fn clip_bubble(
     Ok(())
 }
 
-// The hardening of plugin_frame::create_window: VEXT's own page only, no new windows,
-// the same WebView2 arguments, and window.__VEXT__.
-fn harden(
-    builder: WebviewWindowBuilder<'_, Wry, AppHandle>,
-) -> WebviewWindowBuilder<'_, Wry, AppHandle> {
-    builder
-        .initialization_script(crate::config().init_script())
-        .additional_browser_args(crate::WEBVIEW_ARGS)
-        .on_navigation(|url| url.host_str() == Some("tauri.localhost"))
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-}
-
 fn create_bubble(app: &AppHandle) -> Result<(), String> {
     let centre = load_centre(app)
         .or_else(|| default_centre(app))
@@ -351,7 +338,7 @@ fn create_bubble(app: &AppHandle) -> Result<(), String> {
         ..State::default()
     };
     // Built hidden: the window is placed before it shows, and the moves of building it are not taken as the user's.
-    let window = harden(WebviewWindowBuilder::new(
+    let window = crate::harden_app_page(WebviewWindowBuilder::new(
         app,
         BUBBLE,
         WebviewUrl::App(BUBBLE_PAGE.into()),
@@ -377,12 +364,33 @@ fn create_bubble(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// Builds the bubble unless it exists. The caller holds `Bubble::serial`, so two
+// quick clicks cannot both build it.
+fn ensure_bubble(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window(BUBBLE).is_none() {
+        create_bubble(app)?;
+    }
+    Ok(())
+}
+
 fn require(window: &WebviewWindow, label: &str, message: &str) -> Result<(), String> {
     if window.label() == label {
         Ok(())
     } else {
         Err(message.into())
     }
+}
+
+#[tauri::command]
+pub async fn bubble_prepare(webview: tauri::Webview) -> Result<(), String> {
+    if webview.label() != MAIN || webview.window().label() != MAIN {
+        return Err("Only the main VEXT page may prepare the bubble".into());
+    }
+    let app = webview.app_handle().clone();
+    let shared = app.state::<Bubble>();
+    let _serial = shared.serial.lock().await;
+    ensure_bubble(&app)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -396,11 +404,10 @@ pub async fn bubble_enter(webview: tauri::Webview) -> Result<(), String> {
     let app = webview.app_handle().clone();
     let shared = app.state::<Bubble>();
     let _serial = shared.serial.lock().await;
-    if app.get_webview_window(BUBBLE).is_none() {
-        create_bubble(&app)?;
-    }
+    ensure_bubble(&app)?;
     let bubble = app.get_webview_window(BUBBLE).ok_or("Bubble window unavailable")?;
     bubble.show().map_err(|e| e.to_string())?;
+    let _ = app.emit_to(BUBBLE, "bubble:visibility", true);
     shared.state.lock().unwrap().active = true;
     if let Err(error) = window.hide() {
         shared.state.lock().unwrap().active = false;
@@ -419,7 +426,8 @@ pub fn restore_main(app: &AppHandle) -> Result<(), String> {
     main.set_focus().map_err(|e| e.to_string())?;
     app.state::<Bubble>().state.lock().unwrap().active = false;
     if let Some(bubble) = app.get_webview_window(BUBBLE) {
-        bubble.destroy().map_err(|e| e.to_string())?;
+        bubble.hide().map_err(|e| e.to_string())?;
+        let _ = app.emit_to(BUBBLE, "bubble:visibility", false);
     }
     Ok(())
 }
