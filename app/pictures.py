@@ -31,6 +31,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import threading
@@ -40,6 +41,15 @@ from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 
 from app import codex_research, db, plugin_host
 from app.config import IMAGES_DIR, PROJECT_ROOT
+
+BACKDROP_SUFFIX = ".backdrop.jpg"
+THUMBNAIL_SUFFIX = ".thumb.jpg"
+DELETE_HISTORY_SQL = "DELETE FROM picture_history WHERE id=?"
+HTTP_SCHEME = "http://"
+HTTPS_SCHEME = "https://"
+SHARE_IMAGE_LABEL = "share image"
+PRODUCT_IMAGE_LABEL = "product data image"
+
 
 SUGGESTIONS_DIR = PROJECT_ROOT / "cache" / "pictures" / "suggestions"
 MAX_CANDIDATES = 6           # kept per plugin (the AI's and the pages' together)
@@ -116,7 +126,7 @@ def _fresh(out: str, path: str) -> bool:
 
 def _save_jpeg(im, out: str, quality: int) -> None:
     tmp = f"{out}.{os.getpid()}.{id(im)}.tmp"
-    im.save(tmp, "JPEG", quality=quality)
+    im.save(tmp, "JPEG", quality=quality, optimize=True)
     os.replace(tmp, out)
 
 
@@ -138,7 +148,7 @@ def backdrop_path(path: str) -> str:
     is newer). The UI scales it up behind the picture to fill what a different aspect ratio leaves
     empty: blurred by the upscale itself, so no CSS filter runs (cheap even without a GPU, and in
     long lists)."""
-    out = os.path.splitext(path)[0] + ".backdrop.jpg"
+    out = os.path.splitext(path)[0] + BACKDROP_SUFFIX
     if not _fresh(out, path):
         from PIL import Image, ImageFilter
 
@@ -153,7 +163,7 @@ def backdrop_path(path: str) -> str:
 def thumb_path(path: str) -> str:
     """A smaller copy for tiles and list rows (`<name>.thumb.jpg`, at most 480x300, remade when
     the picture is newer)."""
-    out = os.path.splitext(path)[0] + ".thumb.jpg"
+    out = os.path.splitext(path)[0] + THUMBNAIL_SUFFIX
     if not _fresh(out, path):
         from PIL import Image
 
@@ -170,7 +180,7 @@ def variant_path(path: str, variant: str) -> str:
 
 def delete_with_variants(path: str) -> None:
     base = os.path.splitext(path)[0]
-    for f in (path, base + ".backdrop.jpg", base + ".thumb.jpg"):
+    for f in (path, base + BACKDROP_SUFFIX, base + THUMBNAIL_SUFFIX):
         try:
             os.remove(f)
         except FileNotFoundError:
@@ -184,35 +194,266 @@ def _key(host_path: str) -> str:
 
 
 def record_source(conn, host_path: str, source: str, url: str | None = None,
-                  page_url: str | None = None) -> None:
-    """Remembers how the current picture was made: 'web' (applied from a suggestion), or
-    'auto-capture' (the automatic capture job may call this after saving one). A picture with no
-    record, or replaced since (its file is newer than the record), counts as a capture."""
+                  page_url: str | None = None, *, provenance: str = "own", copied_from: str | None = None,
+                  owner_set: int | None = None, sha1: str | None = None) -> None:
+    """Remembers how the picture that is saved now was made (the file is already in place; set_picture
+    is the way to put a new one there): 'web' / 'link' (applied from a candidate), 'auto-capture',
+    'vst3-snapshot', 'capture'. A picture with no record, or replaced since (its file is newer than the
+    record), counts as a capture the owner made. `owner_set` defaults to 1 for everything but the
+    automatic sources."""
     path = plugin_host.image_path(host_path)
     try:
         mtime = os.path.getmtime(path)
     except OSError:
         return
+    if owner_set is None:
+        owner_set = 0 if source in ("auto-capture", "vst3-snapshot") else 1
+    _upsert_meta(conn, _key(host_path), source=source, url=url, page_url=page_url, mtime=mtime,
+                 provenance=provenance, copied_from=copied_from, owner_set=owner_set, sha1=sha1)
+
+
+def _upsert_meta(conn, key: str, *, source: str, url, page_url, mtime, provenance: str, copied_from,
+                 owner_set: int, sha1) -> None:
     conn.execute(
-        """INSERT INTO picture_meta (key, source, url, page_url, mtime, set_at) VALUES (?, ?, ?, ?, ?, ?)
+        """INSERT INTO picture_meta (key, source, url, page_url, mtime, set_at, provenance, copied_from,
+                                     owner_set, sha1)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(key) DO UPDATE SET source=excluded.source, url=excluded.url,
-               page_url=excluded.page_url, mtime=excluded.mtime, set_at=excluded.set_at""",
-        (_key(host_path), source, url, page_url, mtime, _now()),
+               page_url=excluded.page_url, mtime=excluded.mtime, set_at=excluded.set_at,
+               provenance=excluded.provenance, copied_from=excluded.copied_from,
+               owner_set=excluded.owner_set, sha1=excluded.sha1""",
+        (key, source, url, page_url, mtime, _now(), provenance or "own", copied_from, int(bool(owner_set)), sha1),
     )
 
 
+def _meta(conn, host_path: str, mtime: float | None) -> dict:
+    """The picture's record, or what a picture with none (or replaced outside VEXT) counts as: a
+    capture the owner made, protected (owner_set 1)."""
+    row = conn.execute("SELECT source, url, page_url, mtime, provenance, copied_from, owner_set, sha1 "
+                       "FROM picture_meta WHERE key=?", (_key(host_path),)).fetchone()
+    if row and row[3] is not None and mtime is not None and abs(row[3] - mtime) < 1:
+        return {"source": row[0], "url": row[1], "page_url": row[2], "provenance": row[4] or "own",
+                "copied_from": row[5], "owner_set": int(row[6] or 0), "sha1": row[7]}
+    return {"source": "capture", "url": None, "page_url": None, "provenance": "own", "copied_from": None,
+            "owner_set": 1, "sha1": None}
+
+
 def picture_info(conn, host_path: str) -> dict | None:
-    """{source: capture | auto-capture | web, url, page_url, stamp} for the plugin's picture, or None."""
+    """{source: capture | auto-capture | vst3-snapshot | web | link, url, page_url, stamp, provenance:
+    own | bundle | layout, copied_from, owner_set} for the plugin's picture, or None."""
     path = plugin_host.image_path(host_path)
     try:
         mtime = os.path.getmtime(path)
     except OSError:
         return None
-    row = conn.execute("SELECT source, url, page_url, mtime FROM picture_meta WHERE key=?",
-                       (_key(host_path),)).fetchone()
-    if row and row[3] is not None and abs(row[3] - mtime) < 1:
-        return {"source": row[0], "url": row[1], "page_url": row[2], "stamp": int(mtime)}
-    return {"source": "capture", "url": None, "page_url": None, "stamp": int(mtime)}
+    meta = _meta(conn, host_path, mtime)
+    return {"source": meta["source"], "url": meta["url"], "page_url": meta["page_url"], "stamp": int(mtime),
+            "provenance": meta["provenance"], "copied_from": meta["copied_from"], "owner_set": meta["owner_set"]}
+
+
+# ---------- writing, replacing and removing a picture (every path goes through here) ----------
+
+BACKUPS_DIR = PROJECT_ROOT / "backups" / "pictures"   # never under IMAGES_DIR (the watcher scans that)
+HISTORY_KEEP = 5                                      # replaced pictures kept per plugin picture
+
+
+def _sha1(data: bytes) -> str:
+    return hashlib.sha1(data, usedforsecurity=False).hexdigest()
+
+
+def _png_size(path: str) -> tuple:
+    try:
+        from PIL import Image
+
+        with Image.open(path) as im:
+            return im.size
+    except Exception:  # noqa: BLE001 - only informative
+        return (None, None)
+
+
+def _prune_history(conn, key: str) -> None:
+    rows = conn.execute("SELECT id, file FROM picture_history WHERE key=? ORDER BY replaced_at DESC, id DESC",
+                        (key,)).fetchall()
+    for hid, file in rows[HISTORY_KEEP:]:
+        try:
+            delete_with_variants(str(PROJECT_ROOT / file))
+        except OSError:
+            pass
+        conn.execute(DELETE_HISTORY_SQL, (hid,))
+    try:
+        os.rmdir(BACKUPS_DIR / key)    # only succeeds when empty
+    except OSError:
+        pass
+
+
+def _backup(conn, host_path: str, reason: str) -> int | None:
+    """Copies the current picture (if any) to backups/pictures/<key>/<UTC time>.png with a history row
+    carrying its record. Raises OSError when it can't be copied: the caller then changes nothing."""
+    target = plugin_host.image_path(host_path)
+    try:
+        mtime = os.path.getmtime(target)
+    except OSError:
+        return None
+    key = _key(host_path)
+    meta = _meta(conn, host_path, mtime)
+    folder = BACKUPS_DIR / key
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = folder / f"{stamp}.png"
+    n = 2
+    while dest.exists():
+        dest = folder / f"{stamp}-{n}.png"
+        n += 1
+    tmp = f"{dest}.{os.getpid()}.tmp"
+    try:
+        shutil.copyfile(target, tmp)
+        os.replace(tmp, dest)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    with open(dest, "rb") as f:
+        digest = _sha1(f.read())
+    width, height = _png_size(str(dest))
+    pid = conn.execute("SELECT id FROM plugins WHERE host_path=? COLLATE NOCASE", (host_path,)).fetchone()
+    cur = conn.execute(
+        """INSERT INTO picture_history (key, plugin_id, file, source, provenance, owner_set, sha1, url, page_url,
+                                        width, height, bytes, reason, replaced_at, copied_from)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (key, pid[0] if pid else None, dest.relative_to(PROJECT_ROOT).as_posix(), meta["source"],
+         meta["provenance"], meta["owner_set"], meta["sha1"] or digest, meta["url"], meta["page_url"], width,
+         height, dest.stat().st_size, reason, _now(), meta["copied_from"]))
+    _prune_history(conn, key)
+    return cur.lastrowid
+
+
+def _install(conn, host_path: str, data: bytes | None, meta: dict, reason: str) -> int:
+    """Backs the current picture up (data None: the file is already in place, only its record is
+    written), writes `data` atomically, and records `meta`. Returns the new stamp."""
+    target = plugin_host.image_path(host_path)
+    old_stamp = None
+    try:
+        old_stamp = int(os.path.getmtime(target))
+    except OSError:
+        pass
+    if data is not None:
+        _backup(conn, host_path, reason)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            # Keep the old picture in place until the atomic replacement succeeds. In particular,
+            # a full disk or an open destination must not leave the plugin without its picture.
+            os.replace(tmp, target)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        # The stamp (whole seconds) must change, or the lists keep showing the cached picture.
+        if old_stamp is not None and int(os.path.getmtime(target)) <= old_stamp:
+            os.utime(target, (old_stamp + 1, old_stamp + 1))
+        for variant in (os.path.splitext(target)[0] + BACKDROP_SUFFIX, os.path.splitext(target)[0] + THUMBNAIL_SUFFIX):
+            try:
+                os.remove(variant)
+            except OSError:
+                pass    # a locked derivative is regenerated from the newer picture when next requested
+        digest = _sha1(data)
+    else:
+        with open(target, "rb") as f:
+            digest = _sha1(f.read())
+    _upsert_meta(conn, _key(host_path), source=meta["source"], url=meta.get("url"), page_url=meta.get("page_url"),
+                 mtime=os.path.getmtime(target), provenance=meta.get("provenance") or "own",
+                 copied_from=meta.get("copied_from"), owner_set=meta["owner_set"], sha1=digest)
+    return int(os.path.getmtime(target))
+
+
+def set_picture(conn, host_path: str, png_path_or_bytes, *, source: str, provenance: str = "own",
+                owner_set: int, copied_from: str | None = None, url: str | None = None,
+                page_url: str | None = None, reason: str) -> dict:
+    """Makes `png_path_or_bytes` the plugin's picture: the one it replaces is backed up first (and an
+    OSError there stops everything), its variants go, the new file is written atomically, and its
+    record (source, provenance, owner_set, hash...) is upserted so picture_info matches. Passing the
+    plugin's own picture path means "already written there" (a capture worker writes in place): only
+    the record is written, nothing is backed up. Returns {stamp}."""
+    target = plugin_host.image_path(host_path)
+    if isinstance(png_path_or_bytes, (bytes, bytearray)):
+        data = bytes(png_path_or_bytes)
+    else:
+        src = os.fspath(png_path_or_bytes)
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(target)):
+            data = None
+        else:
+            with open(src, "rb") as f:
+                data = f.read()
+    meta = {"source": source, "provenance": provenance, "owner_set": owner_set, "copied_from": copied_from,
+            "url": url, "page_url": page_url}
+    return {"stamp": _install(conn, host_path, data, meta, reason)}
+
+
+def remove_picture(conn, host_path: str, reason: str = "delete") -> bool:
+    """Deletes the plugin's picture, its variants and its record, after backing it up. False when
+    there was none. An OSError from the backup leaves the picture as it was."""
+    target = plugin_host.image_path(host_path)
+    if not os.path.exists(target):
+        return False
+    _backup(conn, host_path, reason)
+    delete_with_variants(target)
+    conn.execute("DELETE FROM picture_meta WHERE key=?", (_key(host_path),))
+    return True
+
+
+def picture_history(conn, host_path: str) -> list:
+    """The pictures this one replaced, newest first (only those whose backup file still exists:
+    Configuration > Storage can clear the backups)."""
+    rows = conn.execute(
+        """SELECT id, file, source, provenance, owner_set, url, page_url, width, height, bytes, reason, replaced_at
+           FROM picture_history WHERE key=? ORDER BY replaced_at DESC, id DESC""", (_key(host_path),)).fetchall()
+    out = []
+    for r in rows:
+        if os.path.isfile(PROJECT_ROOT / r[1]):
+            out.append({"id": r[0], "source": r[2], "provenance": r[3] or "own", "owner_set": int(r[4] or 0),
+                        "url": r[5], "page_url": r[6], "width": r[7], "height": r[8], "bytes": r[9],
+                        "reason": r[10], "replaced_at": r[11]})
+    return out
+
+
+def undo_picture(conn, host_path: str, history_id: int | None = None) -> dict:
+    """Puts back the newest picture in the history (and its record). The picture it replaces goes to
+    the history with reason 'undo', so undoing is undoable. Raises ValueError when there is nothing."""
+    key = _key(host_path)
+    sql = (
+        """SELECT id, file, source, provenance, owner_set, url, page_url, copied_from
+           FROM picture_history WHERE key=?""")
+    params = (key,)
+    if history_id is not None:
+        sql += " AND id=?"
+        params += (history_id,)
+    rows = conn.execute(sql + " ORDER BY replaced_at DESC, id DESC", params).fetchall()
+    row = data = None
+    for r in rows:
+        try:
+            with open(PROJECT_ROOT / r[1], "rb") as f:
+                data = f.read()
+            row = r
+            break
+        except OSError:
+            conn.execute(DELETE_HISTORY_SQL, (r[0],))   # its backup was cleared
+    if row is None:
+        raise ValueError("There is no earlier picture to put back.")
+    meta = {"source": row[2] or "capture", "provenance": row[3] or "own", "owner_set": row[4] or 0,
+            "url": row[5], "page_url": row[6], "copied_from": row[7]}
+    stamp = _install(conn, host_path, data, meta, "undo")
+    conn.execute(DELETE_HISTORY_SQL, (row[0],))
+    try:
+        delete_with_variants(str(PROJECT_ROOT / row[1]))
+    except OSError:
+        pass
+    return {"stamp": stamp, "source": meta["source"], "provenance": meta["provenance"],
+            "history": len(picture_history(conn, host_path))}
 
 
 # ---------- downloading a candidate safely ----------
@@ -227,7 +468,7 @@ def _public_address(host: str, port: int) -> str:
     unspecified): a name that also points inside this machine or the LAN is never fetched."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except (socket.gaierror, UnicodeError, OSError):
+    except (UnicodeError, OSError):
         raise FetchRefused(f"the address {host} doesn't resolve")
     addresses = []
     for info in infos:
@@ -260,6 +501,14 @@ class _PinnedHTTP(http.client.HTTPConnection):
         self.sock = socket.create_connection((self._address, self.port), self.timeout)
 
 
+def _verified_tls_context(cafile: str | None = None) -> ssl.SSLContext:
+    """Verify the server's certificate chain and host name with the selected trust store."""
+    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=cafile)
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    return context
+
+
 def _tls_contexts() -> list:
     """Certificate stores to verify against, in order: Mozilla's bundle (certifi), then Windows'
     own. Both verify fully; the second is only tried when the first rejects the certificate.
@@ -268,10 +517,10 @@ def _tls_contexts() -> list:
     contexts = []
     try:
         import certifi
-        contexts.append(ssl.create_default_context(cafile=certifi.where()))
-    except (ImportError, OSError, ssl.SSLError):
+        contexts.append(_verified_tls_context(cafile=certifi.where()))
+    except (ImportError, OSError):
         pass
-    contexts.append(ssl.create_default_context())
+    contexts.append(_verified_tls_context())
     return contexts
 
 
@@ -279,7 +528,7 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
     """HTTPS to a vetted address; the certificate is still checked against the host NAME."""
 
     def __init__(self, host, port, address, timeout):
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        super().__init__(host, port, timeout=timeout, context=_verified_tls_context())
         self._address = address
 
     def connect(self):
@@ -304,92 +553,86 @@ def _download(url: str, referer: str | None, want: str = "image") -> tuple[bytes
     for _hop in range(MAX_REDIRECTS + 1):
         if time.monotonic() > deadline:
             raise FetchRefused(f"the download took longer than {TOTAL_TIMEOUT_S} s")
-        parts = urlsplit(url)
-        scheme = (parts.scheme or "").lower()
-        if scheme not in ("http", "https"):
-            raise FetchRefused("only http and https addresses are fetched")
-        if parts.username or parts.password:
-            raise FetchRefused("addresses with a user name or password aren't fetched")
-        host = parts.hostname
-        if not host:
-            raise FetchRefused("the address has no host")
-        try:
-            port = parts.port or (443 if scheme == "https" else 80)
-        except ValueError:
-            raise FetchRefused("the address has an invalid port")
-        address = _public_address(host, port)
-        conn_cls = _PinnedHTTPS if scheme == "https" else _PinnedHTTP
-        conn = conn_cls(host, port, address, SOCKET_TIMEOUT_S)
-        path = parts.path or "/"
-        if parts.query:
-            path += "?" + parts.query
-        headers = {
-            "User-Agent": USER_AGENT,
-            "Accept": ("text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" if want == "html"
-                       else "application/json, text/javascript, */*; q=0.01" if want == "json"
-                       # No image/avif: a CDN that gets it sends AVIF, which VEXT doesn't decode.
-                       else "image/webp,image/png,image/jpeg,image/gif;q=0.9,image/*;q=0.8"),
-            "Accept-Encoding": "identity",
-        }
-        if referer and referer.lower().startswith(("http://", "https://")):
-            headers["Referer"] = referer
-        try:
-            conn.request("GET", path, headers=headers)
-            resp = conn.getresponse()
-            if resp.status in (301, 302, 303, 307, 308):
-                location = resp.getheader("Location")
-                resp.close()
-                if not location:
-                    raise FetchRefused(f"the server answered {resp.status} without a new address")
-                url = urljoin(url, location)
-                continue
-            if resp.status != 200:
-                raise FetchRefused(f"the server answered {resp.status} {resp.reason}".strip())
-            ctype = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
-            if want == "html":
-                if ctype not in ("text/html", "application/xhtml+xml", ""):
-                    raise FetchRefused(f"it isn't a web page (the server sent {ctype})")
-            elif want == "json":
-                if ctype not in ("application/json", "application/x-javascript", "text/javascript",
-                                 "application/javascript", "text/plain", ""):
-                    raise FetchRefused(f"the search answered {ctype}, not results")
-            elif "svg" in ctype:
-                raise FetchRefused("it is an SVG drawing, not a picture VEXT can store")
-            elif ctype.startswith(("text/", "application/json", "application/xhtml")):
-                raise FetchRefused(f"it isn't an image (the server sent {ctype})")
-            length = resp.getheader("Content-Length")
-            if length and length.isdigit() and int(length) > cap:
-                raise FetchRefused(f"it is too large ({int(length) // (1024 * 1024)} MB; the limit is "
-                                   f"{cap // (1024 * 1024)} MB)")
-            chunks, total = [], 0
-            while True:
-                if time.monotonic() > deadline:
-                    raise FetchRefused(f"the download took longer than {TOTAL_TIMEOUT_S} s")
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > cap:
-                    raise FetchRefused(f"it is larger than {cap // (1024 * 1024)} MB")
-                chunks.append(chunk)
-            return b"".join(chunks), url
-        except FetchRefused:
-            raise
-        except ssl.SSLError as exc:
-            raise FetchRefused(f"the secure connection failed ({exc.reason or exc})")
-        except (socket.timeout, TimeoutError):
-            raise FetchRefused("the server didn't answer in time")
-        except (OSError, http.client.HTTPException) as exc:
-            raise FetchRefused(f"the download failed ({exc.__class__.__name__})")
-        finally:
-            conn.close()
+        conn, path, headers = _open_download_connection(url, want, referer)
+        body, url = _download_response(conn, path, headers, url, want, cap, deadline)
+        if body is not None:
+            return body, url
     raise FetchRefused(f"too many redirects (more than {MAX_REDIRECTS})")
+
+
+def _download_address(url) -> tuple:
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise FetchRefused("only http and https addresses are fetched")
+    if parts.username or parts.password:
+        raise FetchRefused("addresses with a user name or password aren't fetched")
+    host = parts.hostname
+    if not host:
+        raise FetchRefused("the address has no host")
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        raise FetchRefused("the address has an invalid port")
+    return parts, scheme, host, port
+
+
+def _download_headers(want, referer) -> dict:
+    if want == "html":
+        accept_header = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5"
+    elif want == "json":
+        accept_header = "application/json, text/javascript, */*; q=0.01"
+    else:
+        # No image/avif: a CDN that gets it sends AVIF, which VEXT doesn't decode.
+        accept_header = "image/webp,image/png,image/jpeg,image/gif;q=0.9,image/*;q=0.8"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": accept_header,
+        "Accept-Encoding": "identity",
+    }
+    if referer and referer.lower().startswith((HTTP_SCHEME, HTTPS_SCHEME)):
+        headers["Referer"] = referer
+    return headers
+
+
+def _check_download_response(resp, want, cap) -> None:
+    ctype = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
+    if want == "html":
+        if ctype not in ("text/html", "application/xhtml+xml", ""):
+            raise FetchRefused(f"it isn't a web page (the server sent {ctype})")
+    elif want == "json":
+        if ctype not in ("application/json", "application/x-javascript", "text/javascript",
+                         "application/javascript", "text/plain", ""):
+            raise FetchRefused(f"the search answered {ctype}, not results")
+    elif "svg" in ctype:
+        raise FetchRefused("it is an SVG drawing, not a picture VEXT can store")
+    elif ctype.startswith(("text/", "application/json", "application/xhtml")):
+        raise FetchRefused(f"it isn't an image (the server sent {ctype})")
+    length = resp.getheader("Content-Length")
+    if length and length.isdigit() and int(length) > cap:
+        raise FetchRefused(f"it is too large ({int(length) // (1024 * 1024)} MB; the limit is "
+                           f"{cap // (1024 * 1024)} MB)")
+
+
+def _read_download_body(resp, cap, deadline) -> bytes:
+    chunks, total = [], 0
+    while True:
+        if time.monotonic() > deadline:
+            raise FetchRefused(f"the download took longer than {TOTAL_TIMEOUT_S} s")
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise FetchRefused(f"it is larger than {cap // (1024 * 1024)} MB")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def decode_picture(data: bytes, min_side: int = MIN_SIDE):
     """The first frame of a real PNG/JPEG/WebP/GIF/BMP within the size limits, ready to save as
     PNG. `min_side`: the smallest side accepted (1 = any). Raises FetchRefused."""
-    from PIL import Image, UnidentifiedImageError
+    from PIL import Image, ImageOps, UnidentifiedImageError
 
     try:
         im = Image.open(io.BytesIO(data), formats=DECODERS)
@@ -398,6 +641,10 @@ def decode_picture(data: bytes, min_side: int = MIN_SIDE):
     except (OSError, ValueError, SyntaxError):
         raise FetchRefused("it isn't a valid picture")
     with im:
+        try:
+            im = ImageOps.exif_transpose(im)
+        except Exception:
+            pass
         width, height = im.size
         if width * height > MAX_PIXELS or max(width, height) > MAX_SIDE:
             raise FetchRefused(f"it is too large ({width}x{height})")
@@ -422,26 +669,25 @@ def fetch_image(url: str, referer: str | None = None, min_side: int = MIN_SIDE) 
     out = io.BytesIO()
     im.save(out, "PNG")
     return {"png": out.getvalue(), "width": im.size[0], "height": im.size[1], "bytes": len(data),
-            "final_url": final_url, "sha1": hashlib.sha1(data).hexdigest(), "dhash": _dhash(im)}
+            "final_url": final_url, "sha1": hashlib.sha1(data, usedforsecurity=False).hexdigest(), "dhash": _dhash(im)}
 
 
 def _data_image(url: str, min_side: int = MIN_SIDE) -> dict:
     """fetch_image's result for a data:image/...;base64 address (an inline thumbnail)."""
     import base64
-    import binascii
 
     head, _, body = url.partition(",")
     if ";base64" not in head.lower() or len(body) > 2 * 1024 * 1024:
         raise FetchRefused("that inline image can't be read")
     try:
         data = base64.b64decode(body, validate=False)
-    except (binascii.Error, ValueError):
+    except ValueError:
         raise FetchRefused("that inline image is damaged") from None
     im = decode_picture(data, min_side)
     out = io.BytesIO()
     im.save(out, "PNG")
     return {"png": out.getvalue(), "width": im.size[0], "height": im.size[1], "bytes": len(data),
-            "final_url": "data:", "sha1": hashlib.sha1(data).hexdigest(), "dhash": _dhash(im)}
+            "final_url": "data:", "sha1": hashlib.sha1(data, usedforsecurity=False).hexdigest(), "dhash": _dhash(im)}
 
 
 def _dhash(im) -> int:
@@ -449,7 +695,7 @@ def _dhash(im) -> int:
     from PIL import Image
 
     small = im.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
-    px = list(small.getdata())
+    px = small.tobytes()
     bits = 0
     for row in range(8):
         for col in range(8):
@@ -516,13 +762,13 @@ def add_link_candidate(conn, plugin_id: int, url: str, page_url: str | None = No
     banner or logo is fine (owner, 2026-10-20). Added to the plugin's waiting pictures (tier "verified",
     origin "link"), so the picker shows it like the rest. Returns {id}. Raises FetchRefused."""
     url = (url or "").strip()
-    if page_url and not page_url.lower().startswith(("http://", "https://")):
+    if page_url and not page_url.lower().startswith((HTTP_SCHEME, HTTPS_SCHEME)):
         page_url = None
     if url[:11].lower() == "data:image/":
         # A thumbnail the image browser could only read inline (Google inlines its first
         # rows): decoded here with the same checks as a download; no address to keep.
         got = _data_image(url, min_side=1)
-    elif url.lower().startswith(("http://", "https://")):
+    elif url.lower().startswith((HTTP_SCHEME, HTTPS_SCHEME)):
         got = fetch_image(url, referer=page_url, min_side=1)
     else:
         raise FetchRefused("the link must start with http:// or https://")
@@ -545,8 +791,11 @@ def add_link_candidate(conn, plugin_id: int, url: str, page_url: str | None = No
 
 def apply_suggestion(conn, suggestion_id: int, replace: bool = False) -> dict:
     """Makes one candidate the plugin's picture: copied to image_path (so the backdrop, the
-    thumbnail, the Playground and the plugin sheet all pick it up), its source recorded, and the
-    plugin's other candidates dropped. Raises ValueError / FileExistsError."""
+    thumbnail, the Playground and the plugin sheet all pick it up), its source recorded (owner_set 1:
+    applying is the owner's explicit choice), and the plugin's other candidates dropped. The picture
+    it replaces is backed up (Undo). A picture the owner chose is replaced only with `replace` or for
+    the owner's own link; none, a captured one, a carried-over or a layout-shared one is replaced
+    freely. Raises ValueError / FileExistsError."""
     sug = get_suggestion(conn, suggestion_id)
     if sug is None:
         raise ValueError("That picture suggestion no longer exists.")
@@ -555,18 +804,15 @@ def apply_suggestion(conn, suggestion_id: int, replace: bool = False) -> dict:
         raise ValueError("That plugin is no longer in the catalog.")
     host_path = row[0]
     target = plugin_host.image_path(host_path)
-    if os.path.exists(target) and not replace:
-        raise FileExistsError("This plugin has a picture now (captured meanwhile?). Nothing was replaced.")
+    if os.path.exists(target) and not replace and sug["origin"] != "link":
+        meta = _meta(conn, host_path, os.path.getmtime(target))
+        if meta["owner_set"] and meta["provenance"] not in ("bundle", "layout"):
+            raise FileExistsError("This plugin has a picture you chose. Nothing was replaced.")
     source = suggestion_file(sug["file"])
     if not os.path.exists(source):
         raise ValueError("The downloaded picture is gone; investigate again.")
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    tmp = f"{target}.{os.getpid()}.tmp"
-    with open(source, "rb") as src, open(tmp, "wb") as dst:
-        dst.write(src.read())
-    delete_with_variants(target)  # the old picture's backdrop and thumbnail go with it
-    os.replace(tmp, target)
-    record_source(conn, host_path, "web", sug["image_url"], sug["page_url"])
+    set_picture(conn, host_path, source, source="link" if sug["origin"] == "link" else "web", owner_set=1,
+                url=sug["image_url"], page_url=sug["page_url"], reason="apply")
     discard_suggestions(conn, sug["plugin_id"])
     return {"plugin_id": sug["plugin_id"], "stamp": picture_stamp(host_path)}
 
@@ -622,24 +868,17 @@ def crop_suggestion(conn, suggestion_id: int, box) -> dict:
 
 
 def crop_picture(conn, host_path: str, box) -> dict:
-    """The plugin's own picture cropped in place (its thumbnail and backdrop are remade from it).
-    Where it came from stays recorded. Returns {stamp, width, height}. Raises ValueError."""
+    """The plugin's own picture cropped in place (its thumbnail and backdrop are remade from it; the
+    uncropped one is backed up). Where it came from stays recorded; cropping is the owner's act
+    (owner_set 1). Returns {stamp, width, height}. Raises ValueError."""
     target = plugin_host.image_path(host_path)
     if not os.path.exists(target):
         raise ValueError("This plugin has no picture to crop.")
     info = picture_info(conn, host_path)
     png, w, h = _crop(target, box)
-    tmp = f"{target}.{os.getpid()}.tmp"
-    with open(tmp, "wb") as f:
-        f.write(png)
-    delete_with_variants(target)
-    os.replace(tmp, target)
-    # The stamp (whole seconds) must change, or the lists keep showing the cached picture.
-    old = int(info["stamp"]) if info else 0
-    if int(os.path.getmtime(target)) <= old:
-        os.utime(target, (old + 1, old + 1))
-    if info and info["source"] != "capture":
-        record_source(conn, host_path, info["source"], info["url"], info["page_url"])
+    set_picture(conn, host_path, png, source=info["source"], provenance=info["provenance"],
+                copied_from=info["copied_from"], owner_set=1, url=info["url"], page_url=info["page_url"],
+                reason="crop")
     return {"stamp": picture_stamp(host_path), "width": w, "height": h}
 
 
@@ -698,151 +937,174 @@ def youtube_thumbnail(video_id: str) -> str:
     return f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
 
 
+def _srcset_weight(bits) -> int:
+    w = 0
+    if len(bits) > 1:
+        d = bits[1].lower()
+        try:
+            w = 0
+            if d[-1] in "wx":
+                descriptor_scale = 1000 if d.endswith("x") else 1
+                w = int(float(d[:-1]) * descriptor_scale)
+        except ValueError:
+            w = 0
+    return w
+
+
 def _largest_from_srcset(srcset: str) -> str | None:
     best, best_w = None, -1
     for part in (srcset or "").split(","):
         bits = part.strip().split()
         if not bits:
             continue
-        w = 0
-        if len(bits) > 1:
-            d = bits[1].lower()
-            try:
-                w = int(float(d[:-1]) * (1000 if d.endswith("x") else 1)) if d[-1] in "wx" else 0
-            except ValueError:
-                w = 0
+        w = _srcset_weight(bits)
         if w > best_w:
             best, best_w = bits[0], w
     return best
 
 
+from html.parser import HTMLParser
+
+
+def _page_meta_image(attrs) -> tuple | None:
+    key = (attrs.get("property") or attrs.get("name") or "").lower()
+    if key in ("og:image", "og:image:url", "og:image:secure_url"):
+        return attrs.get("content"), 100
+    if key in ("twitter:image", "twitter:image:src"):
+        return attrs.get("content"), 95
+    return None
+
+
+def _page_img_attributes(attrs) -> tuple | None:
+    src = (_largest_from_srcset(attrs.get("srcset") or attrs.get("data-srcset") or "")
+           or attrs.get("data-src") or attrs.get("data-lazy-src") or attrs.get("data-original") or attrs.get("src"))
+    if not src:
+        return None
+    low = src.lower()
+    ext = os.path.splitext(urlsplit(src).path)[1].lower() if "://" in src or src.startswith("/") else ""
+    if ext and ext not in _IMG_EXT:
+        return None
+    if any(w in low for w in _SKIP_IMG_WORDS) or any(w in (attrs.get("alt") or "").lower() for w in ("logo", "icon")):
+        return None
+    w, h = _page_image_dimensions(attrs)
+    if (w and w < MIN_SIDE) or (h and h < MIN_SIDE):
+        return None
+    return src, w, h
+
+
+def _page_img_score(src, attrs, width, height, words, main_depth, skip_depth) -> tuple:
+    w, h = width, height
+    low = src.lower()
+    text = (low + " " + (attrs.get("alt") or "").lower() + " " + (attrs.get("title") or "").lower())
+    hits = sum(1 for wd in words if wd in text)
+    score = 20 + (15 if main_depth else 0) - (15 if skip_depth else 0) + 15 * min(hits, 3)
+    score += min(20, (w * h) // 40000) if w and h else 0
+    if "screenshot" in text or "gui" in text or "interface" in text:
+        score += 10
+    return score, hits > 0
+
+
+def _add_page_img(attrs, words, main_depth, skip_depth, add) -> None:
+    result = _page_img_attributes(attrs)
+    if result is None:
+        return
+    src, width, height = result
+    score, named = _page_img_score(src, attrs, width, height, words, main_depth, skip_depth)
+    alt = (attrs.get("alt") or attrs.get("title") or "").strip()
+    add(src, f"picture “{alt[:50]}”" if alt else "picture in the page", score,
+        named=named)
+
+
+def _add_ld_image_value(value, add) -> None:
+    if isinstance(value, str):
+        add(value, PRODUCT_IMAGE_LABEL, 85)
+    elif isinstance(value, list):
+        for v in value[:4]:
+            if isinstance(v, str):
+                add(v, PRODUCT_IMAGE_LABEL, 85)
+            elif isinstance(v, dict):
+                add(v.get("url") or v.get("contentUrl"), PRODUCT_IMAGE_LABEL, 85)
+    elif isinstance(value, dict):
+        add(value.get("url") or value.get("contentUrl"), PRODUCT_IMAGE_LABEL, 85)
+
+
+def _walk_page_images(node, add, depth=0) -> None:
+    if depth > 8:
+        return
+    if isinstance(node, list):
+        for x in node:
+            _walk_page_images(x, add, depth + 1)
+    elif isinstance(node, dict):
+        for key in ("image", "thumbnailUrl", "screenshot"):
+            _add_ld_image_value(node.get(key), add)
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _walk_page_images(v, add, depth + 1)
+
+
+
+class _PageImageParser(HTMLParser):
+    def __init__(self, words, add):
+        super().__init__(convert_charrefs=True)
+        self.words, self.add = words, add
+        self.main_depth = 0
+        self.skip_depth = 0
+        self.in_ld = False
+        self.ld = []
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag in ("main", "article"):
+            self.main_depth += 1
+        if tag in ("header", "footer", "nav", "aside"):
+            self.skip_depth += 1
+        if tag == "meta":
+            meta = _page_meta_image(a)
+            if meta is not None:
+                self.add(meta[0], SHARE_IMAGE_LABEL, meta[1])
+        elif tag == "link" and "image_src" in (a.get("rel") or "").lower():
+            self.add(a.get("href"), SHARE_IMAGE_LABEL, 90)
+        elif tag == "script" and "ld+json" in (a.get("type") or "").lower():
+            self.in_ld = True
+        elif tag in ("iframe", "a", "lite-youtube", "div"):
+            _add_page_video(a, tag, self.add)
+        elif tag == "img" or tag == "source":
+            _add_page_img(a, self.words, self.main_depth, self.skip_depth, self.add)
+
+    def handle_endtag(self, tag):
+        if tag in ("main", "article") and self.main_depth:
+            self.main_depth -= 1
+        if tag in ("header", "footer", "nav", "aside") and self.skip_depth:
+            self.skip_depth -= 1
+        if tag == "script":
+            self.in_ld = False
+
+    def handle_data(self, data):
+        if self.in_ld:
+            self.ld.append(data)
+
+
+
 def page_images(html: str, base_url: str, name: str = "") -> list:
     """Picture candidates named by one web page, best first: [{image_url, how}]. `how` is plain words
     ("its share image (og:image)", "a screenshot in the page", "an embedded video's thumbnail")."""
-    from html.parser import HTMLParser
-
     all_words = "".join(c.lower() if c.isalnum() else " " for c in (name or "")).split()
     words = [w for w in all_words if len(w) > 2] or [w for w in all_words if len(w) > 1]
     found: list = []        # (score, order, url, how, named)
     seen: set = set()
 
-    def add(url, how, score, named=True):
-        if not url:
-            return
-        url = urljoin(base_url, url.strip())
-        if not url.lower().startswith(("http://", "https://")) or url in seen:
-            return
-        low = url.lower()
-        if low.split("?")[0].endswith(".svg") or low.startswith("data:"):
-            return
-        # A site's own logo is a common share image (KVR adds two to every page).
-        if any(w in urlsplit(low).path for w in ("logo", "favicon", "/icon", "-icon", "_icon")):
-            return
-        seen.add(url)
-        found.append((score, len(found), url, how, named))
+    add = _page_image_collector(base_url, seen, found)
 
-    class P(HTMLParser):
-        def __init__(self):
-            super().__init__(convert_charrefs=True)
-            self.main_depth = 0
-            self.skip_depth = 0
-            self.in_ld = False
-            self.ld = []
-
-        def handle_starttag(self, tag, attrs):
-            a = {k.lower(): (v or "") for k, v in attrs}
-            if tag in ("main", "article"):
-                self.main_depth += 1
-            if tag in ("header", "footer", "nav", "aside"):
-                self.skip_depth += 1
-            if tag == "meta":
-                key = (a.get("property") or a.get("name") or "").lower()
-                if key in ("og:image", "og:image:url", "og:image:secure_url"):
-                    add(a.get("content"), "share image", 100)
-                elif key in ("twitter:image", "twitter:image:src"):
-                    add(a.get("content"), "share image", 95)
-            elif tag == "link" and "image_src" in (a.get("rel") or "").lower():
-                add(a.get("href"), "share image", 90)
-            elif tag == "script" and "ld+json" in (a.get("type") or "").lower():
-                self.in_ld = True
-            elif tag in ("iframe", "a", "lite-youtube", "div"):
-                src = a.get("src") or a.get("href") or a.get("data-src") or ""
-                vid = _yt_id(src) or (a.get("videoid") if tag == "lite-youtube" else None)
-                if vid:
-                    add(youtube_thumbnail(vid), "video thumbnail", 45 if tag != "a" else 30)
-            elif tag == "img" or tag == "source":
-                src = (_largest_from_srcset(a.get("srcset") or a.get("data-srcset") or "")
-                       or a.get("data-src") or a.get("data-lazy-src") or a.get("data-original") or a.get("src"))
-                if not src:
-                    return
-                low = src.lower()
-                ext = os.path.splitext(urlsplit(src).path)[1].lower() if "://" in src or src.startswith("/") else ""
-                if ext and ext not in _IMG_EXT:
-                    return
-                if any(w in low for w in _SKIP_IMG_WORDS) or any(w in (a.get("alt") or "").lower() for w in ("logo", "icon")):
-                    return
-                try:
-                    w = int(a.get("width") or 0)
-                    h = int(a.get("height") or 0)
-                except ValueError:
-                    w = h = 0
-                if (w and w < MIN_SIDE) or (h and h < MIN_SIDE):
-                    return
-                text = (low + " " + (a.get("alt") or "").lower() + " " + (a.get("title") or "").lower())
-                hits = sum(1 for wd in words if wd in text)
-                score = 20 + (15 if self.main_depth else 0) - (15 if self.skip_depth else 0) + 15 * min(hits, 3)
-                score += min(20, (w * h) // 40000) if w and h else 0
-                if "screenshot" in text or "gui" in text or "interface" in text:
-                    score += 10
-                alt = (a.get("alt") or a.get("title") or "").strip()
-                add(src, f"picture “{alt[:50]}”" if alt else "picture in the page", score,
-                    named=hits > 0)
-
-        def handle_endtag(self, tag):
-            if tag in ("main", "article") and self.main_depth:
-                self.main_depth -= 1
-            if tag in ("header", "footer", "nav", "aside") and self.skip_depth:
-                self.skip_depth -= 1
-            if tag == "script":
-                self.in_ld = False
-
-        def handle_data(self, data):
-            if self.in_ld:
-                self.ld.append(data)
-
-    parser = P()
+    parser = _PageImageParser(words, add)
     try:
         parser.feed(html)
         parser.close()
     except Exception:  # noqa: BLE001 - a broken page just yields what was read so far
         pass
 
-    def walk(node, depth=0):
-        if depth > 8:
-            return
-        if isinstance(node, list):
-            for x in node:
-                walk(x, depth + 1)
-        elif isinstance(node, dict):
-            for key in ("image", "thumbnailUrl", "screenshot"):
-                val = node.get(key)
-                if isinstance(val, str):
-                    add(val, "product data image", 85)
-                elif isinstance(val, list):
-                    for v in val[:4]:
-                        if isinstance(v, str):
-                            add(v, "product data image", 85)
-                        elif isinstance(v, dict):
-                            add(v.get("url") or v.get("contentUrl"), "product data image", 85)
-                elif isinstance(val, dict):
-                    add(val.get("url") or val.get("contentUrl"), "product data image", 85)
-            for v in node.values():
-                if isinstance(v, (dict, list)):
-                    walk(v, depth + 1)
-
     for block in parser.ld:
         try:
-            walk(json.loads(block))
+            _walk_page_images(json.loads(block), add)
         except ValueError:
             continue
     found.sort(key=lambda f: (-f[0], f[1]))
@@ -997,42 +1259,61 @@ def vendor_patterns(conn, vendor: str | None, exclude_host_path: str | None = No
         return {"images": [], "pages": []}
     rows = conn.execute("SELECT name, host_path, store_url, kvr_url FROM plugins WHERE vendor=? AND name IS NOT NULL",
                         (vendor,)).fetchall()
-    examples = []   # (kind, weight, url, name)
-    for name, host_path, store_url, kvr_url in rows:
-        if host_path and exclude_host_path and host_path.lower() == exclude_host_path.lower():
-            continue
-        info = picture_info(conn, host_path) if host_path else None
-        if info and info["source"] == "web":
-            if info.get("url"):
-                examples.append(("images", "pictures", info["url"], name))
-            if info.get("page_url"):
-                examples.append(("pages", "pictures", info["page_url"], name))
-        for link in (store_url, kvr_url):
-            if link:
-                examples.append(("pages", "links", link, name))
+    examples = _vendor_picture_examples(conn, rows, exclude_host_path)
     out = {"images": [], "pages": []}
     for kind in out:
         mine = [e for e in examples if e[0] == kind]
-        templates = set().union(*[_templates_of(url, name) for _k, _w, url, name in mine]) if mine else set()
-        for t in templates:
-            score = {"pictures": set(), "links": set()}
-            for _k, weight, url, name in mine:
-                if _norm_url(fill_template(t, name)) == _norm_url(url):
-                    score[weight].add(name)
-            if score["pictures"] or len(score["links"]) >= 2:
-                out[kind].append({"template": t, "pictures": len(score["pictures"]), "links": len(score["links"])})
-        out[kind].sort(key=lambda p: (-p["pictures"], -p["links"], not p["template"].startswith("https://www."),
-                                      p["template"]))
-        # The same address under two spellings (a name without spaces fits {raw} and {nospace}), or
-        # with and without www / https: keep the best one.
-        seen, kept = set(), []
-        for p in out[kind]:
-            sig = re.sub(r"^https?://(www\.)?", "", re.sub(r"\{\w+\}", "{}", p["template"]))
-            if sig not in seen:
-                seen.add(sig)
-                kept.append(p)
-        out[kind] = kept[:3]
+        out[kind] = _best_vendor_templates(_score_vendor_templates(mine))
     return out
+
+
+def _vendor_picture_examples(conn, rows, exclude_host_path) -> list[tuple]:
+    examples = []
+    for name, host_path, store_url, kvr_url in rows:
+        if host_path and exclude_host_path and host_path.lower() == exclude_host_path.lower():
+            continue
+        examples.extend(_vendor_row_examples(conn, name, host_path, store_url, kvr_url))
+    return examples
+
+
+def _vendor_row_examples(conn, name, host_path, store_url, kvr_url) -> list[tuple]:
+    examples = []
+    info = picture_info(conn, host_path) if host_path else None
+    if info and info["source"] == "web":
+        if info.get("url"):
+            examples.append(("images", "pictures", info["url"], name))
+        if info.get("page_url"):
+            examples.append(("pages", "pictures", info["page_url"], name))
+    for link in (store_url, kvr_url):
+        if link:
+            examples.append(("pages", "links", link, name))
+    return examples
+
+
+def _score_vendor_templates(mine) -> list[dict]:
+    patterns = []
+    templates = set().union(*[_templates_of(url, name) for _k, _w, url, name in mine]) if mine else set()
+    for t in templates:
+        score = {"pictures": set(), "links": set()}
+        for _k, weight, url, name in mine:
+            if _norm_url(fill_template(t, name)) == _norm_url(url):
+                score[weight].add(name)
+        if score["pictures"] or len(score["links"]) >= 2:
+            patterns.append({"template": t, "pictures": len(score["pictures"]), "links": len(score["links"])})
+    return patterns
+
+
+def _best_vendor_templates(patterns) -> list[dict]:
+    patterns.sort(key=lambda p: (-p["pictures"], -p["links"], not p["template"].startswith("https://www."),
+                                 p["template"]))
+    # The same address under two spellings, or with and without www / https: keep the best one.
+    seen, kept = set(), []
+    for p in patterns:
+        sig = re.sub(r"^https?://(www\.)?", "", re.sub(r"\{\w+\}", "{}", p["template"]))
+        if sig not in seen:
+            seen.add(sig)
+            kept.append(p)
+    return kept[:3]
 
 
 def vendor_hints(patterns: dict) -> list:
@@ -1056,41 +1337,8 @@ def investigate(db_path: str, item: dict, cfg, ask_ai: bool | None = None) -> di
     earlier candidates alone. Returns a summary for the batch status. Raises
     codex_research.ResearchError when the AI failed and nothing was found without it."""
     name = item["name"]
-    pages = []
-    if item.get("store_url"):
-        pages.append((item["store_url"], "the official product page", "possible"))
-    if item.get("kvr_url"):
-        pages.append((item["kvr_url"], "its KVR page", "possible"))
-    # Where this vendor's earlier pictures were: the same address with this plugin's name is tried
-    # first (a guess that misses is silent), and the AI is told about it.
-    try:
-        with db.connect(db_path) as conn:
-            learned = vendor_patterns(conn, item.get("vendor"), item.get("host_path"))
-    except Exception:  # noqa: BLE001 - a hint only
-        learned = {"images": [], "pages": []}
-    known_pages = {_norm_url(u) for u, _l, _t in pages}
-    for p in learned["pages"][:2]:
-        url = fill_template(p["template"], name)
-        if _norm_url(url) not in known_pages:
-            known_pages.add(_norm_url(url))
-            pages.append((url, f"its page on {_site(url)} (learned from earlier pictures)", "possible", True))
-    page_notes, read_pages, cands = [], [], []
-    for url, label, tier, *guess in pages:
-        found, err = page_candidates(url, label, name, tier)
-        if err and guess:
-            continue
-        read_pages.append(url)
-        if err:
-            page_notes.append(err)
-        cands += found
-    guessed = set()
-    guess_page = fill_template(learned["pages"][0]["template"], name) if learned["pages"] else None
-    for p in learned["images"][:2]:
-        url = fill_template(p["template"], name)
-        guessed.add(url)
-        same_site = guess_page if guess_page and _site(guess_page) == _site(url) else None
-        cands.insert(0, {"image_url": url, "page_url": same_site, "tier": "possible", "kind": "interface",
-                         "reason": f"{_site(url)} (address learned from earlier pictures)", "origin": "page"})
+    learned, page_notes, read_pages, cands = _investigation_pages(db_path, item, name)
+    guessed = _guess_picture_addresses(learned, name, cands)
     cache: dict = {}
     pre_rejected = [{"url": c["image_url"], "reason": _usable(c)} for c in cands if _usable(c)]
     cands = [c for c in cands if not _usable(c)]
@@ -1098,71 +1346,15 @@ def investigate(db_path: str, item: dict, cfg, ask_ai: bool | None = None) -> di
     det_rejected = [r for r in det_rejected if r["url"] not in guessed]
     det_kept = _big_enough(det_kept)
 
-    result, ai_error, ai_used = None, None, None
-    want_ai = cfg is not None and ask_ai is not False and (ask_ai is True or not det_kept)
-    if want_ai:
-        known = [{"image_url": got["final_url"], "page_url": c["page_url"], "reason": c["reason"]} for c, got in det_kept]
-        try:
-            result = codex_research.run_image_search(
-                name, item["format"], item["vendor"], item["host_path"], item.get("store_url"), cfg,
-                kvr_url=item.get("kvr_url"), known=known, hints=vendor_hints(learned))
-            ai_used = cfg.agent
-        except codex_research.ResearchCancelled:
-            raise
-        except codex_research.ResearchError as exc:
-            if not det_kept:
-                raise
-            ai_error = str(exc)
+    result, ai_error, ai_used = _investigation_ai(cfg, ask_ai, det_kept, name, item, learned)
 
-    ai_cands, ai_rejected = [], []
-    if result:
-        for c in result.get("images") or []:
-            c = {**c, "origin": "ai"}
-            why = _usable(c)
-            if why:
-                ai_rejected.append({"url": c["image_url"], "reason": why})
-            else:
-                ai_cands.append(c)
-        for page in (result.get("pages") or [])[:MAX_PAGES]:
-            if page in read_pages or len(read_pages) >= MAX_PAGES:
-                continue
-            if urlsplit(page).path.strip("/") == "":
-                continue  # a site's home page: its share image is the site's, not the plugin's
-            read_pages.append(page)
-            vid = _yt_id(page)
-            if vid:
-                # A video page: its thumbnail has a fixed address (YouTube answers scripted page reads 429).
-                ai_cands.append({"image_url": youtube_thumbnail(vid), "page_url": page, "tier": "possible",
-                                 "kind": "video", "reason": "thumbnail of a video the AI named", "origin": "page"})
-                continue
-            found, err = page_candidates(page, f"an article on {_site(page)}", name, "possible", strict=True)
-            if err:
-                page_notes.append(err)
-            ai_cands += [c for c in found if not _usable(c)]
+    ai_cands, ai_rejected = _investigation_ai_candidates(result, read_pages, name, page_notes)
     ai_kept, ai_fetch_rejected = _fetch_candidates(ai_cands, cache)
     ai_kept = _big_enough(ai_kept)
 
     # One list: what the AI verified first, then the rest (the AI's order, then the pages'). An image
     # the AI also returned takes the AI's label. Same bytes = one candidate.
-    by_url = {}
-    for c, got in ai_kept + det_kept:
-        key = got["final_url"]
-        if key in by_url:
-            continue
-        by_url[key] = (c, got)
-    ordered = sorted(by_url.values(), key=lambda cg: (0 if cg[0].get("tier") == "verified" else 1))
-    # The same picture at two sizes (KVR's "b" and "m" copies, a store's thumbnail) is one candidate:
-    # the larger copy, in the better place of the two.
-    fetched = []
-    for c, got in ordered:
-        twin = next((k for k, (_c, g) in enumerate(fetched) if _same_picture(g, got)), None)
-        if twin is None:
-            fetched.append((c, got))
-        elif got["width"] * got["height"] > fetched[twin][1]["width"] * fetched[twin][1]["height"]:
-            first = fetched[twin][0]
-            tier = "verified" if "verified" in (first.get("tier"), c.get("tier")) else c.get("tier")
-            fetched[twin] = ({**c, "tier": tier, "reason": first.get("reason") if first.get("tier") == "verified" else c.get("reason")}, got)
-    fetched = fetched[:MAX_CANDIDATES]
+    fetched = _merge_investigation_pictures(ai_kept, det_kept)
     # What the pages VEXT read offered and failed (tracking pixels, small badges) is noise; only the
     # AI's own proposals that failed are worth showing.
     page_failed = [r for r in det_rejected + ai_fetch_rejected
@@ -1170,35 +1362,13 @@ def investigate(db_path: str, item: dict, cfg, ask_ai: bool | None = None) -> di
                    or r["url"] in {c["image_url"] for c in ai_cands if c.get("origin") == "ai"}]
     rejected = pre_rejected + ai_rejected + page_failed
 
-    notes = [n for n in ((result or {}).get("notes"), ) if n]
-    if ai_error:
-        notes.append(f"The AI couldn't help this time ({ai_error})")
-    elif cfg is None and not det_kept:
-        notes.append("No AI agent was used: only the store and KVR pages were read.")
-    notes += page_notes
-    notes = [n.strip() if n.strip().endswith((".", "!", "?")) else n.strip() + "." for n in notes if n and n.strip()]
+    notes = _investigation_notes(result, ai_error, cfg, det_kept, page_notes)
 
     SUGGESTIONS_DIR.mkdir(parents=True, exist_ok=True)
     plugin_id = item["id"]
     agent = cfg.agent if cfg is not None else None
     with db.connect(db_path) as conn:
-        if fetched:
-            discard_suggestions(conn, plugin_id)
-            stamp = int(time.time() * 1000)
-            for n, (c, got) in enumerate(fetched, start=1):
-                fname = f"{plugin_id}-{stamp}-{n}.png"
-                tmp = suggestion_file(fname) + ".tmp"
-                with open(tmp, "wb") as f:
-                    f.write(got["png"])
-                os.replace(tmp, suggestion_file(fname))
-                conn.execute(
-                    """INSERT INTO picture_suggestions (plugin_id, n, file, image_url, page_url, kind, note, width,
-                                                         height, bytes, agent, created_at, tier, origin)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (plugin_id, n, fname, got["final_url"], c.get("page_url"), c.get("kind"), c.get("reason"),
-                     got["width"], got["height"], got["bytes"], agent if c.get("origin") == "ai" else None, _now(),
-                     c.get("tier") or "possible", c.get("origin") or "ai"),
-                )
+        _store_investigation_pictures(conn, fetched, plugin_id, agent)
         conn.execute(
             """INSERT INTO picture_searches (plugin_id, at, found, confidence, notes, rejected, sources, agent, pages, ai_used)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1243,6 +1413,20 @@ _searches: dict = {}     # query (lowercase) -> {"at", "results", "done"}
 _thumbs: dict = {}       # thumbnail address -> time it was returned by a search
 
 
+def _bing_image_result(m) -> dict | None:
+    import html as html_lib
+
+    image, page, thumb = m.get("murl") or "", m.get("purl") or "", m.get("turl") or ""
+    if not image.lower().startswith((HTTP_SCHEME, HTTPS_SCHEME)) or not thumb.lower().startswith(HTTPS_SCHEME):
+        return None
+    if _usable({"image_url": image}) or urlsplit(image).path.lower().endswith(".svg"):
+        return None
+    return {"image_url": image, "thumb_url": thumb,
+            "page_url": page if page.lower().startswith((HTTP_SCHEME, HTTPS_SCHEME)) else None,
+            "title": html_lib.unescape(m.get("t") or "")[:160],
+            "site": _site(page or image)}
+
+
 def _bing_batch(query: str, first: int) -> list:
     import html as html_lib
 
@@ -1256,15 +1440,9 @@ def _bing_batch(query: str, first: int) -> list:
             m = json.loads(html_lib.unescape(raw))
         except ValueError:
             continue
-        image, page, thumb = m.get("murl") or "", m.get("purl") or "", m.get("turl") or ""
-        if not image.lower().startswith(("http://", "https://")) or not thumb.lower().startswith("https://"):
-            continue
-        if _usable({"image_url": image}) or urlsplit(image).path.lower().endswith(".svg"):
-            continue
-        out.append({"image_url": image, "thumb_url": thumb,
-                    "page_url": page if page.lower().startswith(("http://", "https://")) else None,
-                    "title": html_lib.unescape(m.get("t") or "")[:160],
-                    "site": _site(page or image)})
+        result = _bing_image_result(m)
+        if result is not None:
+            out.append(result)
     return out
 
 
@@ -1309,7 +1487,7 @@ def image_search(query: str, offset: int = 0, count: int = 5) -> dict:
 
 def search_thumbnail(url: str) -> bytes:
     """A search result's thumbnail as a small JPEG. Only addresses a search returned are fetched."""
-    from PIL import Image, UnidentifiedImageError
+    from PIL import Image
 
     with _search_lock:
         known = url in _thumbs
@@ -1324,5 +1502,237 @@ def search_thumbnail(url: str) -> bytes:
         out = io.BytesIO()
         _rgb(im).save(out, "JPEG", quality=82)
         return out.getvalue()
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise FetchRefused("the thumbnail isn't a picture") from None
+
+
+def _page_image_collector(base_url, seen, found):
+    def add(url, how, score, named=True):
+        if not url:
+            return
+        url = urljoin(base_url, url.strip())
+        if not url.lower().startswith((HTTP_SCHEME, HTTPS_SCHEME)) or url in seen:
+            return
+        low = url.lower()
+        if low.split("?")[0].endswith(".svg") or low.startswith("data:"):
+            return
+        # A site's own logo is a common share image (KVR adds two to every page).
+        if any(w in urlsplit(low).path for w in ("logo", "favicon", "/icon", "-icon", "_icon")):
+            return
+        seen.add(url)
+        found.append((score, len(found), url, how, named))
+    return add
+
+
+def _add_page_video(a, tag, add):
+    src = a.get("src") or a.get("href") or a.get("data-src") or ""
+    vid = _yt_id(src) or (a.get("videoid") if tag == "lite-youtube" else None)
+    if vid:
+        add(youtube_thumbnail(vid), "video thumbnail", 45 if tag != "a" else 30)
+
+
+def _page_image_dimensions(attrs):
+    try:
+        w = int(attrs.get("width") or 0)
+        h = int(attrs.get("height") or 0)
+    except ValueError:
+        w = h = 0
+    return w, h
+
+
+
+
+def _open_download_connection(url, want, referer):
+    parts, scheme, host, port = _download_address(url)
+    address = _public_address(host, port)
+    conn_cls = _PinnedHTTPS if scheme == "https" else _PinnedHTTP
+    conn = conn_cls(host, port, address, SOCKET_TIMEOUT_S)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    headers = _download_headers(want, referer)
+    return conn, path, headers
+
+
+
+
+def _store_investigation_pictures(conn, fetched, plugin_id, agent):
+    if fetched:
+        discard_suggestions(conn, plugin_id)
+        stamp = int(time.time() * 1000)
+        for n, (c, got) in enumerate(fetched, start=1):
+            fname = f"{plugin_id}-{stamp}-{n}.png"
+            tmp = suggestion_file(fname) + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(got["png"])
+            os.replace(tmp, suggestion_file(fname))
+            conn.execute(
+                """INSERT INTO picture_suggestions (plugin_id, n, file, image_url, page_url, kind, note, width,
+                                                     height, bytes, agent, created_at, tier, origin)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (plugin_id, n, fname, got["final_url"], c.get("page_url"), c.get("kind"), c.get("reason"),
+                 got["width"], got["height"], got["bytes"], agent if c.get("origin") == "ai" else None, _now(),
+                 c.get("tier") or "possible", c.get("origin") or "ai"),
+            )
+
+
+def _investigation_notes(result, ai_error, cfg, det_kept, page_notes):
+    notes = [n for n in ((result or {}).get("notes"), ) if n]
+    if ai_error:
+        notes.append(f"The AI couldn't help this time ({ai_error})")
+    elif cfg is None and not det_kept:
+        notes.append("No AI agent was used: only the store and KVR pages were read.")
+    notes += page_notes
+    notes = [n.strip() if n.strip().endswith((".", "!", "?")) else n.strip() + "." for n in notes if n and n.strip()]
+    return notes
+
+
+def _merge_investigation_pictures(ai_kept, det_kept):
+    by_url = {}
+    for c, got in ai_kept + det_kept:
+        key = got["final_url"]
+        if key in by_url:
+            continue
+        by_url[key] = (c, got)
+    ordered = sorted(by_url.values(), key=lambda cg: (0 if cg[0].get("tier") == "verified" else 1))
+    # The same picture at two sizes (KVR's "b" and "m" copies, a store's thumbnail) is one candidate:
+    # the larger copy, in the better place of the two.
+    fetched = []
+    for c, got in ordered:
+        twin = next((k for k, (_c, g) in enumerate(fetched) if _same_picture(g, got)), None)
+        if twin is None:
+            fetched.append((c, got))
+        elif got["width"] * got["height"] > fetched[twin][1]["width"] * fetched[twin][1]["height"]:
+            _replace_picture_twin(fetched, twin, c, got)
+    fetched = fetched[:MAX_CANDIDATES]
+    return fetched
+
+
+def _investigation_ai_candidates(result, read_pages, name, page_notes):
+    ai_cands, ai_rejected = [], []
+    if result:
+        for c in result.get("images") or []:
+            c = {**c, "origin": "ai"}
+            why = _usable(c)
+            if why:
+                ai_rejected.append({"url": c["image_url"], "reason": why})
+            else:
+                ai_cands.append(c)
+        _investigation_ai_pages(result, read_pages, name, page_notes, ai_cands)
+    return ai_cands, ai_rejected
+
+
+def _investigation_ai(cfg, ask_ai, det_kept, name, item, learned):
+    result, ai_error, ai_used = None, None, None
+    want_ai = cfg is not None and ask_ai is not False and (ask_ai is True or not det_kept)
+    if want_ai:
+        known = [{"image_url": got["final_url"], "page_url": c["page_url"], "reason": c["reason"]} for c, got in det_kept]
+        try:
+            result = codex_research.run_image_search(
+                name, item["format"], item["vendor"], item["host_path"], item.get("store_url"), cfg,
+                kvr_url=item.get("kvr_url"), known=known, hints=vendor_hints(learned))
+            ai_used = cfg.agent
+        except codex_research.ResearchCancelled:
+            raise
+        except codex_research.ResearchError as exc:
+            if not det_kept:
+                raise
+            ai_error = str(exc)
+    return result, ai_error, ai_used
+
+
+def _guess_picture_addresses(learned, name, cands):
+    guessed = set()
+    guess_page = fill_template(learned["pages"][0]["template"], name) if learned["pages"] else None
+    for p in learned["images"][:2]:
+        url = fill_template(p["template"], name)
+        guessed.add(url)
+        same_site = guess_page if guess_page and _site(guess_page) == _site(url) else None
+        cands.insert(0, {"image_url": url, "page_url": same_site, "tier": "possible", "kind": "interface",
+                         "reason": f"{_site(url)} (address learned from earlier pictures)", "origin": "page"})
+    return guessed
+
+
+def _investigation_pages(db_path, item, name):
+    pages = []
+    if item.get("store_url"):
+        pages.append((item["store_url"], "the official product page", "possible"))
+    if item.get("kvr_url"):
+        pages.append((item["kvr_url"], "its KVR page", "possible"))
+    # Where this vendor's earlier pictures were: the same address with this plugin's name is tried
+    # first (a guess that misses is silent), and the AI is told about it.
+    try:
+        with db.connect(db_path) as conn:
+            learned = vendor_patterns(conn, item.get("vendor"), item.get("host_path"))
+    except Exception:  # noqa: BLE001 - a hint only
+        learned = {"images": [], "pages": []}
+    known_pages = {_norm_url(u) for u, _l, _t in pages}
+    for p in learned["pages"][:2]:
+        url = fill_template(p["template"], name)
+        if _norm_url(url) not in known_pages:
+            known_pages.add(_norm_url(url))
+            pages.append((url, f"its page on {_site(url)} (learned from earlier pictures)", "possible", True))
+    page_notes, read_pages, cands = [], [], []
+    for url, label, tier, *guess in pages:
+        found, err = page_candidates(url, label, name, tier)
+        if err and guess:
+            continue
+        read_pages.append(url)
+        if err:
+            page_notes.append(err)
+        cands += found
+    return learned, page_notes, read_pages, cands
+
+
+def _download_response(conn, path, headers, url, want, cap, deadline):
+    try:
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        if resp.status in (301, 302, 303, 307, 308):
+            location = resp.getheader("Location")
+            resp.close()
+            if not location:
+                raise FetchRefused(f"the server answered {resp.status} without a new address")
+            url = urljoin(url, location)
+            return None, url
+        if resp.status != 200:
+            raise FetchRefused(f"the server answered {resp.status} {resp.reason}".strip())
+        _check_download_response(resp, want, cap)
+        return _read_download_body(resp, cap, deadline), url
+    except FetchRefused:
+        raise
+    except ssl.SSLError as exc:
+        raise FetchRefused(f"the secure connection failed ({exc.reason or exc})")
+    except (socket.timeout, TimeoutError):
+        raise FetchRefused("the server didn't answer in time")
+    except (OSError, http.client.HTTPException) as exc:
+        raise FetchRefused(f"the download failed ({exc.__class__.__name__})")
+    finally:
+        conn.close()
+
+
+
+
+def _investigation_ai_pages(result, read_pages, name, page_notes, ai_cands):
+    for page in (result.get("pages") or [])[:MAX_PAGES]:
+        if page in read_pages or len(read_pages) >= MAX_PAGES:
+            continue
+        if urlsplit(page).path.strip("/") == "":
+            continue  # a site's home page: its share image is the site's, not the plugin's
+        read_pages.append(page)
+        vid = _yt_id(page)
+        if vid:
+            # A video page: its thumbnail has a fixed address (YouTube answers scripted page reads 429).
+            ai_cands.append({"image_url": youtube_thumbnail(vid), "page_url": page, "tier": "possible",
+                             "kind": "video", "reason": "thumbnail of a video the AI named", "origin": "page"})
+            continue
+        found, err = page_candidates(page, f"an article on {_site(page)}", name, "possible", strict=True)
+        if err:
+            page_notes.append(err)
+        ai_cands += [c for c in found if not _usable(c)]
+
+
+def _replace_picture_twin(fetched, twin, c, got):
+    first = fetched[twin][0]
+    tier = "verified" if "verified" in (first.get("tier"), c.get("tier")) else c.get("tier")
+    fetched[twin] = ({**c, "tier": tier, "reason": first.get("reason") if first.get("tier") == "verified" else c.get("reason")}, got)
