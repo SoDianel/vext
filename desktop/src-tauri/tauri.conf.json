@@ -58,6 +58,8 @@
     "resources": {
       "redist/": "redist/",
       "host32/": "host32/",
+      "vextmidi/": "vextmidi/",
+      "binaries/_internal/": "_internal/",
       "../../LICENSE": "LICENSE",
       "../../docs/": "docs/",
       "../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"

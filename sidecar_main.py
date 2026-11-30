@@ -22,6 +22,23 @@ if len(sys.argv) > 2 and sys.argv[1] == "--audio-tool":
 
     sys.exit(_audio_main(sys.argv[2:]))
 
+if len(sys.argv) > 3 and sys.argv[1] == "--fl-controller-locate":
+    from app.fl_launch import diagnostic_locate
+
+    sys.exit(diagnostic_locate(sys.argv[2], sys.argv[3]))
+
+# A load-free diagnostic for the packaged FL controller, without web-server startup.
+if len(sys.argv) > 2 and sys.argv[1] == "--fl-controller-ping":
+    from app.fl_launch import diagnostic_ping
+
+    sys.exit(diagnostic_ping(sys.argv[2]))
+
+# Automatic FL indexing stays off the web server process.
+if len(sys.argv) > 2 and sys.argv[1] == "--fl-index":
+    from app.fl_index import main as _fl_index_main
+
+    sys.exit(_fl_index_main(sys.argv[2:]))
+
 import os
 
 import uvicorn

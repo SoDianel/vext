@@ -33,7 +33,7 @@ class ReleasePipelineTests(unittest.TestCase):
         self.git("-c", "user.name=VEXT test", "-c", "user.email=vext-test@example.invalid",
                  "commit", "--allow-empty", "-qm", "Release fixture")
         self.commit = self.git("rev-parse", "HEAD").strip()
-        self.version = json.loads((self.root / "desktop/package.json").read_text())["version"]
+        self.version = json.loads((self.root / "desktop/package.json").read_text(encoding="utf-8"))["version"]
         self.release = self.root / "release"
         self.portable = self.release / f"VEXT-{self.version}-portable"
         self.portable.mkdir(parents=True)
@@ -42,7 +42,7 @@ class ReleasePipelineTests(unittest.TestCase):
             (self.release / name).write_bytes(b"disposable build fixture\n")
         self.provenance = self.release / "BUILD_PROVENANCE.json"
         self.provenance.write_text(json.dumps(dict(schema_version=1, version=self.version,
-                                                   commit=self.commit, source_dirty=False)))
+                                                   commit=self.commit, source_dirty=False)), encoding="utf-8")
         self.write_checksums()
 
     def git(self, *args):
@@ -51,7 +51,7 @@ class ReleasePipelineTests(unittest.TestCase):
     def write_checksums(self):
         lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.release).as_posix()}"
                  for p in sorted(self.release.rglob("*")) if p.is_file() and p.name != "SHA256SUMS.txt"]
-        (self.release / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n")
+        (self.release / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def package(self):
         return subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
@@ -81,9 +81,9 @@ class ReleasePipelineTests(unittest.TestCase):
         self.assertNotEqual(self.package().returncode, 0)
 
     def test_dirty_source_is_rejected(self):
-        data = json.loads(self.provenance.read_text())
+        data = json.loads(self.provenance.read_text(encoding="utf-8"))
         data["source_dirty"] = True
-        self.provenance.write_text(json.dumps(data))
+        self.provenance.write_text(json.dumps(data), encoding="utf-8")
         result = self.package()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("source was dirty", result.stdout + result.stderr)
@@ -96,9 +96,9 @@ class ReleasePipelineTests(unittest.TestCase):
 
     def test_npm_lock_version_mismatch_is_rejected(self):
         path = self.root / "desktop/package-lock.json"
-        lock = json.loads(path.read_text())
+        lock = json.loads(path.read_text(encoding="utf-8"))
         lock["packages"][""]["version"] = "0.0.0"
-        path.write_text(json.dumps(lock))
+        path.write_text(json.dumps(lock), encoding="utf-8")
         result = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                                  str(self.root / "tools/release/check_version.ps1")],
                                 cwd=self.root, env=self.env, capture_output=True, text=True)
@@ -108,7 +108,7 @@ class ReleasePipelineTests(unittest.TestCase):
     def test_version_bump_updates_all_locks_and_crlf_changelog(self):
         changelog = self.root / "CHANGELOG.md"
         # Supply an independent entry for the next prerelease.
-        text = changelog.read_text().replace("## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n- A test entry.\n", 1)
+        text = changelog.read_text(encoding="utf-8").replace("## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n- A test entry.\n", 1)
         changelog.write_bytes(text.replace("\n", "\r\n").encode())
         command = [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                    str(self.root / "tools/release/bump_version.ps1"), "-Version", "0.9.1-beta.2", "-Date", "2026-10-26"]
@@ -125,7 +125,7 @@ class ReleasePipelineTests(unittest.TestCase):
         # Dating an existing release must not add a duplicate section on Windows.
         result = subprocess.run(command, cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(changelog.read_text().count("## [0.9.1-beta.2]"), 1)
+        self.assertEqual(changelog.read_text(encoding="utf-8").count("## [0.9.1-beta.2]"), 1)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     # Not in the 32-bit Python, and never needed by this host (only the 64-bit one).
-    excludes=['pedalboard', 'av', 'fastapi', 'uvicorn', 'pydantic', 'websockets', 'tkinter'],
+    excludes=['av', 'fastapi', 'uvicorn', 'pydantic', 'websockets', 'tkinter'],
     noarchive=False,
     optimize=0,
 )

@@ -3,14 +3,13 @@ mod bubble;
 mod fl_drag;
 mod fl_focus;
 mod imgsearch;
+mod native_capture;
 mod plugin_frame;
+mod startup;
 
-use std::net::TcpStream;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 use tauri::Manager;
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 
@@ -30,6 +29,34 @@ pub const WEBVIEW_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartSc
     --autoplay-policy=no-user-gesture-required \
     --disable-renderer-backgrounding --disable-background-timer-throttling \
     --disable-backgrounding-occluded-windows";
+
+// The hardening every page of VEXT's own (the bubble, the plugin frame) gets:
+// window.__VEXT__ (the launch config), the shared WebView2 arguments, navigation
+// only to VEXT's own page, and no new windows. The splash and the main window
+// set their own options (startup.rs, run()).
+pub(crate) fn harden_app_page<'a>(
+    builder: tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle>,
+) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle> {
+    builder
+        .initialization_script(config().init_script())
+        .additional_browser_args(WEBVIEW_ARGS)
+        .on_navigation(|url| url.host_str() == Some("tauri.localhost"))
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+}
+
+// Web pages only, for the in-app browsers (browser.rs, imgsearch.rs): not VEXT's
+// own pages (*.localhost; WebView2 serves every custom protocol that way, and
+// Tauri's IPC treats them as local), and not file: or other schemes that would
+// hand off to another app (a mailto: or ms-settings: link).
+pub(crate) fn allowed_web_navigation(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "http" | "https" => !url
+            .host_str()
+            .is_some_and(|h| h.to_ascii_lowercase().ends_with(".localhost")),
+        "about" => true,
+        _ => false,
+    }
+}
 
 // ---------- launch configuration (backend address + API token) ----------
 
@@ -105,14 +132,15 @@ fn backend_data_dir(app: &tauri::App) -> std::path::PathBuf {
         .expect("could not resolve the per-user app data folder")
 }
 
-// PyInstaller's --onefile bootloader on Windows spawns a second, separate
-// process to actually run the app and then exits itself — so the PID Tauri's
-// CommandChild tracks is only the bootloader, not the real backend. Killing
-// the tracked PID alone leaves the real backend orphaned, still bound to
-// port 8000. Confirmed by hand: after closing the app, a `vext-
+// The backend used to be a PyInstaller --onefile EXE, whose bootloader spawns a second,
+// separate process to actually run the app — so the PID Tauri's CommandChild tracks was only
+// the bootloader, not the real backend. Killing the tracked PID alone left the real backend
+// orphaned, still bound to port 8000. Confirmed by hand: after closing the app, a `vext-
 // backend.exe` process was still running and still LISTENING on 8000 — which
 // is also why "run as Administrator" appeared to do nothing: the frontend
 // was just talking to that stale non-elevated leftover the whole time.
+// The backend now runs from an unpacked folder (one process), but a leftover from an older
+// build or a crash is still cleared the same way.
 // Tauri's sidecar resolution always copies/invokes the binary under its
 // plain (un-suffixed) name at runtime — confirmed empirically in both dev
 // and release builds, the running image is always "vext-
@@ -190,33 +218,6 @@ fn spawn_backend(app: &tauri::App) {
     });
 }
 
-// Blocks (this runs in `setup`, before the event loop starts, so blocking is
-// exactly what we want here) until something is listening on the backend's
-// port, or `timeout` elapses. A plain TCP connect is enough: uvicorn doesn't
-// open the socket until its own startup has finished, so "accepts a
-// connection" is a reliable proxy for "ready to serve /api/*" without pulling
-// in an HTTP client crate just for this one check.
-//
-// This is the actual fix for the "app opens, backend isn't up yet, every
-// panel fails with a raw 'Failed to fetch'" complaint: instead of racing the
-// webview's first page load against the sidecar's cold start (PyInstaller
-// --onefile extracts itself on every launch, so this can take a few real
-// seconds), the main window is never built at all until the backend answers
-// — see the call site in `setup()` below.
-fn wait_for_backend_ready(port: u16, timeout: Duration) -> bool {
-    let addr = format!("127.0.0.1:{port}");
-    let deadline = Instant::now() + timeout;
-    loop {
-        if TcpStream::connect(&addr).is_ok() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn stop_backend(app: &tauri::AppHandle) {
     if dev_backend() {
         return; // not ours: started by hand
@@ -292,7 +293,7 @@ fn use_unregistered_webview2() {
     }
     const CLIENT: &str = r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
     let registered = [
-        format!(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}}"),
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}".to_string(),
         format!(r"HKCU\{CLIENT}"),
     ]
     .iter()
@@ -329,7 +330,7 @@ fn use_unregistered_webview2() {
                 .split('.')
                 .map(|n| n.parse().unwrap_or(0))
                 .collect();
-            if best.as_ref().map_or(true, |(v, _)| version > *v) {
+            if best.as_ref().is_none_or(|(v, _)| version > *v) {
                 best = Some((version, dir));
             }
         }
@@ -350,7 +351,12 @@ pub fn run() {
     // VEXT_BACKEND_PORT) run beside an installed VEXT, so they skip it.
     if !dev_backend() && std::env::var_os("VEXT_BACKEND_PORT").is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let _ = bubble::restore_main(app);
+            if startup::finished(app) {
+                let _ = bubble::restore_main(app);
+            } else if let Some(splash) = app.get_webview_window("splash") {
+                let _ = splash.show();
+                let _ = splash.set_focus();
+            }
         }));
     }
     builder
@@ -361,6 +367,7 @@ pub fn run() {
         .manage(imgsearch::ImgSearch::default())
         .manage(plugin_frame::Frames::default())
         .manage(bubble::Bubble::default())
+        .manage(startup::Startup::default())
         .setup(|app| {
             // Development: VEXT_DEV_BACKEND=1 means a backend is already
             // running (python -m uvicorn app.web:app --port <VEXT_BACKEND_PORT>,
@@ -368,30 +375,12 @@ pub fn run() {
             if !dev_backend() {
                 spawn_backend(app);
             }
+            startup::create(app.handle())?;
+            // Native capture of the in-app browser's audio (idle until the browser exists and a plugin routes it).
+            native_capture::init(app.handle().clone());
 
-            // Gate the window on the backend actually answering, instead of
-            // building it immediately and letting the webview race the
-            // sidecar's cold start — previously the window appeared right
-            // away and every panel's first load could hit a raw "Failed to
-            // fetch" if the backend (or, in VEXT_DEV_BACKEND dev mode, the
-            // hand-started uvicorn) wasn't listening yet. No window at all
-            // beats one that's already showing errors.
-            if !wait_for_backend_ready(config().port, Duration::from_secs(25)) {
-                if !dev_backend() {
-                    stop_backend(app.handle());
-                }
-                app.dialog()
-                    .message(
-                        "VEXT's backend did not start within 25 seconds.\n\n\
-                         This can happen if antivirus/firewall software is blocking \
-                         vext-backend.exe, or if the port it needs (127.0.0.1:8000 by \
-                         default) is already in use by something else.",
-                    )
-                    .title("VEXT — backend failed to start")
-                    .kind(MessageDialogKind::Error)
-                    .blocking_show();
-                std::process::exit(1);
-            }
+            // WebView creation and backend imports run in parallel. The local
+            // page paints immediately and gates API calls on /api/ready.
 
             // The main window is declared in tauri.conf.json with
             // "create": false and built here, so it can get the
@@ -407,11 +396,20 @@ pub fn run() {
             let main = tauri::WebviewWindowBuilder::from_config(app.handle(), &main_config)?
                 .initialization_script(config().init_script())
                 .additional_browser_args(WEBVIEW_ARGS)
+                .background_color(tauri::window::Color(15, 19, 20, 255))
+                .visible(false)
                 .build()?;
             plugin_frame::remember_main(&main);
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "splash" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    stop_backend(window.app_handle());
+                    window.app_handle().exit(0);
+                }
+            }
             plugin_frame::on_window_event(window, event);
             // Before stop_backend below: the bubble windows keep the app from exiting.
             bubble::on_window_event(window, event);
@@ -422,7 +420,13 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            startup::startup_complete,
+            startup::startup_presented,
+            startup::startup_failed,
+            startup::startup_restart,
+            startup::startup_quit,
             bubble::bubble_enter,
+            bubble::bubble_prepare,
             bubble::bubble_restore,
             bubble::bubble_expand,
             bubble::bubble_cursor,
@@ -443,6 +447,7 @@ pub fn run() {
             plugin_frame::plugin_frame_info,
             plugin_frame::plugin_frame_bypass,
             plugin_frame::plugin_frame_scroll,
+            plugin_frame::plugin_frame_minimized,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

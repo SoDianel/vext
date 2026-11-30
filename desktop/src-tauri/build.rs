@@ -10,7 +10,13 @@ fn main() {
     // origin could call every command.
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
+            "startup_complete",
+            "startup_presented",
+            "startup_failed",
+            "startup_restart",
+            "startup_quit",
             "bubble_enter",
+            "bubble_prepare",
             "bubble_restore",
             "bubble_expand",
             "bubble_cursor",
@@ -31,6 +37,7 @@ fn main() {
             "plugin_frame_info",
             "plugin_frame_bypass",
             "plugin_frame_scroll",
+            "plugin_frame_minimized",
         ]),
     ))
     .expect("failed to run the Tauri build script");

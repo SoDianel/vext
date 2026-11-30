@@ -14,10 +14,10 @@
 # PyInstaller's dependency walk picked up a stray old MSVCP140.dll
 # (14.16.27033.0, a 2019 VS2017 build) from somewhere on this machine's build
 # PATH — several Python installs and other tools share this PATH, any one of
-# which may vendor its own copy — and bundles it into the onefile EXE, where
+# which may vendor its own copy — and bundles it next to the EXE, where
 # it *shadows* the correct, newer one already in System32 (14.51.x here) for
-# every process launched from that EXE. Pedalboard's native plugin-hosting
-# code apparently isn't ABI-compatible with that specific old copy. Stripping
+# every process launched from that EXE. Native plugin-hosting code in the
+# process is not necessarily ABI-compatible with that specific old copy. Stripping
 # it (and its usual siblings) from the bundle makes Windows fall through to
 # the already-installed system redistributable instead — the normal way a
 # Windows app is supposed to get its C++ runtime anyway, rather than carrying
@@ -30,8 +30,8 @@
 from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('app/static', 'app/static'), ('app/hosting/fl-native-compat.json', 'app/hosting')]
-binaries = [('build/fl-native/vext-fl-native.dll', 'fl-native')]
+datas = [('app/static', 'app/static')]
+binaries = []
 hiddenimports = []
 hiddenimports += collect_submodules('app.hosting')
 tmp_ret = collect_all('fastapi')
@@ -39,8 +39,6 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('uvicorn')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('pydantic')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('pedalboard')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('sounddevice')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
@@ -77,19 +75,21 @@ a.binaries = [b for b in a.binaries if b[0].lower() not in _CRT_DLLS]
 
 pyz = PYZ(a.pure)
 
+# One folder, not one file (changed 2026-11-09): a one-file EXE unpacked its 72 MB into a temp
+# folder on every start, which took about 2.5 s of the backend's 3.9 s start, and again for every
+# plugin host worker (the same EXE, see app/plugin_host.py). Unpacked, the backend answers in
+# about 1.5 s. dist\vext-backend\ holds vext-backend.exe and _internal\; the desktop shell
+# ships the EXE as its sidecar and _internal\ as a resource beside it (tauri.conf.json).
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='vext-backend',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
+    upx=False,
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -97,3 +97,4 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
 )
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='vext-backend')
