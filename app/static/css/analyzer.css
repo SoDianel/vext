@@ -123,6 +123,23 @@
 :root[data-theme="dark"] .an .segmented button[aria-pressed="false"] { color: var(--fg-2); }
 :root[data-theme="dark"] .an .segmented button[aria-pressed="false"]:hover { color: var(--fg); }
 
+.an-colorrows { display: flex; flex-direction: column; gap: 4px; }
+.an-colorrow { display: flex; align-items: center; gap: 8px; }
+.an-color-sub { flex: none; width: 40px; color: var(--fg-3); font-size: 11px; }
+.an-swatchseg { gap: 5px; padding: 2px; }
+.an-swatchseg button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--sw) !important;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.22) !important;
+}
+.an-swatchseg button[aria-pressed="true"] {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
 .an button.an-btn {
   display: inline-flex;
   flex: none;
@@ -184,9 +201,9 @@
 }
 .an-sep, .an-unit { color: var(--fg-3); font-size: 11px; }
 
-/* Capture: a button with a small menu. */
+/* Capture, Colors, Help: a button with a small popup. */
 .an-cap { position: relative; flex: none; }
-.an-capmenu {
+.an-capmenu, .an-colormenu, .an-helpmenu {
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
@@ -199,7 +216,7 @@
   background: var(--bg-popover);
   box-shadow: var(--shadow-2), 0 0 0 0.5px var(--separator-strong);
 }
-.an-capmenu[hidden] { display: none; }
+.an-capmenu[hidden], .an-colormenu[hidden], .an-helpmenu[hidden] { display: none; }
 .an-capmenu button {
   justify-content: flex-start;
   height: auto;
@@ -215,6 +232,21 @@
 .an-capmenu button:hover:not(:disabled),
 .an-capmenu button:focus-visible { background: var(--bg-hover); }
 .an-capmenu button:disabled { color: var(--fg-3); }
+
+.an button.an-helpbtn { width: 26px; padding: 0; justify-content: center; }
+.an-colormenu { min-width: 170px; gap: 6px; padding: 10px; }
+.an-helpmenu { min-width: 300px; gap: 2px; padding: 8px; }
+.an-helprow {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 10px;
+  padding: 4px 2px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--separator);
+}
+.an-helprow:last-child { border-bottom: none; }
+.an-helprow b { color: var(--fg); font-weight: 600; }
+.an-helprow span { color: var(--fg-2); }
 
 /* ---------- the source line ---------- */
 
@@ -395,6 +427,9 @@
 
 .an-pane {
   position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 21px;
+  grid-template-rows: minmax(0, 1fr) 21px;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -404,6 +439,14 @@
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+}
+.an-plot {
+  position: relative;
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 .an-pane[data-view="spectrum"],
 .an-pane[data-view="spectrogram"] { cursor: crosshair; }
@@ -423,18 +466,44 @@
   column-rule-color: var(--fg-3);
 }
 
-/* The signal's name and the Frozen badge, top right. */
+/* Per-pane zoom (every view) and Settings (Spectrum only, for now) icon buttons, top right. */
+.an-pane-tools {
+  position: absolute;
+  z-index: 4;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 3px;
+}
+.an-pane-icon-btn {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--bg-content) 72%, transparent);
+  color: var(--fg-2);
+  box-shadow: 0 0 0 0.5px var(--separator);
+}
+.an-pane-icon-btn:hover { background: var(--bg-control); color: var(--fg); }
+.an-pane-icon-btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); }
+
+/* The signal's name and the Frozen badge, top right; pushed down a row when the pane also has
+   the zoom/settings icons above it. */
 .an-side {
   position: absolute;
   top: 6px;
-  right: 8px;
+  right: 6px;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 3px;
-  max-width: calc(100% - 16px);
+  max-width: calc(100% - 12px);
   pointer-events: none;
 }
+.an-pane.has-tools .an-side { top: 34px; }
 .an-title,
 .an-badge {
   padding: 1px 7px;
@@ -560,8 +629,6 @@
 /* Probes: only here so the script can read the theme's colours (they have no size). */
 .an-probes { position: absolute; width: 0; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; }
 .an-probes i { display: block; }
-.an-probe-before { color: var(--fg-2); }
-.an-probe-after { color: var(--accent-text); }
 .an-probe-bg { color: var(--bg-content); }
 .an-probe-danger { color: var(--danger); }
 .an-probe-ok { color: var(--ok); }
@@ -577,3 +644,71 @@
   .an-main { min-height: 280px; }
   .an-mtitle { padding: 0 4px 3px; }
 }
+.an-wave-controls { position:absolute; z-index:2; top:6px; left:6px; display:flex; gap:4px; flex-wrap:wrap; max-width:calc(100% - 12px); align-items:center; }
+.an-wave-controls select,.an-wave-controls input { font-size:11px; max-width:110px; }
+.an-wave-controls input[type="number"] { width:55px; }
+.an-wave-controls label { background:var(--bg-control); font-size:11px; padding:2px 6px; border-radius:6px; }
+.an-wave-controls .an-wave-scroll { display:flex; align-items:center; gap:4px; cursor:pointer; padding:2px 0; }
+.an-wave-controls .an-wave-scroll input[type="checkbox"] { width:auto; margin:0; cursor:pointer; }
+.an-wave-controls select:disabled, .an-wave-controls input:disabled { opacity:0.4; cursor:not-allowed; }
+
+/* The paged window's backward timeline: a scrubber plus a Live button, bottom of the pane. */
+.an-wave-timeline {
+  position:absolute; z-index:2; left:6px; right:6px; bottom:6px;
+  display:flex; align-items:center; gap:8px;
+  background:var(--bg-control); border-radius:6px; padding:3px 8px;
+}
+.an-wave-scrub { flex:1; min-width:0; margin:0; accent-color:var(--accent); }
+.an-wave-live {
+  flex:none; height:22px; padding:0 10px; border:none; border-radius:5px;
+  background:var(--accent); color:var(--accent-fg); font-size:11px; font-weight:600;
+}
+.an-wave-live.is-current, .an-wave-live:disabled {
+  background:transparent; color:var(--fg-3); box-shadow:inset 0 0 0 1px var(--separator);
+}
+/* The Waveform's own Live button: it has no page-stepper beside it (the crystal scrollbar below
+   it does that job), just this to jump back once scrolled away from the live edge. */
+.an-wave-live-solo { position:absolute; z-index:5; right:6px; bottom:6px; }
+.an-wave-live-solo[hidden] { display:none; }
+
+.an-wave-controls[hidden] { display:none; }
+.an-wave-controls { box-sizing:border-box; top:35px; left:auto; right:6px; max-width:calc(100% - 12px); padding:8px; background:var(--bg-control); border:1px solid var(--separator); border-radius:6px; z-index:5; display:flex; flex-direction:column; flex-wrap:nowrap; align-items:stretch; gap:6px; min-width:196px; max-height:calc(100% - 42px); overflow:auto; }
+.an-wave-controls .an-wave-field { display:grid; grid-template-columns:64px minmax(0,1fr); align-items:center; gap:8px; padding:0; color:var(--fg-3); }
+.an-wave-controls .an-wave-field select, .an-wave-controls .an-wave-field input { width:100%; max-width:none; box-sizing:border-box; }
+
+.an-zoom-box[hidden] { display:none; }
+.an-zoom-box { position:absolute; z-index:3; pointer-events:none; border:1px solid var(--accent); background:#4c8dff22; }
+
+/* The "crystal" position-and-zoom scrollbars occupy their own bottom row and right column. Drag the
+   thumb's body to pan, either of its edges to resize just that side, or the bare track to zoom
+   (grow or shrink the thumb the same amount on both sides at once). */
+.an-cbar { position:relative; z-index:5; touch-action:none; min-width:0; min-height:0; cursor:default; }
+.an-cbar-x { grid-column:1; grid-row:2; margin:4px 0 4px 4px; }
+.an-cbar-y { grid-column:2; grid-row:1; margin:4px 4px 0 4px; }
+.an-cbar-track {
+  position:relative;
+  width:100%; height:100%;
+  border-radius:7px;
+  background:color-mix(in srgb, var(--bg-content) 38%, transparent);
+  backdrop-filter:blur(5px);
+  -webkit-backdrop-filter:blur(5px);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--fg) 14%, transparent), inset 0 1px 2px rgba(0, 0, 0, 0.15);
+  cursor:pointer;
+}
+.an-cbar-thumb {
+  position:absolute;
+  border-radius:6px;
+  background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 55%, white 18%), color-mix(in srgb, var(--accent) 78%, transparent));
+  box-shadow:0 0 0 1px color-mix(in srgb, var(--accent) 65%, transparent), 0 1px 3px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  cursor:grab;
+}
+.an-cbar-thumb:active { cursor:grabbing; }
+.an-cbar-x .an-cbar-thumb { top:1px; bottom:1px; min-width:14px; }
+.an-cbar-y .an-cbar-thumb { left:1px; right:1px; min-height:14px; }
+.an-cbar-grip { position:absolute; }
+.an-cbar-x .an-cbar-grip { top:0; bottom:0; width:8px; cursor:ew-resize; }
+.an-cbar-x .an-cbar-grip-a { left:-4px; }
+.an-cbar-x .an-cbar-grip-b { right:-4px; }
+.an-cbar-y .an-cbar-grip { left:0; right:0; height:8px; cursor:ns-resize; }
+.an-cbar-y .an-cbar-grip-a { top:-4px; }
+.an-cbar-y .an-cbar-grip-b { bottom:-4px; }

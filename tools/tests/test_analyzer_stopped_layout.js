@@ -1,0 +1,18 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const code = fs.readFileSync('app/static/js/analyzer.js', 'utf8');
+const a = code.indexOf('  function onBusStatus(s)'), b = code.indexOf('  function onFrames(f)', a);
+assert(a >= 0 && b > a);
+const flags = [];
+const context = vm.createContext({ everFed:true, manualFreeze:false, applyFlags: f => flags.push(f), renderSource() {} });
+vm.runInContext(code.slice(a, b), context);
+context.onBusStatus({ playing:false, has_before:false, has_after:false, patcher:false });
+assert.equal(flags.length, 0, 'stopped metadata cannot collapse captured split panes');
+context.manualFreeze = true;
+context.onBusStatus({ playing:true, has_before:false, patcher:false });
+assert.equal(flags.length, 0, 'manual freeze preserves captured layout');
+context.manualFreeze = false;
+context.onBusStatus({ playing:true, has_before:true, has_after:true, patcher:true });
+assert.equal(flags[0], 13, 'live stream can update both tap flags');
+console.log('PASS: stopped and frozen analyzer preserves captured signal layout');

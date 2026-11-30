@@ -13,7 +13,7 @@
 // .get(name) -> the entry (or undefined), .list() -> every entry, {name, ...definition}, in the
 // order they registered. See js/analyzer.js for what create() is given and has to return.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || V.AnalyzerDSP) return;
 
   const FLOOR_DB = 1e-20;                 // added to the power before the log
@@ -51,25 +51,41 @@
     block: 2048,
     avgTime: 0.3,            // seconds
     window: 'hann',          // 'dome' | 'blackman' | 'hann'
+    colorBefore: '#4C8DFF', colorAfter: '#FF5C5C', spectrogramPalette: 'theme',
+    spectrogramDetail: 'standard',   // 'standard' | 'high' | 'ultra': how many real pixels it keeps to zoom into
   };
   // Freq Hi starts at 2 Hz: the axis starts at max(freqLo, 1) and a log axis needs hi > lo.
   const LIMITS = { freqLo: [0, 30000], freqHi: [2, 30000], rangeLo: [-120, 20], rangeHi: [-120, 20] };
-  const BLOCKS = [512, 1024, 2048, 4096, 8192];
+  const BLOCKS = [512, 1024, 2048, 4096, 8192, 16384, 32768];
   const WINDOWS = [['hann', 'Hann'], ['blackman', 'Blackman'], ['dome', 'Dome']];
   const FPS = [10, 15, 20, 30, 60];
   const AVG_TIMES = [0.05, 0.1, 0.2, 0.3, 0.5, 1, 2, 5];
-  const HISTORIES = [5, 10, 20, 30];
-  const VIEWS = ['spectrum', 'spectrogram', 'correlation', 'imager'];
+  const HISTORIES = [1, 2, 5, 10, 20, 30];
+  const VIEWS = ['spectrum', 'spectrogram', 'correlation', 'imager', 'waveform'];
   const SIGNALS = ['before', 'after', 'both'];
   const LAYOUTS = ['overlay', 'split'];
   const METERS = ['rms', 'peak'];
+  // Up to 5 preset line colors a person can assign to Before / After for better contrast.
+  const PALETTE = ['#4C8DFF', '#FF5C5C', '#2BC48A', '#F5A623', '#9B5DE5'];
   const AVG_RANGE = [0.01, 10];           // any value in between is taken; the menu offers AVG_TIMES
 
   const num = (v, fallback) => {
-    const n = typeof v === 'string' && v.trim() === '' ? NaN : Number(v);
+    const n = typeof v === 'string' && v.trim() === '' ? Number.NaN : Number(v);
     return Number.isFinite(n) ? n : fallback;
   };
-  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const clamp = (v, lo, hi) => {
+    let clampedValue;
+
+    if (v < lo) {
+      clampedValue = lo;
+    } else if (v > hi) {
+      clampedValue = hi;
+    } else {
+      clampedValue = v;
+    }
+
+    return clampedValue;
+  };
   const pick = (v, list, fallback) => (list.includes(v) ? v : fallback);
 
   // Two ends of a range, `gap` apart at least: the end the user just edited gives way to the other.
@@ -90,9 +106,9 @@
   // the known choices, replaced by the current / default one. Unknown keys are dropped.
   function normalize(partial, current) {
     const sane = (src, base, edited) => {
-      const fps = num(src.fps, NaN);
-      const block = num(src.block, NaN);
-      const history = num(src.history, NaN);
+      const fps = num(src.fps, Number.NaN);
+      const block = num(src.block, Number.NaN);
+      const history = num(src.history, Number.NaN);
       const [freqLo, freqHi] = fitPair(num(src.freqLo, base.freqLo), num(src.freqHi, base.freqHi),
         LIMITS.freqLo, LIMITS.freqHi, 1, edited.has('freqLo'), edited.has('freqHi'));
       const [rangeLo, rangeHi] = fitPair(num(src.rangeLo, base.rangeLo), num(src.rangeHi, base.rangeHi),
@@ -108,9 +124,13 @@
         block: BLOCKS.includes(block) ? block : base.block,
         avgTime: clamp(num(src.avgTime, base.avgTime), AVG_RANGE[0], AVG_RANGE[1]),
         window: pick(src.window, WINDOWS.map((w) => w[0]), base.window),
+        spectrogramPalette: pick(src.spectrogramPalette, ['theme', 'fire', 'ice', 'gray'], base.spectrogramPalette),
+        spectrogramDetail: pick(src.spectrogramDetail, ['standard', 'high', 'ultra'], base.spectrogramDetail),
+        colorBefore: pick(src.colorBefore, PALETTE, base.colorBefore),
+        colorAfter: pick(src.colorAfter, PALETTE, base.colorAfter),
       };
     };
-    const base = sane({ ...DEFAULTS, ...(current || {}) }, DEFAULTS, new Set());
+    const base = sane({ ...DEFAULTS, ...current }, DEFAULTS, new Set());
     const given = Object.keys(partial || {}).filter((k) => partial[k] !== undefined);
     const merged = { ...base };
     for (const k of given) merged[k] = partial[k];
@@ -187,9 +207,17 @@
     let sum = 0;
     for (let i = 0; i < n; i++) {
       const x = (2 * Math.PI * i) / d;
-      w[i] = kind === 'hann' ? 0.5 - 0.5 * Math.cos(x)
-        : kind === 'blackman' ? 0.42 - 0.5 * Math.cos(x) + 0.08 * Math.cos(2 * x)
-          : Math.sin(Math.PI * i / d);
+      let windowCoefficient;
+
+      if (kind === 'hann') {
+        windowCoefficient = 0.5 - 0.5 * Math.cos(x);
+      } else if (kind === 'blackman') {
+        windowCoefficient = 0.42 - 0.5 * Math.cos(x) + 0.08 * Math.cos(2 * x);
+      } else {
+        windowCoefficient = Math.sin(Math.PI * i / d);
+      }
+
+      w[i] = windowCoefficient;
       sum += w[i];
     }
     w.sum = sum;
@@ -213,8 +241,7 @@
     for (let k = 0; k <= half; k++) out[k] = 0;
     const c2 = 4 / (w.sum * w.sum);
     const c1 = 1 / (w.sum * w.sum);
-    for (let c = 0; c < chans.length; c++) {
-      const x = chans[c];
+    for (const x of chans) {
       for (let i = 0; i < n; i++) { re[i] = x[i] * w[i]; im[i] = 0; }
       fft(re, im, n);
       out[0] += (re[0] * re[0] + im[0] * im[0]) * c1;
@@ -229,7 +256,7 @@
   function powerDb(chans, n, kind, out) {
     const half = n >> 1;
     out = out || new Float64Array(half + 1);
-    if (!chans.length) { for (let k = 0; k <= half; k++) out[k] = 10 * Math.log10(FLOOR_DB); return out; }
+    if (!chans.length) { for (let k = 0; k <= half; k++) { out[k] = 10 * Math.log10(FLOOR_DB); } return out; }
     const p = work('pw', half + 1);
     power(chans, n, kind, p);
     for (let k = 0; k <= half; k++) out[k] = 10 * Math.log10(p[k] + FLOOR_DB);
@@ -240,9 +267,8 @@
   function rms(chans) {
     let sum = 0;
     let count = 0;
-    for (let c = 0; c < chans.length; c++) {
-      const x = chans[c];
-      for (let i = 0; i < x.length; i++) sum += x[i] * x[i];
+    for (const x of chans) {
+      for (const sample of x) sum += sample * sample;
       count += x.length;
     }
     return 10 * Math.log10((count ? sum / count : 0) + FLOOR_DB);
@@ -253,52 +279,64 @@
   // one complex transform. The padding treats the block as periodic, so a jump between its two
   // ends rings; the inter-sample maximum is therefore taken away from the ends (the outer 1/16
   // on each side) and the sample peak of the whole block is added to it.
+  function truePeakSamples(chans) {
+    let peak = 0;
+    for (const x of chans) {
+      for (const sample of x) { const a = sample < 0 ? -sample : sample; if (a > peak) peak = a; }
+    }
+    return peak;
+  }
+
+  function truePeakSpectrum(re, im, bre, bim, n, m) {
+    const half = n >> 1;
+    for (let k = 0; k <= half; k++) {
+      const j = (n - k) & (n - 1);
+      const ar = (re[k] + re[j]) / 2;
+      const ai = (im[k] - im[j]) / 2;
+      const br = (im[k] + im[j]) / 2;
+      const bi = -(re[k] - re[j]) / 2;
+      if (k === 0) { bre[0] = ar - bi; bim[0] = ai + br; continue; }
+      if (k === half) {   // the Nyquist bin is shared between +f and -f
+        bre[half] = (ar - bi) / 2; bim[half] = (ai + br) / 2;
+        bre[m - half] = (ar + bi) / 2; bim[m - half] = (br - ai) / 2;
+        continue;
+      }
+      bre[k] = ar - bi; bim[k] = ai + br;
+      bre[m - k] = ar + bi; bim[m - k] = br - ai;
+    }
+  }
+
+  function truePeakPair(a, b, n) {
+    let peak = 0;
+    const m = n * 4;
+    const re = work('re', n);
+    const im = work('im', n);
+    const bre = work('bre', m);
+    const bim = work('bim', m);
+    const from = m >> 4;
+    const to = m - from;
+    for (let i = 0; i < n; i++) { re[i] = a[i]; im[i] = b ? b[i] : 0; }
+    fft(re, im, n);
+    bre.fill(0);
+    bim.fill(0);
+    // Split the two channels out of the one transform, place them in the long spectrum.
+    truePeakSpectrum(re, im, bre, bim, n, m);
+    fft(bim, bre, m);   // inverse, unscaled: bre / bim are now the two upsampled channels
+    for (let i = from; i < to; i++) {
+      const x = (bre[i] < 0 ? -bre[i] : bre[i]) / n;
+      const y = (bim[i] < 0 ? -bim[i] : bim[i]) / n;
+      if (x > peak) peak = x;
+      if (y > peak) peak = y;
+    }
+    return peak;
+  }
+
   function truePeak(chans) {
     const n = chans.length ? chans[0].length : 0;
-    let peak = 0;
-    for (let c = 0; c < chans.length; c++) {
-      const x = chans[c];
-      for (let i = 0; i < x.length; i++) { const a = x[i] < 0 ? -x[i] : x[i]; if (a > peak) peak = a; }
-    }
+    let peak = truePeakSamples(chans);
     if (n >= 16 && (n & (n - 1)) === 0) {
-      const m = n * 4;
-      const half = n >> 1;
-      const re = work('re', n);
-      const im = work('im', n);
-      const bre = work('bre', m);
-      const bim = work('bim', m);
-      const from = m >> 4;
-      const to = m - from;
       for (let c = 0; c < chans.length; c += 2) {
-        const a = chans[c];
-        const b = chans[c + 1] || null;
-        for (let i = 0; i < n; i++) { re[i] = a[i]; im[i] = b ? b[i] : 0; }
-        fft(re, im, n);
-        bre.fill(0);
-        bim.fill(0);
-        // Split the two channels out of the one transform, place them in the long spectrum.
-        for (let k = 0; k <= half; k++) {
-          const j = (n - k) & (n - 1);
-          const ar = (re[k] + re[j]) / 2;
-          const ai = (im[k] - im[j]) / 2;
-          const br = (im[k] + im[j]) / 2;
-          const bi = -(re[k] - re[j]) / 2;
-          if (k === 0) { bre[0] = ar - bi; bim[0] = ai + br; continue; }
-          if (k === half) {   // the Nyquist bin is shared between +f and -f
-            bre[half] = (ar - bi) / 2; bim[half] = (ai + br) / 2;
-            bre[m - half] = (ar + bi) / 2; bim[m - half] = (br - ai) / 2;
-            continue;
-          }
-          bre[k] = ar - bi; bim[k] = ai + br;
-          bre[m - k] = ar + bi; bim[m - k] = br - ai;
-        }
-        fft(bim, bre, m);   // inverse, unscaled: bre / bim are now the two upsampled channels
-        for (let i = from; i < to; i++) {
-          const x = (bre[i] < 0 ? -bre[i] : bre[i]) / n;
-          const y = (bim[i] < 0 ? -bim[i] : bim[i]) / n;
-          if (x > peak) peak = x;
-          if (y > peak) peak = y;
-        }
+        peak = Math.max(peak, truePeakPair(chans[c], chans[c + 1] || null, n));
       }
     }
     return 20 * Math.log10(peak + 1e-10);
@@ -392,7 +430,7 @@
     const { k0, k1, frac, bins, W } = map;
     for (let x = 0; x < W; x++) {
       const b = k1[x];
-      if (b === -1) { out[x] = NaN; continue; }
+      if (b === -1) { out[x] = Number.NaN; continue; }
       const a = k0[x];
       if (b === -2) {
         const v0 = src[a];
@@ -418,7 +456,7 @@
   const fmtInt = (v) => (v < 0 ? `${MINUS}${-v}` : String(v));
   function fmtHz(f) {
     if (f < 100) return `${f.toFixed(1)} Hz`;
-    return `${String(Math.round(f)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ')} Hz`;
+    return `${String(Math.round(f)).replaceAll(/\B(?=(\d{3})+(?!\d))/g, ' ')} Hz`;
   }
   const fmtHzShort = (f) => (f >= 1000 && f % 100 === 0 ? `${f / 1000} kHz` : `${f} Hz`);
   const tickLabel = (f) => (f >= 1000 ? `${f / 1000}k` : String(f));
@@ -430,7 +468,17 @@
     const r = Math.round(m);
     if (r < 0) return '';
     const cents = Math.round((m - r) * 100);
-    const c = cents === 0 ? '0' : cents < 0 ? `${MINUS}${-cents}` : `+${cents}`;
+    let centsText;
+
+    if (cents === 0) {
+      centsText = '0';
+    } else if (cents < 0) {
+      centsText = `${MINUS}${-cents}`;
+    } else {
+      centsText = `+${cents}`;
+    }
+
+    const c = centsText;
     return `${NOTES[r % 12]}${Math.floor(r / 12) - 1} ${c} ct`;
   }
 
@@ -467,7 +515,15 @@
   }
   function rgbaOf(str) {
     const m = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/.exec(str || '');
-    return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : [136, 136, 136, 1];
+    let colorChannels;
+
+    if (m) {
+      colorChannels = [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
+    } else {
+      colorChannels = [136, 136, 136, 1];
+    }
+
+    return colorChannels;
   }
   const rgba = (c, k) => `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${(c[3] * k).toFixed(3)})`;
 
@@ -536,7 +592,7 @@
     fft, windowOf, power, powerDb, rms, truePeak, truePeakStream, buildMap, applyMap,
     noteOf, fmtDb, fmtInt, fmtHz, fmtHzShort, freqTicks,
     colorOf, rgbaOf, rgba, buildLut, createRing,
-    DEFAULTS, LIMITS, BLOCKS, WINDOWS, FPS, AVG_TIMES, HISTORIES, VIEWS, SIGNALS, LAYOUTS, METERS, normalize,
+    DEFAULTS, LIMITS, BLOCKS, WINDOWS, FPS, AVG_TIMES, HISTORIES, VIEWS, SIGNALS, LAYOUTS, METERS, PALETTE, normalize,
     FLOOR_DB, MINUS,
   };
 })();

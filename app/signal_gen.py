@@ -1,7 +1,6 @@
-"""The Playground's Signal tab: test signals made from a patch (one oscillator with unison
-and pan, noise, impulses, a master level), rendered to a 32-bit float WAV that the Audio tab
-plays like any file. Plugins, Record, Capture and the Analyzer work on it unchanged (AGENTS.md
-"Playground: Browser | Signal | Audio").
+"""Explicit WAV export for Playground Signal. Continuous playback is implemented
+in signal_stream.py and signal_live.py; editing live parameters never calls this
+file renderer. The oscillator mip tables below are shared by both paths.
 
 The oscillator is a band-limited wavetable. Each waveform (sine, triangle, saw, square, pulse)
 is a stack of 11 mip levels: level k keeps harmonics 1..1024 >> k of a 2048-sample cycle. A
@@ -10,7 +9,8 @@ Everything is numpy, vectorized over voices and frames (no per-sample Python loo
 rendered in chunks, so a 60-second file never holds a full-length array per voice. The random
 generator is seeded from the patch's hash: the same patch gives the same bytes.
 
-The endpoints are in app/web.py (POST /api/playground/signal).
+POST /api/playground/signal creates a finite WAV for the Audio tab. Playback and
+control use /api/playground/signal/live without creating an audio file.
 """
 
 import hashlib
@@ -127,7 +127,7 @@ def clean_patch(patch) -> dict:
 
 def patch_key(clean: dict) -> str:
     """SHA-1 of the clean patch as sorted JSON: names the file and seeds the noise."""
-    return hashlib.sha1(json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return hashlib.sha1(json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
 # ---------- oscillator tables ----------

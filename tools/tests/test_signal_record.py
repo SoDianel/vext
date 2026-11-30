@@ -85,6 +85,22 @@ def test_signal_records_the_file_ring_and_ignores_the_browser_ring(rings):
     assert browser_record.status()["source"] is None
 
 
+@pytest.mark.parametrize('direct', [False, True])
+def test_continuous_signal_records_the_heard_output_without_a_source_file(rings, monkeypatch, direct):
+    plugin, browser = rings
+    plugin.start(RATE, analysis_tap.SIGNAL)
+    monkeypatch.setattr(analysis_tap, 'rings', lambda: [(plugin, None if direct else 'Test effect'), (browser, None)])
+    browser_record.start('signal')
+    for _ in range(10):
+        plugin.write(np.full((2, BLOCK), .4, np.float32), np.full((2, BLOCK), .2, np.float32))
+        browser.write(np.full((2, BLOCK), .9, np.float32), np.full((2, BLOCK), .9, np.float32))
+        time.sleep(.01)
+    wait_frames(10 * BLOCK)
+    done = browser_record.stop()
+    assert done['status']['through'] == (None if direct else 'Test effect')
+    np.testing.assert_allclose(recorded(done['path']), .2)
+
+
 def test_browser_source_ignores_the_file_ring(rings):
     plugin, browser = rings
     browser_record.start("browser")
@@ -108,7 +124,7 @@ def test_signal_with_only_the_browser_playing_records_nothing(rings):
     feed([(browser, 0.75)], blocks=5)
     with pytest.raises(browser_record.RecordError) as err:
         browser_record.stop()
-    assert str(err.value) == "Nothing was recorded: play the signal through a plugin"
+    assert str(err.value) == "Nothing was recorded: start the signal"
     assert browser_record.status()["on"] is False
 
 
@@ -170,4 +186,4 @@ def test_route_checks_the_source():
     assert r.status_code == 200 and r.json()["source"] == "signal"
     r = c.post("/api/playground/browser-record", json={"on": False}, headers=headers)
     assert r.status_code == 409
-    assert "play the signal through a plugin" in r.json()["detail"]
+    assert "start the signal" in r.json()["detail"]

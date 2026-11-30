@@ -1,0 +1,25 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const data = new Map();
+const localStorage = { getItem: key => data.get(key) || null, setItem: (key, value) => data.set(key, value) };
+const V = {};
+const sandbox = vm.createContext({ window: { VEXT: V }, VEXT: V, localStorage });
+vm.runInContext(fs.readFileSync('app/static/js/analyzer-dsp.js', 'utf8'), sandbox);
+sandbox.D = sandbox.window.VEXT.AnalyzerDSP;
+Object.assign(sandbox, { KEY: 'pa-analyzer', renderSettings() {}, syncControls() {}, resetMeters() {}, resetTruePeak() {}, renderSource() {}, kick() {}, meterKey: '', theme: null, dirty: false });
+const text = fs.readFileSync('app/static/js/analyzer.js', 'utf8');
+function section(a, b) { const start = text.indexOf(a), end = text.indexOf(b, start); assert(start >= 0 && end > start); return text.slice(start, end); }
+vm.runInContext(section('  let params = (() => {', '\n  let shown = false;'), sandbox);
+vm.runInContext(section('  function setParam(partial)', '\n  // ---------- panes'), sandbox);
+const get = key => vm.runInContext(`params.${key}`, sandbox);
+sandbox.setParam({ block: 8192, freqLo: 100, freqHi: 10000 });
+sandbox.setParam({ view: 'spectrogram' });
+assert.equal(get('freqLo'), 0); assert.equal(get('freqHi'), 30000);
+sandbox.setParam({ block: 1024, freqLo: 300, freqHi: 8000 });
+sandbox.setParam({ view: 'spectrum' });
+assert.equal(get('block'), 8192); assert.equal(get('freqLo'), 100); assert.equal(get('freqHi'), 10000);
+sandbox.setParam({ view: 'spectrogram' });
+assert.equal(get('block'), 1024); assert.equal(get('freqLo'), 300); assert.equal(get('freqHi'), 8000);
+assert.ok(data.has('pa-analyzer-view-settings'));
+console.log('PASS: Spectrum and Spectrogram retain independent settings');

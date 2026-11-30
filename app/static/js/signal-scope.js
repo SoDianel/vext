@@ -5,23 +5,25 @@
 // so a steady tone stands still. X-Y draws one channel against the other (a Lissajous curve; in Live,
 // the Before's mid against the After's mid).
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || V.SignalScope) return;
 
-  const KEY = 'pa-pg-scope';       // the saved choices: sessionStorage (they last as long as the window)
-  const SPANS = [1, 2, 5, 10, 20, 50, 100];   // ms across the picture
-  const RING = 16384;              // frames kept for Live (about 340 ms at 48 kHz)
-  const MAX_VIEW = RING - 2;       // the most frames one picture can show
-  const FRAME_MS = 1000 / 30;      // Live redraws about 30 times a second
+  const KEY = 'pa-pg-scope';
+  const SPANS = [1, 2, 5, 10, 20, 50, 100];
+  const RING = 16384;
+  const MAX_VIEW = RING - 2;
+  const FRAME_MS = 1000 / 30;
   const DEFAULT_RATE = 48000;
-  const PAD = { l: 36, r: 10, t: 10, b: 20 };   // room for the amplitude labels and the time line
+  const PAD = { l: 36, r: 10, t: 10, b: 20 };
+  function plotRect(W, H) {
+    return { x: PAD.l, y: PAD.t, w: Math.max(1, W - PAD.l - PAD.r), h: Math.max(1, H - PAD.t - PAD.b) };
+  }
+
   const XY_PAD = 14;
-  const FADE = 0.3;                // X-Y persistence: how much of the old picture is wiped each frame
-  const LIMIT = 1.5;               // values beyond this are drawn at the edge, not off the canvas
+  const FADE = 0.3;
+  const LIMIT = 1.5;
   const MINUS = '−';
 
-  // The scope's choices are kept for this session only (the picture itself is not kept). A copy left in
-  // localStorage by an earlier version is removed once.
   try { localStorage.removeItem(KEY); } catch { /* storage blocked: nothing to remove */ }
   function loadPrefs() {
     let p = null;
@@ -35,11 +37,8 @@
   }
   const savePrefs = (p) => { try { sessionStorage.setItem(KEY, JSON.stringify(p)); } catch { /* storage unavailable */ } };
 
-  // A ring of stereo frames: the newest `have` frames end just before index `end`. `cap` is a power of two,
-  // so an index wraps with a mask and nothing is copied when the ring moves on.
   const makeRing = (cap) => ({ cap, mask: cap - 1, l: new Float32Array(cap), r: new Float32Array(cap), end: 0, have: 0 });
 
-  // Adds the first `n` interleaved stereo frames of src; when they don't all fit, the newest are kept.
   function pushFrames(ring, src, n) {
     const from = Math.max(0, n - ring.cap);
     let e = ring.end;
@@ -52,8 +51,6 @@
     ring.have = Math.min(ring.cap, ring.have + n - from);
   }
 
-  // Copies the window of N frames that ends `shift` frames before the newest one into `out`, time running
-  // left to right. ch: 0 = left, 1 = right, 2 = mid. Returns the largest magnitude copied.
   function grab(ring, N, shift, ch, out) {
     const m = ring.mask;
     const e = ring.end;
@@ -62,7 +59,17 @@
     let peak = 0;
     for (let t = 0; t < N; t++) {
       const p = (e - (shift + N - t)) & m;
-      const v = ch === 0 ? L[p] : ch === 1 ? R[p] : (L[p] + R[p]) * 0.5;
+      let channelSample;
+
+      if (ch === 0) {
+        channelSample = L[p];
+      } else if (ch === 1) {
+        channelSample = R[p];
+      } else {
+        channelSample = (L[p] + R[p]) * 0.5;
+      }
+
+      const v = channelSample;
       out[t] = v;
       const a = v < 0 ? -v : v;
       if (a > peak) peak = a;
@@ -70,9 +77,6 @@
     return peak;
   }
 
-  // How far back the window starts so that it begins on a rising zero crossing of the left channel: the
-  // newest crossing that still leaves a whole window, so the picture moves as little as it can. 0 when
-  // there is none (the newest frames are shown as they are).
   function triggerShift(ring, N, have) {
     const m = ring.mask;
     const e = ring.end;
@@ -86,7 +90,21 @@
   }
 
   const fmtDb = (peak) => (peak > 0 ? (20 * Math.log10(peak)).toFixed(1).replace('-', MINUS) : MINUS + '∞');
-  const clampV = (v) => (v > LIMIT ? LIMIT : v < -LIMIT ? -LIMIT : v);
+  const clampV = v => {
+    let clampedValue;
+
+    if (v > LIMIT) {
+      clampedValue = LIMIT;
+    } else if (v < -LIMIT) {
+      clampedValue = -LIMIT;
+    } else {
+      clampedValue = v;
+    }
+
+    return clampedValue;
+  };
+
+  const spanOptionsHtml = SPANS.map((ms) => `<option value="${ms}">${ms} ms</option>`).join('');
 
   const MARKUP = `
     <div class="ss">
@@ -101,7 +119,7 @@
           <button type="button" data-val="xy" aria-pressed="false">X-Y</button>
         </div>
         <label class="ss-field"><span class="ss-label">Time</span>
-          <select class="ss-sel" data-key="ms" aria-label="Time across the scope">${SPANS.map((ms) => `<option value="${ms}">${ms} ms</option>`).join('')}</select>
+          <select class="ss-sel" data-key="ms" aria-label="Time across the scope">${spanOptionsHtml}</select>
         </label>
         <span class="ss-spacer"></span>
         <button type="button" class="ss-btn" data-act="freeze" aria-pressed="false" title="Hold the picture (Live only)">Freeze</button>
@@ -156,6 +174,7 @@
     let ro = null;
     let mo = null;
     let mq = null;
+    let sizeStale = true;            // the plot's CSS size must be read again
 
     const spanFrames = (rate) => Math.max(2, Math.min(MAX_VIEW, Math.round(ms * rate / 1000)));
     const wantBus = () => shown && mode === 'live' && !frozen;
@@ -194,10 +213,16 @@
     // ---------- sizing and drawing ----------
 
     // Sizes the canvas to its box in device pixels; a box that is hidden has no size and draws nothing.
+    // The box is measured when it can have changed (the ResizeObserver says so, or the device pixel
+    // ratio did), not on every frame: reading clientWidth on each frame would force a layout each time.
     function sizeCanvas() {
-      scale = window.devicePixelRatio || 1;
-      cssW = els.plot.clientWidth;
-      cssH = els.plot.clientHeight;
+      const nextScale = window.devicePixelRatio || 1;
+      if (!ro || sizeStale || nextScale !== scale || !cssW || !cssH) {
+        scale = nextScale;
+        cssW = els.plot.clientWidth;
+        cssH = els.plot.clientHeight;
+        sizeStale = false;
+      }
       const w = Math.max(1, Math.round(cssW * scale));
       const h = Math.max(1, Math.round(cssH * scale));
       if (els.canvas.width !== w || els.canvas.height !== h) {
@@ -210,10 +235,6 @@
       if (text === readoutText) return;
       readoutText = text;
       els.readout.textContent = text;
-    }
-
-    function plotRect(W, H) {
-      return { x: PAD.l, y: PAD.t, w: Math.max(1, W - PAD.l - PAD.r), h: Math.max(1, H - PAD.t - PAD.b) };
     }
 
     function gridLR(p) {
@@ -364,7 +385,7 @@
         ctx.fillStyle = theme.before;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(live ? 'Play the Playground to see it here.' : 'Render a signal to see it here.', cssW / 2, cssH / 2);
+        ctx.fillText(live ? 'Play the Playground to see it here.' : 'Start the signal to see it here.', cssW / 2, cssH / 2);
         ctx.textAlign = 'start';
         setReadout('');
       } else {
@@ -406,8 +427,8 @@
 
     // One block of frames from the bus. The views are copies: the bus's arrays are only valid during the call.
     function onFrame(f) {
-      if (!f || !f.after) return;
-      const n = Math.min(f.n | 0, f.after.length >> 1);
+      if (!f?.after) return;
+      const n = Math.min(Math.trunc(f.n) || 0, f.after.length >> 1);
       if (n <= 0) return;
       // Another source (or a new run of the same one) starts the picture over.
       if (f.run !== liveRun) {
@@ -478,7 +499,7 @@
         syncBus();
         return;
       }
-      const group = b.parentElement && b.parentElement.dataset.seg;
+      const group = b.parentElement?.dataset.seg;
       if (group === 'mode') setMode(b.dataset.val);
       else if (group === 'view') setView(b.dataset.val);
     }
@@ -503,8 +524,8 @@
     // A render's preview: { rate, l, r } (arrays of floats). Missing or short arrays are fine (zeros fill).
     function setPreview(p) {
       if (dead) return;
-      const l = p && p.l;
-      const r = p && p.r;
+      const l = p?.l;
+      const r = p?.r;
       const nl = l && l.length > 0 ? l.length : 0;
       const nr = r && r.length > 0 ? r.length : 0;
       const len = Math.min(1 << 20, Math.max(nl, nr));
@@ -521,7 +542,7 @@
       }
       sig.end = len & sig.mask;
       sig.have = len;
-      sigRate = +(p && p.rate) > 0 ? +p.rate : DEFAULT_RATE;
+      sigRate = +(p?.rate) > 0 ? +p.rate : DEFAULT_RATE;
       requestDraw();
     }
 
@@ -534,7 +555,7 @@
         cancelAnimationFrame(raf);
         raf = 0;
       }
-      if (shown) dirty = true;
+      if (shown) { dirty = true; sizeStale = true; }   // shown again: the box may have a new size
       syncBus();
     }
 
@@ -547,7 +568,7 @@
       syncBus();
       if (ro) ro.disconnect();
       if (mo) mo.disconnect();
-      if (mq && mq.removeEventListener) mq.removeEventListener('change', onTheme);
+      mq?.removeEventListener?.('change', onTheme);
       box.removeEventListener('click', onClick);
       box.removeEventListener('change', onChange);
       box.remove();
@@ -556,7 +577,7 @@
     if (!dead) {
       box.addEventListener('click', onClick);
       box.addEventListener('change', onChange);
-      ro = typeof ResizeObserver === 'function' ? new ResizeObserver(requestDraw) : null;
+      ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { sizeStale = true; requestDraw(); }) : null;
       if (ro) ro.observe(els.plot);
       mo = new MutationObserver(onTheme);
       mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });

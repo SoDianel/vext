@@ -1,8 +1,7 @@
 // Playground › Signal tab: the test-signal designer (VEXT.PlaygroundSignal), drawn into the Signal
 // tab's panel by js/playground.js. The designer's state is a patch (the schema of app/signal_gen.py):
-// POST /api/playground/signal renders it to a WAV that opens as the Playground's file, so the signal
-// plays through the plugin, loops and records like any file. Live renders ~300 ms after the last change
-// (a knob drag sends many); one render runs at a time, and a change made during one queues one more.
+// A native audio worker generates continuous blocks. Knob updates keep the same
+// device and oscillator phase. Creating a finite WAV is an explicit, separate action.
 // One oscillator, plus noise and impulses: the three are tabs (Oscillator · Noise · Impulse), and the
 // scope (js/signal-scope.js) takes the panel's full height beside them. The patch is kept in sessionStorage
 // (it lasts as long as the window; closing the app clears it); a patch saved before the single oscillator
@@ -10,7 +9,7 @@
 // Alt + double-click on a knob, a segmented control or a select sets it back to its default.
 // No control takes Space: it is the Playground's play / pause key, so it passes through.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || V.PlaygroundSignal || !V.AnalyzerKnob) return;
   const K = V.AnalyzerKnob;
 
@@ -18,7 +17,6 @@
   const LIVE_KEY = 'pa-pg-signal-live';
   const REC_OK_KEY = 'pa-pg-signal-rec-ok';   // a preference, not a value: stays in localStorage
   const SRC_KEY = 'pa-pg-signal-src';   // the source tab shown: osc | noise | impulse
-  const LIVE_MS = 300;             // Live: render this long after the last change
   const REC_POLL_MS = 300;         // a render waiting for Record to stop
   const MINUS = '−';
   // The values above moved from localStorage to sessionStorage: their old copies are removed once.
@@ -30,10 +28,9 @@
   const RATES = [[44100, '44.1 kHz'], [48000, '48 kHz'], [88200, '88.2 kHz'], [96000, '96 kHz']];
   const SEAMS = [[0, 'Off'], [10, '10 ms'], [20, '20 ms'], [50, '50 ms'], [100, '100 ms']];
   const CHANNELS = [['stereo', 'Stereo'], ['mono', 'Mono'], ['left', 'L'], ['right', 'R'], ['invert', 'Inverted']];
-  const WAVES = [['sine', 'Sine'], ['triangle', 'Tri'], ['saw', 'Saw'], ['square', 'Square'], ['pulse', 'Pulse']];
+  const WAVES = [['sine', 'Sine'], ['triangle', 'Triangle'], ['saw', 'Saw'], ['square', 'Square'], ['pulse', 'Pulse']];
+  const SLOPES = { white: 0, pink: -3, brown: -6, blue: 3, violet: 6 };
   const COLORS = [['white', 'White'], ['pink', 'Pink'], ['brown', 'Brown'], ['blue', 'Blue'], ['violet', 'Violet']];
-  const STEREO = [['same', 'Same'], ['independent', 'Independent']];
-  const POLARITY = [['positive', '+'], ['negative', MINUS], ['alternate', '±']];
   const SOURCES = [['osc', 'Oscillator'], ['noise', 'Noise'], ['impulse', 'Impulse']];
 
   // Knob steps (ascending lists; the knob draws a value between two steps where it falls).
@@ -55,22 +52,107 @@
   const EVERY = [10, 20, 50, 100, 200, 250, 500, 1000, 2000, 5000];
   const TONE = K.STEPS.tone;
 
-  const sgn = (v) => (v > 0 ? `+${v}` : v < 0 ? `${MINUS}${-v}` : '0');
+  const sgn = (v) => {
+    if (v > 0) return `+${v}`;
+    return v < 0 ? `${MINUS}${-v}` : '0';
+  };
   const pct = (v) => `${v}%`;
-  const panText = (v) => (v < 0 ? `L${-v}` : v > 0 ? `R${v}` : 'C');
+  const panText = (v) => {
+    if (v < 0) return `L${-v}`;
+    return v > 0 ? `R${v}` : 'C';
+  };
   const msText = (v) => (v >= 1000 ? `${v / 1000} s` : `${v} ms`);
   const ctText = (v) => `${v} ct`;
+  const hzText = (v) => v >= 1000 ? `${Number((v / 1000).toFixed(3))} kHz` : `${v} Hz`;
   const degText = (v) => `${v}°`;
-  const dbText = (v) => (v == null ? `${MINUS}∞` : `${v < 0 ? MINUS : ''}${Math.abs(v).toFixed(1)}`);
-  const masterText = (v) => `${v > 0 ? '+' : v < 0 ? MINUS : ''}${Math.abs(v).toFixed(1)} dB`;
+  const dbText = (v) => {
+    if (v == null) return `${MINUS}∞`;
+    return `${v < 0 ? MINUS : ''}${Math.abs(v).toFixed(1)}`;
+  };
+  const masterText = (v) => {
+    const negativeSign = v < 0 ? MINUS : '';
+    return `${v > 0 ? '+' : negativeSign}${Math.abs(v).toFixed(1)} dB`;
+  };
+
+  function chooseSegment(items, n, put, changed) {
+    put(items[n][0]);
+    changed();
+  }
+
+  function chooseGraphic(item, put, changed) {
+    put(item.value);
+    changed();
+  }
+
+  function syncSegments(items, buttons, get) {
+    const cur = get();
+    items.forEach(([v], n) => {
+      const on = v === cur;
+      buttons[n].classList.toggle('active', on);
+      buttons[n].setAttribute('aria-checked', String(on));
+    });
+  }
+
+  function onGraphicChoiceKey(items, get, put, changed, buttons, e) {
+    const delta = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!delta && e.key !== 'Home' && e.key !== 'End') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const i = Math.max(0, items.findIndex((item) => item.value === get()));
+    let next;
+    if (e.key === 'Home') next = 0;
+    else next = e.key === 'End' ? items.length - 1 : (i + delta + items.length) % items.length;
+    put(items[next].value);
+    changed();
+    buttons[next].focus();
+  }
+
+  function syncGraphicChoices(items, buttons, get) {
+    items.forEach((item, i) => {
+      const active = get() === item.value;
+      buttons[i].classList.toggle('active', active);
+      buttons[i].setAttribute('aria-checked', String(active));
+      buttons[i].tabIndex = active ? 0 : -1;
+    });
+  }
+
+  function matchesChoice(value, [key]) { return key === value; }
+  function matchesNoiseColor(noise, [key]) { return key === noise().color; }
+  function choiceValue([key]) { return key; }
+
+  function setupRecordingConfirmation(resolve) {
+    const root = document.getElementById('confirm-root');
+    root.innerHTML = '<div class="modal-backdrop" id="pgs-rec-backdrop"><div class="modal pgs-ask" role="dialog" aria-modal="true">'
+      + '<p>Changing the signal clears the recording of the last one.</p>'
+      + '<label class="switch-row pgs-ask-again"><input type="checkbox" class="switch" id="pgs-rec-again"><span>Don\'t ask again</span></label>'
+      + '<div class="actions-row"><button type="button" id="pgs-rec-cancel">Cancel</button>'
+      + '<button type="button" class="primary" id="pgs-rec-ok">OK</button></div></div></div>';
+    const again = root.querySelector('#pgs-rec-again');
+    const finish = (ok) => {
+      document.removeEventListener('keydown', onKey, true);
+      const remember = again.checked;
+      root.innerHTML = '';
+      resolve({ ok, again: remember });
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    root.querySelector('#pgs-rec-ok').onclick = () => finish(true);
+    root.querySelector('#pgs-rec-cancel').onclick = () => finish(false);
+    root.querySelector('#pgs-rec-backdrop').onclick = (e) => { if (e.target.id === 'pgs-rec-backdrop') finish(false); };
+    root.querySelector('#pgs-rec-ok').focus();
+  }
 
   // Note names to Hz (scientific pitch: C4 = 261.63 Hz, A4 = 440). Sharps # or ♯, flats b or ♭.
   const NOTE_PC = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
   function parseNote(text) {
-    const s = String(text).trim().replace(/−/g, '-');
-    const m = /^([a-g])(#{1,2}|♯{1,2}|b{1,2}|♭{1,2})?\s*(-?\d+)$/i.exec(s);
-    if (!m) return NaN;
-    const acc = m[2] ? (/[#♯]/.test(m[2]) ? 1 : -1) * m[2].length : 0;
+    const s = String(text).trim().replaceAll('−', '-');
+    const m = /^([a-g])([#♯b♭]{1,2})?\s*(-?\d+)$/i.exec(s);
+    // Double accidentals repeat one symbol; flats also accept uppercase B.
+    if (!m || (m[2]?.length === 2 && m[2][0].toLowerCase() !== m[2][1].toLowerCase())) return Number.NaN;
+    let acc = 0;
+    if (m[2]) acc = (/[#♯]/.test(m[2]) ? 1 : -1) * m[2].length;
     const midi = (Number(m[3]) + 1) * 12 + NOTE_PC[m[1].toLowerCase()] + acc;
     return Math.round(440 * 2 ** ((midi - 69) / 12) * 1000) / 1000;
   }
@@ -186,27 +268,79 @@
     return n;
   }
 
+  // Small, deterministic diagrams of the generator settings, not sampled audio.
+  const svg = (width, height, content, cls = '') =>
+    `<svg class="${cls}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" aria-hidden="true" fill="none">${content}</svg>`;
+  const POWER = svg(24, 24, '<path d="M12 3v9M6.4 5.8a8 8 0 1 0 11.2 0"/>');
+  const SHUFFLE = svg(24, 24, '<path d="M3 6h3c5 0 7 12 12 12h3m-4-4 4 4-4 4M3 18h3c2 0 4-3 6-6s4-6 6-6h3m-4-4 4 4-4 4"/>');
+  const PHASE_ICON = svg(24, 24, '<circle cx="12" cy="12" r="7"/><path d="m5 21 14-18"/>');
+
+  function wavePath(type, w, h, options = {}) {
+    const phase = Number(options.phase || 0) / 360;
+    const width = Math.max(.01, Math.min(.99, Number(options.width || .5)));
+    const sign = options.invert ? -1 : 1;
+    const points = [];
+    for (let i = 0; i <= 512; i++) {
+      const t = i / 512 * 4 + phase;
+      const f = t - Math.floor(t);
+      const s = Math.sin(t * Math.PI * 2);
+      let y = s;
+      if (type === 'triangle') y = 2 / Math.PI * Math.asin(s);
+      else if (type === 'saw') y = 2 * f - 1;
+      else if (type === 'square') y = f < .5 ? 1 : -1;
+      else if (type === 'pulse') y = f < width ? 1 : -1;
+      points.push(`${i ? 'L' : 'M'}${(i / 512 * w * 2).toFixed(2)},${(h / 2 - y * sign * h * .34).toFixed(2)}`);
+    }
+    return points.join(' ');
+  }
+
+  function waveGraphic(type, w = 80, h = 34, options = undefined) {
+    return svg(w, h, `<path class="pgs-axis" d="M0 ${h / 2}H${w}"/><path class="pgs-wave-trace" d="${wavePath(type, w, h, options)}"/>`);
+  }
+
+  function spectrumGraphic(color, w = 80, h = 34) {
+    const slope = SLOPES[color] || 0;
+    const y1 = h / 2 + slope * h / 18;
+    const y2 = h / 2 - slope * h / 18;
+    return svg(w, h, `<path class="pgs-spectrum-fill" d="M4 ${y1}L${w - 4} ${y2}V${h - 2}H4Z"/><path class="pgs-spectrum-line" d="M4 ${y1}L${w - 4} ${y2}"/>`);
+  }
+
+  function section(title, ...children) {
+    const el = make('section', 'pgs-section');
+    el.append(make('h3', 'pgs-section-title', title), ...children);
+    return el;
+  }
+
+  function liveSignalInfo(state) {
+    const where = state.through ? `Through ${state.through}` : 'Direct output';
+    return `Live · ${where} · ${state.rate / 1000} kHz · Peak ${dbText(state.peak_db)} dBFS`
+      + ` · RMS ${dbText(state.rms_db)}`
+      + (state.latency_ms == null ? '' : ` · Output ${Math.round(state.latency_ms)} ms`)
+      + (state.xruns ? ` · ${state.xruns} dropouts` : '')
+      + (state.clipped ? ' · clipped' : '') + (state.note ? ` · ${state.note}` : '');
+  }
+
   // ---------- the designer ----------
+  // The app's modal with a "Don't ask again" tick (V.confirmDialog has only OK and Cancel).
+  function askRecording() {
+    return new Promise(setupRecordingConfirmation);
+  }
+
   function create(box, host) {
     let patch = loadPatch();
-    let live = true;
     let src = 'osc';            // the source tab shown
     try {
-      live = sessionStorage.getItem(LIVE_KEY) !== '0';
       const s = sessionStorage.getItem(SRC_KEY);
       if (SOURCES.some(([k]) => k === s)) src = s;
     } catch { /* storage blocked: Live on, the Oscillator tab */ }
-    let renderedKey = null;     // the patch as the last render sent it; a difference is a change not rendered
     let busy = false;           // a render, or the question before it, is under way
     let queued = false;         // a change came in while busy: one render more after it
     let held = false;           // the user said no to replacing the file: only Render asks again
     let looped = false;         // the Playground's loop was set to All after the first render
     let recOk = false;          // the recording question was answered this session
     let recPending = false;     // a render waits for Record to stop
-    let pending = false;        // a change is waiting for its Live render (kept while the tab is hidden)
     let shown = false;
     let destroyed = false;
-    let liveTimer = null;
     let recTimer = null;
     let menuOpen = false;
 
@@ -219,38 +353,41 @@
     let panels = {};            // source key -> its tab panel
     let scroller = null;        // the tab panel region that scrolls
     let scope = null;
+    let engine = null;
+    let playBtn = null;
     const scopeBox = make('div', 'pgs-scope');
 
     function save() {
       try { sessionStorage.setItem(KEY, JSON.stringify(patch)); } catch { /* blocked: the patch is not kept */ }
     }
 
-    // A change: keep it, bring every control in step with the patch, and plan a Live render.
+    // Keep edits and update the continuous source. No WAV is created here.
     function changed() {
       save();
       syncAll();
-      if (live) {
-        pending = true;
-        schedule();
-      }
-    }
-    function schedule() {
-      clearTimeout(liveTimer);
-      liveTimer = setTimeout(() => {
-        liveTimer = null;
-        pending = false;
-        render(false);
-      }, LIVE_MS);
+      if (engine) engine.update(structuredClone(patch));
     }
     function syncAll() {
       for (const n of box.querySelectorAll('.pgs-ctl')) n.pgsSync();
       syncRender();
     }
-    function isDirty() {
-      return JSON.stringify(patch) !== renderedKey;
-    }
     function syncRender() {
-      if (renderBtn) renderBtn.classList.toggle('primary', isDirty());
+      if (renderBtn) renderBtn.disabled = busy || !!(host.recording?.());
+    }
+
+    function liveState(state) {
+      if (destroyed) return;
+      if (playBtn) {
+        playBtn.textContent = state.wanted ? 'Stop audio' : 'Start audio';
+        playBtn.setAttribute('aria-pressed', String(!!state.wanted));
+        playBtn.classList.toggle('is-on', !!state.wanted);
+        playBtn.setAttribute('aria-busy', String(!!state.busy));
+      }
+      if (state.error) setInfo(state.error, 'error');
+      else if (state.on) {
+        setInfo(liveSignalInfo(state));
+      } else if (!busy) setInfo('Ready. Start audio to hear changes immediately. WAV settings apply only to Create WAV.');
+      if (host.liveChanged) host.liveChanged(state);
     }
 
     function setInfo(text, kind) {
@@ -291,33 +428,6 @@
       return true;
     }
 
-    // The app's modal with a "Don't ask again" tick (V.confirmDialog has only OK and Cancel).
-    function askRecording() {
-      return new Promise((resolve) => {
-        const root = document.getElementById('confirm-root');
-        root.innerHTML = '<div class="modal-backdrop" id="pgs-rec-backdrop"><div class="modal pgs-ask" role="dialog" aria-modal="true">'
-          + '<p>Changing the signal clears the recording of the last one.</p>'
-          + '<label class="switch-row pgs-ask-again"><input type="checkbox" class="switch" id="pgs-rec-again"><span>Don\'t ask again</span></label>'
-          + '<div class="actions-row"><button type="button" id="pgs-rec-cancel">Cancel</button>'
-          + '<button type="button" class="primary" id="pgs-rec-ok">OK</button></div></div></div>';
-        const again = root.querySelector('#pgs-rec-again');
-        const finish = (ok) => {
-          document.removeEventListener('keydown', onKey, true);
-          const remember = again.checked;
-          root.innerHTML = '';
-          resolve({ ok, again: remember });
-        };
-        const onKey = (e) => {
-          if (e.key === 'Escape') { e.preventDefault(); finish(false); }
-        };
-        document.addEventListener('keydown', onKey, true);
-        root.querySelector('#pgs-rec-ok').onclick = () => finish(true);
-        root.querySelector('#pgs-rec-cancel').onclick = () => finish(false);
-        root.querySelector('#pgs-rec-backdrop').onclick = (e) => { if (e.target.id === 'pgs-rec-backdrop') finish(false); };
-        root.querySelector('#pgs-rec-ok').focus();
-      });
-    }
-
     // The Audio tab's own Record is running: the render waits for it to stop. (A Signal Record
     // does not hold renders: the recording follows the new render.)
     function waitRecording() {
@@ -339,8 +449,19 @@
       recTimer = null;
     }
 
+    function completeSignalRender(r) {
+      if (r.info) showInfo(r.info);
+      if (scope && r.preview) scope.setPreview(r.preview);
+      if (!looped) {
+        looped = true;
+        // A test signal is meant to repeat.
+        if (host.loopMode() === 'off') host.setLoop('all');
+      }
+    }
+
     async function render(explicit) {
       if (destroyed) return;
+      if (host.recording?.()) { setInfo('Stop recording before creating a WAV.'); return; }
       if (busy) {
         if (explicit) held = false;
         queued = true;
@@ -350,25 +471,19 @@
       if (held) return;
       if (host.fileRecording()) { waitRecording(); return; }
       busy = true;
+      syncRender();
       const sent = JSON.stringify(patch);
       try {
-        if (!(await confirmReplace())) {
+        if (await confirmReplace()) {
+          setInfo('Creating WAV…');
+          const r = await host.render(JSON.parse(sent));
+          completeSignalRender(r);
+        } else {
           held = true;
           setInfo('Not rendered: press Render to replace the file.');
-        } else {
-          setInfo('Rendering…');
-          const r = await host.render(JSON.parse(sent));
-          renderedKey = sent;
-          if (r.info) showInfo(r.info);
-          if (scope && r.preview) scope.setPreview(r.preview);
-          if (!looped) {
-            looped = true;
-            // A test signal is meant to repeat.
-            if (host.loopMode() === 'off') host.setLoop('all');
-          }
         }
       } catch (err) {
-        const msg = (err && err.message) || String(err);
+        const msg = (err?.message) || String(err);
         setInfo(`Not rendered: ${msg}`, 'error');
         V.toast(msg, true);
       } finally {
@@ -407,14 +522,11 @@
     }
     function choosePreset(n) {
       openMenu(false);
-      clearTimeout(liveTimer);
-      liveTimer = null;
       patch = presetPatch(PRESETS[n].edit);
       held = false;
-      pending = false;
       save();
       syncAll();
-      render(true);
+      if (engine) engine.update(structuredClone(patch));
     }
 
     // ---------- controls ----------
@@ -429,15 +541,32 @@
         value: shownValue,
         min: o.min,
         max: o.max,
+        bipolar: o.min < 0 && o.max > 0,
         format: o.format,
         parse: o.parse,
         reset: o.reset,
         onChange: (v) => { shownValue = v; o.put(v); changed(); },
       });
+      k.el.classList.add('pgs-knob');
+      const dial = k.el.querySelector('svg');
+      const marks = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      marks.setAttribute('class', 'pgs-knob-marks');
+      for (let i = 0; i <= 20; i++) {
+        const a = (i / 20 * 270 - 225) * Math.PI / 180;
+        const tick = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        const r = i % 5 === 0 ? 10.6 : 11;
+        tick.setAttribute('x1', 12 + r * Math.cos(a));
+        tick.setAttribute('y1', 12 + r * Math.sin(a));
+        tick.setAttribute('x2', 12 + 11.8 * Math.cos(a));
+        tick.setAttribute('y2', 12 + 11.8 * Math.sin(a));
+        marks.append(tick);
+      }
+      dial.prepend(marks);
       tag(k.el, () => {
         const v = o.get();
         if (v !== shownValue) { shownValue = v; k.set(v); }
         if (o.show) k.el.hidden = !o.show();
+        if (o.disabled) k.setDisabled(!!o.disabled());
       });
       return k.el;
     }
@@ -462,18 +591,11 @@
       const buttons = items.map(([, text], n) => {
         const b = btn(text, '');
         b.setAttribute('role', 'radio');
-        b.addEventListener('click', () => { put(items[n][0]); changed(); });
+        b.addEventListener('click', chooseSegment.bind(null, items, n, put, changed));
         group.append(b);
         return b;
       });
-      tag(group, () => {
-        const cur = get();
-        items.forEach(([v], n) => {
-          const on = v === cur;
-          buttons[n].classList.toggle('active', on);
-          buttons[n].setAttribute('aria-checked', String(on));
-        });
-      });
+      tag(group, syncSegments.bind(null, items, buttons, get));
       resetOnAlt(group, get, reset, put);
       return group;
     }
@@ -500,14 +622,70 @@
       return lbl;
     }
 
-    // The tab panel of one source: its title, an On switch, the controls (dimmed while Off).
+    function pressButton(text, icon, get, put, aria = text) {
+      const b = btn('', 'pgs-press');
+      b.innerHTML = icon;
+      if (text) b.append(make('span', '', text));
+      b.setAttribute('aria-label', aria);
+      b.addEventListener('click', () => { put(!get()); changed(); });
+      tag(b, () => {
+        const on = !!get();
+        b.classList.toggle('is-on', on);
+        b.setAttribute('aria-pressed', String(on));
+      });
+      return b;
+    }
+
+    function graphicChoices(name, items, get, put, reset) {
+      const group = make('div', 'pgs-choices');
+      group.setAttribute('role', 'radiogroup');
+      group.setAttribute('aria-label', name);
+      const buttons = items.map((item) => {
+        const b = btn('', 'pgs-choice');
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-label', item.label);
+        const picture = make('span', 'pgs-choice-picture');
+        picture.innerHTML = item.picture;
+        b.append(picture, make('span', 'pgs-choice-name', item.label));
+        if (item.detail) b.append(make('span', 'pgs-choice-detail', item.detail));
+        b.addEventListener('click', chooseGraphic.bind(null, item, put, changed));
+        group.append(b);
+        return b;
+      });
+      group.addEventListener('keydown', onGraphicChoiceKey.bind(null, items, get, put, changed, buttons));
+      tag(group, syncGraphicChoices.bind(null, items, buttons, get));
+      resetOnAlt(group, get, reset, put);
+      return group;
+    }
+
+    function diagram(cls, title, draw) {
+      const el = make('div', `pgs-diagram ${cls}`);
+      el.setAttribute('role', 'img');
+      el.setAttribute('aria-label', title);
+      let previous = '';
+      tag(el, () => {
+        const next = draw(el);
+        if (next !== previous) { el.innerHTML = next; previous = next; }
+      });
+      return el;
+    }
+
+    // Source power is a button; turning a source off keeps all of its settings editable.
     function sourcePanel(key, title, parts) {
       const c = make('section', 'pgs-card');
       c.id = `pgs-panel-${key}`;
       c.setAttribute('role', 'tabpanel');
       c.setAttribute('aria-labelledby', `pgs-tab-${key}`);
       const head = make('header', 'pgs-card-head');
-      head.append(make('span', 'pgs-card-title', title), toggle('On', () => patch[key].on, (v) => { patch[key].on = v; }));
+      const power = pressButton('', POWER, () => patch[key].on,
+        (v) => { patch[key].on = v; }, `${title} power`);
+      power.classList.add('pgs-power');
+      const heading = make('div', 'pgs-heading');
+      heading.append(make('span', 'pgs-eyebrow', { osc: 'Tonal source', noise: 'Spectral source', impulse: 'Transient source' }[key]),
+        make('h2', 'pgs-card-title', title));
+      const status = make('span', 'pgs-source-state');
+      tag(status, () => { status.textContent = patch[key].on ? 'Enabled' : 'Disabled'; });
+      head.append(power, heading, status);
       const body = make('div', 'pgs-card-body');
       body.append(...parts);
       c.append(head, body);
@@ -517,68 +695,136 @@
 
     function oscParts() {
       const o = () => patch.osc;
-      const wave = seg('Wave', WAVES, () => o().wave, (v) => { o().wave = v; }, DEFAULT.osc.wave);
+      const wave = graphicChoices('Waveform', WAVES.map(([value, label]) => ({
+        value, label, picture: waveGraphic(value),
+      })), () => o().wave, (v) => { o().wave = v; }, DEFAULT.osc.wave);
+      wave.classList.add('pgs-wave-choices');
+      const preview = diagram('pgs-wave-preview', 'Oscillator cycle preview', (el) => {
+        const s = o();
+        const name = (WAVES.find(matchesChoice.bind(null, s.wave)) || WAVES[0])[1];
+        el.setAttribute('aria-label', `${name} cycle preview, phase ${s.phase} degrees${s.invert ? ', polarity inverted' : ''}`);
+        const phaseLabel = s.random_phase ? 'Random start phase' : `${s.phase}° start phase`;
+        return `<div class="pgs-diagram-head"><strong>${name}</strong><span>Cycle preview</span></div>`
+          + waveGraphic(s.wave, 480, 72, s)
+          + `<div class="pgs-diagram-foot"><span>${phaseLabel}</span><span>${s.invert ? 'Ø Inverted' : 'Normal polarity'}</span></div>`;
+      });
 
       const pitch = knobRow(
-        knob({ label: 'Freq', values: TONE, min: 1, max: 24000, format: K.fmtFreq, parse: parseHz,
+        knob({ label: 'Frequency', aria: 'Oscillator frequency, Hz', values: TONE, min: 1, max: 24000,
+          format: hzText, parse: parseHz,
           get: () => o().freq, put: (v) => { o().freq = v; }, reset: DEFAULT.osc.freq }),
-        knob({ label: 'Semi', values: SEMI, min: -48, max: 48, format: sgn,
+        knob({ label: 'Tune', aria: 'Oscillator tune, semitones', values: SEMI, min: -48, max: 48, format: (v) => `${sgn(v)} st`,
           get: () => o().semitones, put: (v) => { o().semitones = v; }, reset: DEFAULT.osc.semitones }),
-        knob({ label: 'Detune', values: DETUNE, min: -100, max: 100, format: (v) => `${sgn(v)} ct`,
+        knob({ label: 'Fine', aria: 'Oscillator fine tune, cents', values: DETUNE, min: -100, max: 100, format: (v) => `${sgn(v)} ct`,
           get: () => o().detune, put: (v) => { o().detune = v; }, reset: DEFAULT.osc.detune }),
-        knob({ label: 'Phase', values: PHASE, min: 0, max: 360, format: degText,
+        knob({ label: 'Phase', values: PHASE, min: 0, max: 360, format: degText, disabled: () => o().random_phase,
           get: () => o().phase, put: (v) => { o().phase = v; }, reset: DEFAULT.osc.phase }),
-        knob({ label: 'Level', values: DB, min: -60, max: 0, format: K.fmtDb,
+        knob({ label: 'Level', aria: 'Oscillator level, dB', values: DB, min: -60, max: 0, format: (v) => `${K.fmtDb(v)} dB`,
           get: () => o().level_db, put: (v) => { o().level_db = v; }, reset: DEFAULT.osc.level_db }),
         knob({ label: 'Pan', values: PAN, min: -100, max: 100, format: panText,
           get: () => Math.round(o().pan * 100), put: (v) => { o().pan = v / 100; },
           reset: Math.round(DEFAULT.osc.pan * 100) }),
-        knob({ label: 'Pulse', values: WIDTH, min: 1, max: 99, format: pct,
+        knob({ label: 'Pulse width', values: WIDTH, min: 1, max: 99, format: pct,
           get: () => Math.round(o().width * 100), put: (v) => { o().width = v / 100; },
           reset: Math.round(DEFAULT.osc.width * 100), show: () => o().wave === 'pulse' }),
       );
 
       const flags = row(
-        toggle('Invert', () => o().invert, (v) => { o().invert = v; }),
-        toggle('Random phase', () => o().random_phase, (v) => { o().random_phase = v; }),
+        pressButton('Phase invert', PHASE_ICON, () => o().invert, (v) => { o().invert = v; }, 'Invert oscillator polarity'),
+        pressButton('Random phase', SHUFFLE, () => o().random_phase, (v) => { o().random_phase = v; }),
       );
-      const unison = row(
-        lab('Unison'),
-        knobRow(
+      const voiceDisplay = diagram('pgs-unison-display', 'Unison voice distribution', (el) => {
+        const n = Math.max(1, Math.min(8, Math.round(o().unison)));
+        const spread = Math.max(0, Math.min(100, o().unison_detune));
+        const span = 12 + Math.sqrt(spread / 100) * 264;
+        let bars = '';
+        for (let i = 0; i < n; i++) {
+          const x = 160 + (n > 1 ? i / (n - 1) - .5 : 0) * span;
+          const center = i === (n - 1) / 2;
+          bars += `<line class="pgs-voice${center ? ' is-center' : ''}" x1="${x.toFixed(2)}" x2="${x.toFixed(2)}" y1="${center ? 13 : 24}" y2="80"/>`;
+        }
+        el.setAttribute('aria-label', `${n} unison ${n === 1 ? 'voice' : 'voices'}, ${spread} cents spread, ${Math.round(o().unison_spread * 100)} percent stereo width`);
+        const lowSpread = n > 1 ? `${MINUS}${spread / 2} ct` : 'Center';
+        const highSpread = n > 1 ? `+${spread / 2} ct` : '0 ct';
+        return `<div class="pgs-diagram-head"><strong>${n} ${n === 1 ? 'voice' : 'voices'}</strong><span>Detune spread</span></div>`
+          + svg(320, 88, `<path class="pgs-axis" d="M12 80H308M160 7V80"/>${bars}`)
+          + `<div class="pgs-diagram-foot"><span>${lowSpread}</span><span>${highSpread}</span></div>`;
+      });
+      const unison = make('div', 'pgs-unison');
+      unison.append(voiceDisplay, knobRow(
           knob({ label: 'Voices', values: VOICES, min: 1, max: 8, format: String,
-            get: () => o().unison, put: (v) => { o().unison = v; }, reset: DEFAULT.osc.unison }),
-          knob({ label: 'Spread det.', values: SPREAD, min: 0, max: 100, format: ctText,
+            get: () => o().unison, put: (v) => { o().unison = Math.round(v); }, reset: DEFAULT.osc.unison }),
+          knob({ label: 'Spread', aria: 'Unison detune spread, cents', values: SPREAD, min: 0, max: 100, format: ctText,
             get: () => o().unison_detune, put: (v) => { o().unison_detune = v; }, reset: DEFAULT.osc.unison_detune }),
-          knob({ label: 'Width', values: PERCENT_5, min: 0, max: 100, format: pct,
+          knob({ label: 'Stereo width', values: PERCENT_5, min: 0, max: 100, format: pct,
             get: () => Math.round(o().unison_spread * 100), put: (v) => { o().unison_spread = v / 100; },
             reset: Math.round(DEFAULT.osc.unison_spread * 100) }),
-        ),
-      );
+        ));
 
-      return [row(lab('Wave'), wave), pitch, flags, unison];
+      return [preview, wave, section('Pitch & output', pitch, flags), section('Unison', unison),
+        make('p', 'pgs-control-hint', 'Drag or scroll to adjust · Double-click to type · Alt + double-click to reset')];
     }
 
     function noiseParts() {
       const n = () => patch.noise;
+      const colors = graphicChoices('Noise color', COLORS.map(([value, label]) => ({
+        value, label, detail: SLOPES[value] ? `${sgn(SLOPES[value])} dB/oct` : 'Flat', picture: spectrumGraphic(value),
+      })), () => n().color, (v) => { n().color = v; }, DEFAULT.noise.color);
+      const spectrum = diagram('pgs-noise-preview', 'Noise power spectrum schematic', (el) => {
+        const slope = SLOPES[n().color] || 0;
+        const label = (COLORS.find(matchesNoiseColor.bind(null, n)) || COLORS[0])[1];
+        el.setAttribute('aria-label', `${label} noise, ${slope} dB per octave power spectrum schematic`);
+        const slopeLabel = slope ? `${sgn(slope)} dB / octave` : 'Equal power per Hz';
+        return `<div class="pgs-diagram-head"><strong>${label} noise</strong><span>${slopeLabel}</span></div>`
+          + spectrumGraphic(n().color, 480, 100)
+          + '<div class="pgs-diagram-foot"><span>Low frequencies</span><span>High frequencies</span></div>';
+      });
+      const stereo = graphicChoices('Noise stereo', [
+        { value: 'same', label: 'Linked', detail: 'Identical L / R', picture: svg(100, 34,
+          '<path class="pgs-spectrum-line" d="M5 10 15 5 25 13 35 8 45 11 55 4 65 13 75 7 85 10 95 6M5 26 15 21 25 29 35 24 45 27 55 20 65 29 75 23 85 26 95 22"/>') },
+        { value: 'independent', label: 'Independent', detail: 'Uncorrelated L / R', picture: svg(100, 34,
+          '<path class="pgs-spectrum-line" d="M5 10 15 5 25 13 35 8 45 11 55 4 65 13 75 7 85 10 95 6M5 21 15 29 25 20 35 27 45 24 55 30 65 22 75 28 85 21 95 27"/>') },
+      ], () => n().stereo, (v) => { n().stereo = v; }, DEFAULT.noise.stereo);
+      stereo.classList.add('pgs-stereo-choices');
+      const output = make('div', 'pgs-noise-output');
+      output.append(knob({ label: 'Level', aria: 'Noise level, dB', values: DB, min: -60, max: 0, format: (v) => `${K.fmtDb(v)} dB`,
+        get: () => n().level_db, put: (v) => { n().level_db = v; }, reset: DEFAULT.noise.level_db }), stereo);
       return [
-        row(lab('Color'), seg('Noise color', COLORS, () => n().color, (v) => { n().color = v; }, DEFAULT.noise.color)),
-        knobRow(knob({ label: 'Level', values: DB, min: -60, max: 0, format: K.fmtDb,
-          get: () => n().level_db, put: (v) => { n().level_db = v; }, reset: DEFAULT.noise.level_db })),
-        row(lab('Stereo'), seg('Noise stereo', STEREO, () => n().stereo, (v) => { n().stereo = v; }, DEFAULT.noise.stereo)),
+        spectrum, colors, section('Level & stereo', output),
+        make('p', 'pgs-control-hint', 'Spectrum diagrams show the noise color; open Analyzer to inspect the routed waveform.')
       ];
     }
 
     function impulseParts() {
       const im = () => patch.impulse;
+      const pattern = diagram('pgs-impulse-preview', 'Impulse pattern preview', (el) => {
+        const seconds = Math.min(2, patch.seconds);
+        const interval = Math.max(10, im().every_ms);
+        const count = Math.ceil(patch.seconds * 1000 / interval);
+        let pulses = '';
+        for (let i = 0; i * interval < seconds * 1000; i++) {
+          const x = 8 + i * interval / (seconds * 1000) * 464;
+          const negative = im().polarity === 'negative' || im().polarity === 'alternate' && i % 2;
+          pulses += `<path class="pgs-pulse" d="M${x.toFixed(2)} 46V${negative ? 79 : 13}V46"/>`;
+        }
+        el.setAttribute('aria-label', `Single-sample impulses every ${interval} milliseconds, ${im().polarity} polarity, ${count} impulses in ${patch.seconds} seconds`);
+        return `<div class="pgs-diagram-head"><strong>${(1000 / interval).toFixed(interval < 1000 ? 1 : 2)} Hz</strong><span>Single-sample impulses</span></div>`
+          + svg(480, 92, `<path class="pgs-axis" d="M0 46H480"/>${pulses}`)
+          + `<div class="pgs-diagram-foot"><span>0 — ${seconds} s preview</span><span>${count} ${count === 1 ? 'pulse' : 'pulses'} / WAV</span></div>`;
+      });
+      const polarity = graphicChoices('Impulse polarity', [
+        { value: 'positive', label: 'Positive', detail: '+', picture: svg(80, 32, '<path class="pgs-spectrum-line" d="M4 26H30V5V26H76"/>') },
+        { value: 'negative', label: 'Negative', detail: MINUS, picture: svg(80, 32, '<path class="pgs-spectrum-line" d="M4 6H30V27V6H76"/>') },
+        { value: 'alternate', label: 'Alternating', detail: '±', picture: svg(80, 32, '<path class="pgs-spectrum-line" d="M4 16H24V2V16H54V30V16H76"/>') },
+      ], () => im().polarity, (v) => { im().polarity = v; }, DEFAULT.impulse.polarity);
+      polarity.classList.add('pgs-polarity-choices');
       return [
-        knobRow(
-          knob({ label: 'Every', values: EVERY, min: 10, max: 5000, format: msText,
+        pattern, section('Polarity', polarity), section('Timing & output', knobRow(
+          knob({ label: 'Interval', aria: 'Impulse interval, milliseconds', values: EVERY, min: 10, max: 5000, format: msText,
             get: () => im().every_ms, put: (v) => { im().every_ms = v; }, reset: DEFAULT.impulse.every_ms }),
-          knob({ label: 'Level', values: DB, min: -60, max: 0, format: K.fmtDb,
+          knob({ label: 'Level', aria: 'Impulse level, dB', values: DB, min: -60, max: 0, format: (v) => `${K.fmtDb(v)} dB`,
             get: () => im().level_db, put: (v) => { im().level_db = v; }, reset: DEFAULT.impulse.level_db }),
-        ),
-        row(lab('Polarity'), seg('Impulse polarity', POLARITY,
-          () => im().polarity, (v) => { im().polarity = v; }, DEFAULT.impulse.polarity)),
+        )), make('p', 'pgs-control-hint', 'Each pulse is one sample. Interval sets the time between pulses.')
       ];
     }
 
@@ -623,7 +869,7 @@
       list.addEventListener('keydown', (e) => {
         if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
         e.preventDefault();
-        const keys = SOURCES.map(([k]) => k);
+        const keys = SOURCES.map(choiceValue);
         const next = keys[(keys.indexOf(src) + (e.key === 'ArrowRight' ? 1 : keys.length - 1)) % keys.length];
         pickSource(next);
         tabBtns[next].focus();
@@ -656,7 +902,7 @@
         }
         const item = btn(p.name, 'pgs-menu-item');
         item.setAttribute('role', 'menuitem');
-        item.addEventListener('click', () => choosePreset(n));
+        item.addEventListener('click', choosePreset.bind(null, n));
         menu.append(item);
       });
       presetWrap = make('div', 'pgs-presets-wrap');
@@ -672,47 +918,36 @@
         DEFAULT.channels);
       const spacer = make('span', 'pgs-spacer');
 
-      // Live on with a change not rendered yet renders it; turning it on alone does not.
-      const liveToggle = toggle('Live', () => live, (v) => {
-        live = v;
-        try { sessionStorage.setItem(LIVE_KEY, v ? '1' : '0'); } catch { /* the default next time */ }
-        if (!v) { clearTimeout(liveTimer); liveTimer = null; }
-      }, () => {
-        if (live && isDirty()) {
-          pending = true;
-          schedule();
-        }
-      });
-      liveToggle.title = 'Render about 0.3 s after each change. Off: press Render';
+      playBtn = btn('Start audio', 'pgs-live-play primary');
+      playBtn.title = 'Continuous audio. Parameters change without rendering a file.';
+      playBtn.setAttribute('aria-pressed', 'false');
+      playBtn.addEventListener('click', () => { if (engine) engine.toggle(structuredClone(patch)); });
 
-      renderBtn = btn('Render', 'pgs-render');
-      renderBtn.title = 'Render the signal now';
+      renderBtn = btn('Create WAV', 'pgs-render');
+      renderBtn.title = 'Create a finite audio file with these settings and open it in Audio';
       renderBtn.addEventListener('click', () => {
-        clearTimeout(liveTimer);
-        liveTimer = null;
-        pending = false;
         render(true);
       });
 
       bar.append(
         presetWrap,
-        field('Length', select('Length', LENGTHS.map((s) => [s, `${s} s`]),
+        field('WAV length', select('Length', LENGTHS.map((s) => [s, `${s} s`]),
           () => patch.seconds, (v) => { patch.seconds = Number(v); }, DEFAULT.seconds)),
         field('Rate', select('Rate', RATES, () => patch.rate, (v) => { patch.rate = Number(v); }, DEFAULT.rate)),
         levelKnob,
         masterKnob,
-        toggle('Normalize', () => patch.normalize, (v) => { patch.normalize = v; }),
+        toggle('Normalize WAV', () => patch.normalize, (v) => { patch.normalize = v; }),
         channels,
-        field('Seam', select('Seam', SEAMS, () => patch.seam_ms, (v) => { patch.seam_ms = Number(v); },
+        field('WAV seam', select('Seam', SEAMS, () => patch.seam_ms, (v) => { patch.seam_ms = Number(v); },
           DEFAULT.seam_ms)),
         spacer,
-        liveToggle,
+        playBtn,
         renderBtn,
       );
       infoEl = make('div', 'pgs-info');
       infoEl.setAttribute('role', 'status');
       infoEl.setAttribute('aria-live', 'polite');
-      setInfo('Not rendered yet. Press Render, or change a setting with Live on.');
+      setInfo('Ready. Start audio to hear changes immediately.');
 
       // The source panels: one of them shows at a time, in the scrolling region.
       panels = {
@@ -731,11 +966,8 @@
 
       box.append(bodyEl);
 
-      // The scope is optional: without it the sources take the whole width.
+      // Routed waveforms are shown in Analyzer.
       scope = null;
-      if (V.SignalScope) {
-        try { scope = V.SignalScope.create(scopeBox); } catch { scope = null; }
-      }
       bodyEl.classList.toggle('no-scope', !scope);
       applySource();
       syncAll();
@@ -754,30 +986,41 @@
       if (destroyed) return;
       shown = !!on;
       if (scope) scope.show(shown);
+      if (engine) engine.show(shown);
       if (!shown) {
-        clearTimeout(liveTimer);
-        liveTimer = null;
         stopRecPoll();
         return;
       }
       if (recPending) startRecPoll();
-      // A change left waiting when the tab was hidden is rendered now (nothing else renders on show).
-      if (live && pending) schedule();
     }
 
     function destroy() {
       destroyed = true;
-      clearTimeout(liveTimer);
-      liveTimer = null;
       stopRecPoll();
       openMenu(false);
       if (scope) scope.destroy();
+      if (engine) engine.destroy();
       scope = null;
       box.textContent = '';
     }
 
     build();
-    return { show, destroy };
+    if (V.SignalPlayer && host.live && host.liveStatus) {
+      engine = V.SignalPlayer.create(host, liveState, (p) => { if (scope) scope.setPreview(p); }, (e) => V.toast(e, true));
+      engine.update(structuredClone(patch));
+    } else if (playBtn) {
+      playBtn.disabled = true;
+      playBtn.title = 'The real-time audio controller is unavailable. Reload VEXT.';
+    }
+    return {
+      show, destroy,
+      start: () => engine ? engine.start(structuredClone(patch)) : Promise.resolve(),
+      stop: () => engine ? engine.stop() : Promise.resolve(),
+      toggle: () => engine ? engine.toggle(structuredClone(patch)) : Promise.resolve(),
+      isPlaying: () => !!(engine?.playing()),
+      state: () => engine ? engine.snapshot() : { on: false },
+      reroute: () => { if (engine?.playing()) engine.update(structuredClone(patch)); },
+    };
   }
 
   V.PlaygroundSignal = {
