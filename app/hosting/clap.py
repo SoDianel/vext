@@ -1,6 +1,6 @@
 """A minimal CLAP host (the CLAP C ABI, driven through ctypes): load, audio
 processing and the embedded editor. Used by the host worker (app/host_worker.py)
-for `.clap` plugins; it mirrors the part of pedalboard's plugin object the
+for `.clap` plugins; it has the same plugin interface as the other hosts: what the
 worker uses (`name`, `is_instrument`, `__call__(audio, rate, reset)`, `reset()`,
 `show_editor(close_event)`), plus `editor_hwnd`, `close()`, and MIDI:
 `accepts_midi` (a note input port) and `__call__(..., midi=[(frame offset,
@@ -21,12 +21,16 @@ main thread (deactivate/activate), as CLAP requires.
 """
 
 import ctypes
+import math
 import os
 import sys
 import threading
 from ctypes import POINTER, c_bool, c_char, c_char_p, c_double, c_int32, c_int64, c_uint32, c_uint64, c_void_p
 
-from app.hosting import win_editor
+from app.hosting import tempo_hint, win_editor
+
+CLAP_STATE_EXTENSION = b"clap.state"
+
 
 CLAP_NAME_SIZE = 256
 CLAP_PROCESS_ERROR = 0
@@ -36,6 +40,12 @@ CLAP_WINDOW_API_WIN32 = b"win32"
 CLAP_CORE_EVENT_SPACE_ID = 0
 CLAP_EVENT_NOTE_ON, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_MIDI = 0, 1, 10
 CLAP_EVENT_IS_LIVE = 1
+CLAP_EVENT_TRANSPORT = 9
+# transport flags (events.h, clap_transport_flags)
+CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_BEATS_TIMELINE = 1 << 0, 1 << 1
+CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TIME_SIGNATURE = 1 << 2, 1 << 3
+CLAP_TRANSPORT_IS_PLAYING = 1 << 4
+CLAP_BEATTIME_FACTOR = 1 << 31  # clap_beattime and clap_sectime: 31.31 fixed point
 # note dialects (note-ports.h)
 CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI = 1 << 0, 1 << 1
 MAX_EVENTS = 512  # input events per processing block
@@ -140,6 +150,16 @@ class clap_event_note(ctypes.Structure):
 
 class clap_event_midi(ctypes.Structure):
     _fields_ = [("header", clap_event_header), ("port_index", ctypes.c_uint16), ("data", ctypes.c_uint8 * 3)]
+
+
+class clap_event_transport(ctypes.Structure):  # events.h; 104 bytes on 64-bit Windows (checked by the tests)
+    _fields_ = [("header", clap_event_header), ("flags", c_uint32),
+                ("song_pos_beats", c_int64), ("song_pos_seconds", c_int64),
+                ("tempo", c_double), ("tempo_inc", c_double),
+                ("loop_start_beats", c_int64), ("loop_end_beats", c_int64),
+                ("loop_start_seconds", c_int64), ("loop_end_seconds", c_int64),
+                ("bar_start", c_int64), ("bar_number", c_int32),
+                ("tsig_num", ctypes.c_uint16), ("tsig_denom", ctypes.c_uint16)]
 
 
 class clap_note_port_info(ctypes.Structure):
@@ -256,6 +276,17 @@ class clap_host_params(ctypes.Structure):
                 ("request_flush", ctypes.CFUNCTYPE(None, HostP))]
 
 
+class clap_param_info(ctypes.Structure):  # clap/ext/params.h
+    _fields_ = [("id", c_uint32), ("flags", c_uint32), ("cookie", c_void_p), ("name", c_char * CLAP_NAME_SIZE),
+                ("module", c_char * 1024), ("min_value", c_double), ("max_value", c_double),
+                ("default_value", c_double)]
+
+
+class clap_plugin_params(ctypes.Structure):  # only count and get_info: the rest of the table is not read here
+    _fields_ = [("count", ctypes.CFUNCTYPE(c_uint32, PluginP)),
+                ("get_info", ctypes.CFUNCTYPE(c_bool, PluginP, c_uint32, POINTER(clap_param_info)))]
+
+
 class clap_host_simple(ctypes.Structure):  # latency.changed, state.mark_dirty, tail.changed
     _fields_ = [("fn", ctypes.CFUNCTYPE(None, HostP))]
 
@@ -315,13 +346,7 @@ class _Library:
             if not d:
                 continue
             d = d.contents
-            features = []
-            if d.features:
-                for j in range(64):
-                    f = d.features[j]
-                    if f is None:
-                        break
-                    features.append(f.decode("utf-8", "replace"))
+            features = _descriptor_features(d.features)
             out.append({"id": (d.id or b"").decode("utf-8", "replace"),
                         "name": (d.name or b"").decode("utf-8", "replace"),
                         "vendor": (d.vendor or b"").decode("utf-8", "replace"),
@@ -335,6 +360,17 @@ class _Library:
                 self.entry.deinit()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def _descriptor_features(features) -> list[str]:
+    result = []
+    if features:
+        for j in range(64):
+            f = features[j]
+            if f is None:
+                break
+            result.append(f.decode("utf-8", "replace"))
+    return result
 
 
 class ClapPlugin:
@@ -359,6 +395,12 @@ class ClapPlugin:
         self._gui_created = False
         self._close_event: threading.Event | None = None
         self._steady = 0
+        self._tempo = tempo_hint.DEFAULT_BPM
+        self._transport_lock = threading.Lock()  # set_transport (any thread) vs. the audio thread
+        self._playing = False
+        self._project_samples = 0  # song position, advances only while playing
+        self._cont_samples = 0  # continuous sample count, always advances
+        self._transport_ev = clap_event_transport()  # kept alive here; clap_process.transport points at it
         self._timer_ids = iter(range(1, 1 << 30))
         self._lib = _Library(path)
         descriptors = self._lib.descriptors()
@@ -395,31 +437,103 @@ class ClapPlugin:
         self.has_editor = bool(gui and (gui.is_api_supported(p, CLAP_WINDOW_API_WIN32, False)
                                         or gui.is_api_supported(p, CLAP_WINDOW_API_WIN32, True)))
         self._timer_ext = self._extension(b"clap.timer-support", clap_plugin_timer_support)
+        self.tempo_hint = tempo_hint.from_names(self._parameter_names())
         self._alloc()
         self._activate()
 
+    @property
+    def tempo(self) -> float:
+        """The host tempo (BPM) the plugin is given."""
+        return self._tempo
+
+    def set_transport(self, bpm=None, playing=None, position=None) -> None:
+        """Host time (tempo in BPM, play state, position in seconds), seen by the next process call.
+        Thread-safe: taken under _transport_lock, like vst3.py."""
+        with self._transport_lock:
+            clamped = tempo_hint.clamp_bpm(bpm)
+            if clamped is not None:
+                self._tempo = clamped
+            if playing is not None:
+                self._playing = bool(playing)
+            if position is not None:
+                self._project_samples = max(0, int(float(position) * self.sample_rate))
+
+    def _sync_transport(self) -> None:
+        """Fills the one persistent clap_event_transport for the next process call (under _transport_lock)."""
+        with self._transport_lock:
+            ev = self._transport_ev
+            seconds = self._project_samples / max(self.sample_rate, 1)
+            beats = seconds * self._tempo / 60.0
+            bar_beats = 4.0  # 4/4
+            bar_index = math.floor(beats / bar_beats)
+            flags = (CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+                     | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE)
+            if self._playing:
+                flags |= CLAP_TRANSPORT_IS_PLAYING
+            ev.header.size = ctypes.sizeof(clap_event_transport)
+            ev.header.time = 0
+            ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID
+            ev.header.type = CLAP_EVENT_TRANSPORT
+            ev.header.flags = 0
+            ev.flags = flags
+            ev.song_pos_beats = round(beats * CLAP_BEATTIME_FACTOR)
+            ev.song_pos_seconds = round(seconds * CLAP_BEATTIME_FACTOR)
+            ev.tempo = self._tempo
+            ev.tempo_inc = 0.0
+            ev.loop_start_beats = ev.loop_end_beats = 0  # no loop
+            ev.loop_start_seconds = ev.loop_end_seconds = 0
+            ev.bar_start = round(bar_index * bar_beats * CLAP_BEATTIME_FACTOR)
+            ev.bar_number = bar_index
+            ev.tsig_num = 4
+            ev.tsig_denom = 4
+
+    def _advance_transport(self, n: int) -> None:
+        """After n frames: the continuous count always moves, the song position only while playing."""
+        with self._transport_lock:
+            self._cont_samples += n
+            if self._playing:
+                self._project_samples += n
+
+    def _parameter_names(self) -> list[str]:
+        """Titles of the first MAX_PARAMS parameters (clap.params), for tempo_hint. Best effort."""
+        names: list[str] = []
+        try:
+            params = self._extension(b"clap.params", clap_plugin_params)
+            if params is None:
+                return names
+            info = clap_param_info()
+            for index in range(max(0, min(int(params.count(self._p)), tempo_hint.MAX_PARAMS))):
+                if params.get_info(self._p, index, ctypes.byref(info)):
+                    names.append(info.name.decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001 - the names listed so far
+            return names
+        return names
+
     # ---- host side ----
+
+    def _host_callback(self, ftype, fn):
+        def safe(*args):
+            try:
+                return fn(*args)
+            except Exception as e:  # noqa: BLE001 - never unwind into the plugin
+                _log(f"host callback {fn.__name__} failed: {e!r}")
+                return 0 if ftype._restype_ not in (None,) else None
+        callback = ftype(safe)
+        self._keep.append(callback)
+        return callback
+
+    def _host_extension_fields(self, struct, **fns):
+        ftypes = dict(struct._fields_)
+        return struct(**{name: self._host_callback(ftypes[name], fn) for name, fn in fns.items()})
 
     def _build_host(self) -> None:
         H = clap_host
         f = H._fields_
-        typ = {name: t for name, t in f}
+        typ = dict(f)
         self._keep = []  # every callback/struct handed to the plugin stays alive here
 
-        def cb(ftype, fn):
-            def safe(*args):
-                try:
-                    return fn(*args)
-                except Exception as e:  # noqa: BLE001 - never unwind into the plugin
-                    _log(f"host callback {fn.__name__} failed: {e!r}")
-                    return 0 if ftype._restype_ not in (None,) else None
-            c = ftype(safe)
-            self._keep.append(c)
-            return c
-
-        def ext_fields(struct, **fns):
-            ftypes = dict(struct._fields_)
-            return struct(**{name: cb(ftypes[name], fn) for name, fn in fns.items()})
+        cb = self._host_callback
+        ext_fields = self._host_extension_fields
 
         def is_main(_h):
             return self.main.is_main()
@@ -462,7 +576,7 @@ class ClapPlugin:
                                               unregister_timer=unregister_timer),
             b"clap.params": ext_fields(clap_host_params, rescan=nothing, clear=nothing, request_flush=nothing),
             b"clap.latency": ext_fields(clap_host_simple, fn=nothing),
-            b"clap.state": ext_fields(clap_host_simple, fn=nothing),
+            CLAP_STATE_EXTENSION: ext_fields(clap_host_simple, fn=nothing),
             b"clap.tail": ext_fields(clap_host_simple, fn=nothing),
             b"clap.audio-ports": ext_fields(clap_host_audio_ports, is_rescan_flag_supported=lambda _h, _f: False,
                                             rescan=nothing),
@@ -512,6 +626,60 @@ class ClapPlugin:
     def _extension(self, ext_id: bytes, struct):
         ptr = self._plugin.get_extension(self._p, ext_id)
         return ctypes.cast(ptr, POINTER(struct)).contents if ptr else None
+
+    def graph_get_state(self):
+        import base64
+        class Stream(ctypes.Structure):
+            pass
+        write_type = ctypes.CFUNCTYPE(c_int64, POINTER(Stream), c_void_p, c_uint64)
+        Stream._fields_ = [("ctx", c_void_p), ("write", write_type)]
+        class State(ctypes.Structure):
+            _fields_ = [("save", ctypes.CFUNCTYPE(c_bool, PluginP, POINTER(Stream))),
+                        ("load", c_void_p)]
+        chunks = bytearray()
+        def write(_stream, ptr, size):
+            if len(chunks) + size > 64 * 1024 * 1024:
+                return -1
+            chunks.extend(ctypes.string_at(ptr, size))
+            return size
+        callback = write_type(write)
+        stream = Stream(None, callback)
+        with self._lock:
+            state = self._extension(CLAP_STATE_EXTENSION, State)
+            if state is None or not state.save(self._p, ctypes.byref(stream)):
+                raise ClapError("CLAP state capture is unavailable")
+        return {"version": 1, "kind": "clap", "complete": True,
+                "data": base64.b64encode(chunks).decode("ascii")}
+
+    def graph_set_state(self, state):
+        import base64
+        if state.get("version") != 1 or state.get("kind") != "clap":
+            raise ClapError("unsupported CLAP state")
+        data = base64.b64decode(state["data"], validate=True)
+        if len(data) > 64 * 1024 * 1024:
+            raise ClapError("CLAP state is too large")
+        class Stream(ctypes.Structure):
+            pass
+        read_type = ctypes.CFUNCTYPE(c_int64, POINTER(Stream), c_void_p, c_uint64)
+        Stream._fields_ = [("ctx", c_void_p), ("read", read_type)]
+        class State(ctypes.Structure):
+            _fields_ = [("save", c_void_p),
+                        ("load", ctypes.CFUNCTYPE(c_bool, PluginP, POINTER(Stream)))]
+        position = 0
+        def read(_stream, ptr, size):
+            nonlocal position
+            count = min(size, len(data) - position)
+            if count:
+                ctypes.memmove(ptr, data[position:position + count], count)
+                position += count
+            return count
+        callback = read_type(read)
+        stream = Stream(None, callback)
+        with self._lock:
+            extension = self._extension(CLAP_STATE_EXTENSION, State)
+            if extension is None or not extension.load(self._p, ctypes.byref(stream)):
+                raise ClapError("CLAP state restore failed")
+        return {"complete": True}
 
     def _ports(self) -> None:
         ports = self._extension(b"clap.audio-ports", clap_plugin_audio_ports)
@@ -599,6 +767,7 @@ class ClapPlugin:
                                      audio_inputs_count=len(self._in_ports), audio_outputs_count=len(self._out_ports),
                                      in_events=ctypes.pointer(self._in_events),
                                      out_events=ctypes.pointer(self._out_events))
+        self._process.transport = ctypes.addressof(self._transport_ev)  # persistent; refilled per process call
 
     def _activate(self) -> None:
         """Main thread."""
@@ -628,7 +797,9 @@ class ClapPlugin:
         """The plugin asked for it (request_restart): deactivate + activate, on
         the main thread. While audio runs, the audio thread first stops
         processing (see __call__) and then asks for this."""
-        with self._lock:
+        if not self._lock.acquire(timeout=0.5):
+            return
+        try:
             if self._processing or not self._restart_requested:
                 return
             self._restart_requested = False
@@ -636,17 +807,23 @@ class ClapPlugin:
             self._ports()
             self._alloc()
             self._activate()
+        finally:
+            self._lock.release()
 
     # ---- audio ----
 
     def reset(self) -> None:
-        with self._lock:
+        if not self._lock.acquire(timeout=0.5):
+            return
+        try:
             if self._active:
                 self._plugin.reset(self._p)
+        finally:
+            self._lock.release()
 
     def __call__(self, audio, sample_rate, reset: bool = False, midi=None):
-        """(channels, n) float32 in, (2, n) float32 out; like pedalboard's plugin
-        call. `midi`: [(frame offset, bytes)] channel messages for this block."""
+        """(channels, n) float32 in, (2, n) float32 out; like the other hosts'
+        plugin call. `midi`: [(frame offset, bytes)] channel messages for this block."""
         np = self._np
         audio = np.asarray(audio, dtype=np.float32)
         if audio.ndim == 1:
@@ -662,10 +839,14 @@ class ClapPlugin:
                 self._stop_processing()  # audio thread, as CLAP wants
 
             def apply():
-                with self._lock:
+                if not self._lock.acquire(timeout=0.5):
+                    return
+                try:
                     self._deactivate()
                     self.sample_rate = rate
                     self._activate()
+                finally:
+                    self._lock.release()
 
             self.main.call(apply)
         n_total = audio.shape[1]
@@ -679,20 +860,10 @@ class ClapPlugin:
                 self._plugin.reset(self._p)
             for start in range(0, n_total, self.MAX_BLOCK):
                 n = min(self.MAX_BLOCK, n_total - start)
-                chunk = audio[:, start:start + n]
-                for data, _ptrs in self._in_arrays:
-                    data[:, :n] = 0.0
-                if self._main_in is not None:
-                    data = self._in_arrays[self._main_in][0]
-                    if data.shape[0] == 1:
-                        data[0, :n] = chunk.mean(axis=0)
-                    else:
-                        data[0, :n] = chunk[0]
-                        data[1, :n] = chunk[1] if chunk.shape[0] > 1 else chunk[0]
-                for data, _ptrs in self._out_arrays:
-                    data[:, :n] = 0.0
+                self._prepare_buffers(audio[:, start:start + n], n)
                 self._process.frames_count = n
                 self._process.steady_time = self._steady
+                self._sync_transport()
                 if midi:
                     self._fill_events(midi, start, n)
                 try:
@@ -700,13 +871,30 @@ class ClapPlugin:
                 finally:
                     self._ev_count = 0
                 self._steady += n
+                self._advance_transport(n)
                 if status == CLAP_PROCESS_ERROR:
                     continue  # silence for this block
-                if self._main_out is not None:
-                    data = self._out_arrays[self._main_out][0]
-                    out[0, start:start + n] = data[0, :n]
-                    out[1, start:start + n] = data[1 if data.shape[0] > 1 else 0, :n]
+                self._take_output(out, start, n)
         return out
+
+    def _prepare_buffers(self, chunk, n):
+        for data, _ptrs in self._in_arrays:
+            data[:, :n] = 0.0
+        if self._main_in is not None:
+            data = self._in_arrays[self._main_in][0]
+            if data.shape[0] == 1:
+                data[0, :n] = chunk.mean(axis=0)
+            else:
+                data[0, :n] = chunk[0]
+                data[1, :n] = chunk[1] if chunk.shape[0] > 1 else chunk[0]
+        for data, _ptrs in self._out_arrays:
+            data[:, :n] = 0.0
+
+    def _take_output(self, out, start, n):
+        if self._main_out is not None:
+            data = self._out_arrays[self._main_out][0]
+            out[0, start:start + n] = data[0, :n]
+            out[1, start:start + n] = data[1 if data.shape[0] > 1 else 0, :n]
 
     # ---- editor ----
 
@@ -765,7 +953,7 @@ class ClapPlugin:
                 alive = lambda: not close_event.is_set() and not window.closed  # noqa: E731
             else:
                 # Floating: the plugin owns its window; the worker finds it
-                # (biggest window of the process), like pedalboard's.
+                # (biggest window of the process).
                 self.floating_editor = True
                 gui.suggest_title(p, self.name.encode("utf-8"))
                 gui.show(p)
@@ -807,15 +995,22 @@ class ClapPlugin:
             self._lib.close()
 
 
+def _exact_descriptor(descriptors, low) -> dict | None:
+    for key in ("name", "id"):
+        for d in descriptors:
+            if d[key].lower() == low:
+                return d
+    return None
+
+
 def _pick(descriptors: list[dict], wanted: str | None) -> dict | None:
     if len(descriptors) == 1 and not wanted:
         return descriptors[0]
     if wanted:
         low = wanted.lower()
-        for key in ("name", "id"):
-            for d in descriptors:
-                if d[key].lower() == low:
-                    return d
+        exact = _exact_descriptor(descriptors, low)
+        if exact is not None:
+            return exact
         for d in descriptors:
             if d["name"].lower().startswith(low) or low.startswith(d["name"].lower()):
                 return d
