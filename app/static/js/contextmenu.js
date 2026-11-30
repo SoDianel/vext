@@ -4,10 +4,10 @@
 //
 // Every entry mirrors a button of the plugin detail modal (showPluginModal in app.js): the same API
 // calls, toasts, confirmation text and disabled rules, so the menu never allows something the modal
-// refuses. Classic script; it talks to the app only through window.VEXT (see the shared UI spec,
+// refuses. Classic script; it talks to the app only through globalThis.VEXT (see the shared UI spec,
 // "Context menu contract") and exposes VEXT.contextMenu = { openForPlugin(id, opts), close() }.
 (() => {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   // No app runtime (or this file already ran once, see the double-execution note in app.js).
   if (!V || V.contextMenu) return;
 
@@ -33,7 +33,7 @@
 
   const esc = (v) => (typeof V.escHtml === 'function'
     ? V.escHtml(v)
-    : String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])));
+    : String(v ?? '').replaceAll(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])));
   const isTauri = () => typeof V.isTauri === 'function' && V.isTauri();
   const currentSection = () => { try { return V.currentSection ? V.currentSection() : null; } catch { return null; } };
 
@@ -54,22 +54,32 @@
 
   // Same disabled rules as the modal's buttons: nothing new may be proposed while an action is pending
   // or applied-but-unresolved, and an Unorganizable plugin is pinned to its install path.
+  function playgroundMenuEntry(p) {
+    return !['FL-NATIVE', 'AAX'].includes(p.format) && (p.hostable || (p.host_issue && p.host_issue.code !== 'format')) && {
+        label: p.hostable ? 'Test in Playground' : 'Try again in Playground', icon: 'play',
+        disabled: p.hostable || p.host_issue.retry ? '' : `Can't be opened in the Playground: ${p.host_issue.reason}.`,
+        run: () => { V.closeModal(); V.navigate('playground', { pluginId: p.id }); },
+      };
+  }
+
   function buildEntries(p, settings) {
     const a = p.action_status;
-    const busy = a
-      ? `A ${a.action} action is ${a.applied ? 'applied but not resolved yet' : 'already proposed'} for this plugin. Resolve it first (Actions / Quarantine).`
-      : '';
+    let busyMessage;
+
+    if (a) {
+      busyMessage = `A ${a.action} action is ${a.applied ? 'applied but not resolved yet' : 'already proposed'} for this plugin. Resolve it first (Actions / Quarantine).`;
+    } else {
+      busyMessage = '';
+    }
+
+    const busy = busyMessage;
     const pinned = p.fl_cloud ? 'Unorganizable plugin — must stay at its install path' : '';
     const tauri = isTauri();
     const list = [
       { label: 'Details', icon: 'info', isDefault: true, run: () => V.showPluginModal(p.id) },
       // Same rule as the plugin sheet: hidden for formats no host loads (FL-native, AAX); disabled
       // with the reason for the other plugins that can't open, unless a retry may help (`retry`).
-      (p.hostable || (p.host_issue && p.host_issue.code !== 'format')) && {
-        label: p.hostable ? 'Test in Playground' : 'Try again in Playground', icon: 'play',
-        disabled: p.hostable || p.host_issue.retry ? '' : `Can't be opened in the Playground: ${p.host_issue.reason}.`,
-        run: () => { V.closeModal(); V.navigate('playground', { pluginId: p.id }); },
-      },
+      playgroundMenuEntry(p),
       { label: 'Edit metadata', icon: 'edit', run: () => V.showPluginEditForm(p) },
       {
         label: 'Research with AI', icon: 'research',
@@ -105,7 +115,6 @@
         run: () => ignore(p),
       },
     ].filter(Boolean);
-    // Hidden entries can leave separators at an edge or two in a row.
     return list.filter((e, i) => e !== SEP || (i > 0 && i < list.length - 1 && list[i - 1] !== SEP));
   }
 
@@ -177,23 +186,30 @@
   // edges aligned). Optional: trigger (focus returns there), target (outlined while open), keyboard
   // (true = highlight the first entry, as when opened from the keyboard).
   function openForPlugin(id, opts = {}) {
-    id = parseInt(id, 10);
+    id = Number.parseInt(id, 10);
     if (!id) return;
     close(false);
     const my = ++token;
     pluginId = id;
     const anchorEl = opts.anchor instanceof Element ? opts.anchor : null;
-    anchor = anchorEl ? { rect: anchorEl.getBoundingClientRect() }
-      : Number.isFinite(opts.x) && Number.isFinite(opts.y) ? { x: opts.x, y: opts.y }
-      : { x: Math.round(innerWidth / 2 - 120), y: Math.round(innerHeight / 3) };
+    let anchorPosition;
+
+    if (anchorEl) {
+      anchorPosition = { rect: anchorEl.getBoundingClientRect() };
+    } else if (Number.isFinite(opts.x) && Number.isFinite(opts.y)) {
+      anchorPosition = { x: opts.x, y: opts.y };
+    } else {
+      anchorPosition = { x: Math.round(innerWidth / 2 - 120), y: Math.round(innerHeight / 3) };
+    }
+
+    anchor = anchorPosition;
     trigger = opts.trigger || anchorEl || document.activeElement;
     target = opts.target || null;
     section = currentSection();
     const keyboard = !!opts.keyboard;
 
     if (target) target.classList.add('cm-target');
-    if (trigger && trigger.classList && trigger.classList.contains('row-menu-btn')) trigger.setAttribute('aria-expanded', 'true');
-    // The row's hover description would otherwise float over the menu.
+    if (trigger?.classList?.contains('row-menu-btn')) trigger.setAttribute('aria-expanded', 'true');
     const tip = document.getElementById('hover-tooltip');
     if (tip) tip.style.display = 'none';
 
@@ -212,7 +228,6 @@
     loadingTimer = setTimeout(() => {
       if (my === token) show('<div class="cm-loading" role="none"><span class="cm-spinner"></span>Loading…</div>', [], keyboard);
     }, LOADING_DELAY);
-    // Leaving the section (sidebar, VEXT.navigate, anything) closes the menu; no event is needed for it.
     watchTimer = setInterval(() => { if (menu && currentSection() !== section) close(false); }, 250);
 
     Promise.all([
@@ -225,21 +240,24 @@
       const sub = [p.format, p.vendor].filter(Boolean).join(' · ');
       const head = `<div class="cm-head" aria-hidden="true"><div class="cm-name">${esc(p.name)}</div>` +
         (sub ? `<div class="cm-sub">${esc(sub)}</div>` : '') + '</div>';
+      const extra = opts.extra || V.metadata?.extra(id) || [];
       const list = buildEntries(p, settings || {});
+      if (extra.length) list.push(SEP, ...extra);
       show(head + list.map(entryHtml).join(''), list, keyboard);
     }, (err) => {
       if (my !== token) return;
       clearTimeout(loadingTimer);
-      show(`<div class="cm-error" role="none">Couldn't load this plugin.<span>${esc(err && err.message || err)}</span></div>`, [], keyboard);
+      show(`<div class="cm-error" role="none">Couldn't load this plugin.<span>${esc(err?.message || err)}</span></div>`, [], keyboard);
     });
   }
 
   const entryHtml = (e, i) => {
     if (e === SEP) return '<div class="cm-sep" role="separator"></div>';
     const title = e.disabled || e.hint;
+    const titleAttribute = title ? ` title="${esc(title)}"` : '';
     return `<button type="button" class="cm-item${e.danger ? ' is-danger' : ''}${e.isDefault ? ' is-default' : ''}" ` +
       `role="menuitem" tabindex="-1" data-cm="${i}"${e.disabled ? ' aria-disabled="true"' : ''}` +
-      `${title ? ` title="${esc(title)}"` : ''}>${icon(e.icon)}<span class="cm-label">${esc(e.label)}</span></button>`;
+      `${titleAttribute}>${icon(e.icon)}<span class="cm-label">${esc(e.label)}</span></button>`;
   };
 
   function show(html, list, keyboard) {
@@ -258,6 +276,16 @@
 
   // Native-menu placement: from the pointer it opens down-right and flips left/up at the window
   // edges; from "⋯" it hangs below the button (above it when there is no room). Always clamped.
+  function avoidNativeArea(x, y, w, h, vw, vh) {
+    const nat = typeof V.nativeArea === 'function' ? V.nativeArea() : null;
+    if (nat && x < nat.x + nat.width && x + w > nat.x && y < nat.y + nat.height && y + h > nat.y) {
+      if (nat.x + nat.width + MARGIN + w <= vw - MARGIN) x = nat.x + nat.width + MARGIN;
+      else if (nat.x - MARGIN - w >= MARGIN) x = nat.x - MARGIN - w;
+      else if (nat.y + nat.height + MARGIN + h <= vh - MARGIN) y = nat.y + nat.height + MARGIN;
+    }
+    return { x, y };
+  }
+
   function place() {
     if (!menu || !anchor) return;
     const vw = document.documentElement.clientWidth;
@@ -282,12 +310,7 @@
     // A native view (the Playground's browser) would have to hide under the menu: move the menu
     // beside it when there's room: right side first (the plugin list is there in Side layout),
     // then left, then under it (Stacked layout).
-    const nat = typeof V.nativeArea === 'function' ? V.nativeArea() : null;
-    if (nat && x < nat.x + nat.width && x + w > nat.x && y < nat.y + nat.height && y + h > nat.y) {
-      if (nat.x + nat.width + MARGIN + w <= vw - MARGIN) x = nat.x + nat.width + MARGIN;
-      else if (nat.x - MARGIN - w >= MARGIN) x = nat.x - MARGIN - w;
-      else if (nat.y + nat.height + MARGIN + h <= vh - MARGIN) y = nat.y + nat.height + MARGIN;
-    }
+    ({ x, y } = avoidNativeArea(x, y, w, h, vw, vh));
     menu.style.left = x + 'px';
     menu.style.top = y + 'px';
     menu.style.transformOrigin = `${Math.min(Math.max(ax - x, 0), w)}px ${Math.min(Math.max(ay - y, 0), h)}px`;
@@ -303,15 +326,22 @@
     clearTimeout(loadingTimer);
     clearInterval(watchTimer);
     listen(false);
-    const back = !restoreFocus ? null
-      : trigger && trigger.isConnected ? trigger
-      : document.querySelector(`.row-menu-btn[data-plugin-id="${pluginId}"]`);   // the list re-rendered meanwhile
+    let returnFocusTarget;
+
+    if (restoreFocus) {
+      returnFocusTarget = trigger?.isConnected ? trigger
+        : document.querySelector(`.row-menu-btn[data-plugin-id="${pluginId}"]`);
+    } else {
+      returnFocusTarget = null;
+    }
+
+    const back = returnFocusTarget;
     menu.remove();
     menu = null;
     items = [];
     entries = [];
     if (target) target.classList.remove('cm-target');
-    if (trigger && trigger.classList && trigger.classList.contains('row-menu-btn')) trigger.setAttribute('aria-expanded', 'false');
+    if (trigger?.classList?.contains('row-menu-btn')) trigger.setAttribute('aria-expanded', 'false');
     trigger = target = anchor = null;
     if (back && typeof back.focus === 'function') back.focus({ preventScroll: true });
   }
@@ -354,7 +384,7 @@
   function onOutsidePointerDown(e) {
     if (!outside(e)) return;
     // Pressing the "⋯" that opened this menu closes it; its click must not reopen it right away.
-    const ownBtn = trigger && trigger.classList && trigger.classList.contains('row-menu-btn') && trigger.contains(e.target);
+    const ownBtn = trigger?.classList?.contains('row-menu-btn') && trigger.contains(e.target);
     suppress = ownBtn ? { btn: trigger, at: Date.now() } : null;
     close(false);
   }
@@ -373,10 +403,18 @@
     if (el) activate(el);
   }
 
+  function focusByInitial(k, i) {
+    const ch = k.toLowerCase();
+    for (let n = 1; n <= items.length; n++) {
+      const el = items[(i + n + items.length) % items.length];
+      if (el.textContent.trim().toLowerCase().startsWith(ch)) { el.focus({ preventScroll: true }); break; }
+    }
+  }
+
   function onKey(e) {
     if (!menu) return;
     const k = e.key;
-    if (k === 'Escape' || k === 'Tab') {
+    if (['Escape', 'Tab'].includes(k)) {
       e.preventDefault();
       e.stopPropagation();   // one Escape closes only the menu, not a modal underneath
       close(true);
@@ -384,18 +422,19 @@
     }
     if (menu.classList.contains('is-pending')) return;
     const i = items.indexOf(document.activeElement);
-    if (k === 'ArrowDown') focusItem(i < 0 ? 0 : i + 1);
-    else if (k === 'ArrowUp') focusItem(i < 0 ? -1 : i - 1);
-    else if (k === 'Home' || k === 'PageUp') focusItem(0);
-    else if (k === 'End' || k === 'PageDown') focusItem(-1);
-    else if (k === 'Enter' || k === ' ') { if (i >= 0) activate(items[i]); }
+    const navTarget = {
+      ArrowDown: i + 1,
+      ArrowUp: Math.max(-1, i - 1),
+      Home: 0,
+      PageUp: 0,
+      End: -1,
+      PageDown: -1,
+    };
+    if (Object.hasOwn(navTarget, k)) focusItem(navTarget[k]);
+    else if (['Enter', ' '].includes(k)) { if (i >= 0) activate(items[i]); }
     else if (k.length === 1 && /\S/.test(k) && !e.ctrlKey && !e.metaKey && !e.altKey) {
       // Type-ahead: the next entry starting with that letter.
-      const ch = k.toLowerCase();
-      for (let n = 1; n <= items.length; n++) {
-        const el = items[(i + n + items.length) % items.length];
-        if (el.textContent.trim().toLowerCase().startsWith(ch)) { el.focus({ preventScroll: true }); break; }
-      }
+      focusByInitial(k, i);
     } else return;
     e.preventDefault();
     e.stopPropagation();
@@ -410,7 +449,7 @@
     if (!sel || sel.isCollapsed || !sel.toString().trim()) return false;
     for (let i = 0; i < sel.rangeCount; i++) {
       const range = sel.getRangeAt(i);
-      if (e.button !== 2) { if (range.intersectsNode(e.target)) return true; continue; }
+      if (e.button !== 2) { if (range.intersectsNode(e.target)) { return true; } continue; }
       for (const r of range.getClientRects()) {
         if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) return true;
       }
@@ -420,7 +459,7 @@
 
   document.addEventListener('contextmenu', (e) => {
     if (e.defaultPrevented || !(e.target instanceof Element)) return;
-    if (menu && menu.contains(e.target)) return;
+    if (menu?.contains(e.target)) return;
     const host = e.target.closest('[data-plugin-id]');
     if (!host || keepNativeMenu(e)) return;
     e.preventDefault();
@@ -443,12 +482,12 @@
     if (!btn) return;
     e.preventDefault();
     e.stopPropagation();
-    const justClosed = suppress && suppress.btn === btn && Date.now() - suppress.at < 1000;
+    const justClosed = suppress?.btn === btn && Date.now() - suppress.at < 1000;
     suppress = null;
     if (justClosed) return;
     if (menu && trigger === btn) { close(true); return; }
     const host = btn.closest('[data-plugin-id]');
-    openForPlugin(btn.dataset.pluginId || (host && host.dataset.pluginId), {
+    openForPlugin(btn.dataset.pluginId || (host?.dataset.pluginId), {
       anchor: btn,
       trigger: btn,
       target: btn.closest('[data-plugin-id]:not(.row-menu-btn)'),

@@ -6,6 +6,177 @@ All notable changes to VEXT are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A plugin chip next to Bubble mode in the header, on every tab, while a plugin's window is open: a click shows or minimizes the plugin, the same as its minimize button. Its equalizer moves while the plugin runs.
+- The plugin window's info button (i) shows the plugin's buffer size, CPU use and dropouts, with a warning when the plugin cannot keep up in real time. The Playground no longer shows the buffer line.
+
+- Configuration > DAWs > VEXT controller script: the card now shows "FL MIDI setup" (the VEXT input and output Port numbers read from FL Studio's settings) and, when they are not set up correctly, numbered steps. Connection messages now name the exact FL MIDI setting (for example, the VEXT input and output must share one Port number) instead of only "no heartbeat received".
+
+- Release and portable artifacts now carry the VEXT MIDI helper, static driver payload, manifest, and host library.
+
+- Configuration > DAWs > VEXT controller script: the card now shows the VEXT MIDI port driver state and offers, after a successful script install, an explicit "Install MIDI port" consent (UAC is asked by the helper only); "Install / repair MIDI port" and "Remove MIDI port" stay available in the card.
+
+- Actions > Organize: multiple selection. Each card (and each Unorganizable row) has a checkbox; a toolbar gives Select all, Clear selection, a live count and Propose / Mark / Unmark for the selected rows only. Shift+click selects a range, Ctrl/Cmd+A selects all visible, Esc clears.
+
+- Actions > Organize: "Mark Unorganizable" on each card (and "Mark all listed as Unorganizable"), with an
+  "Unorganizable plugins" list below to unmark them again; a marked plugin stays where it is installed.
+- Configuration > DAWs > Pro Tools: a new switch, "I don't use Pro Tools: offer to quarantine my AAX
+  plugins". When it is on, Actions > Cleanup has an "AAX plugins" section that lists every AAX plugin
+  (whether or not Pro Tools is installed) with "Propose quarantine for all listed"; the proposals are
+  applied from Actions > Pending like any other, and quarantined plugins can be restored from the Quarantine
+  tab. Off by default; it only lists, nothing is proposed or moved until you ask.
+- New plugins show up within seconds. When the plugin-folder watcher sees only new installs (nothing
+  removed or updated, up to 200 plugins), it catalogs just those plugins on their own and refreshes the
+  plug-in list at once, instead of waiting for a full scan that re-walks every folder and every plugin (about
+  40 s for ~1,000 plugins). The full scan still runs a few seconds later for what only it does (relocations,
+  quarantine proposals, whole-catalog upkeep), and takes over immediately if a new entry can't be cataloged
+  alone. The Log now shows the timeline ("Plugin watch: started", "N new plugin(s) found, adding them now",
+  "N plugin(s) added in X s").
+
+### Changed
+
+- Editor render diagnostics are written to logs/worker-stderr.log.
+- Startup splash: opaque dark card instead of a fully transparent window, with a smaller logo and a taller loading bar.
+- Hidden Playground browser audio is no longer cut: the browser is never closed or paused because of
+  inactivity (the idle close and its `browser_idle_close_s` setting were removed). Hidden memory trimming
+  applies only when the backend explicitly reports no audio activity.
+
+- The plugin-folder watcher starts checking 1 s after the backend is up (was 3 s).
+
+- FL Studio's Plugin database is no longer given visible backup folders (`Organization.vext-backup-…`,
+  `Thumbnails.vext-backup-…`). Organization, thumbnail and resize changes now run in place inside a
+  private, crash-recoverable transaction (journal under VEXT's data folder): on success nothing is left
+  behind, on failure the files are restored byte for byte. An FL-native plugin's original thumbnail is
+  kept privately before VEXT first replaces it; other thumbnails are not kept. Older backup folders are
+  not deleted automatically; Configuration > Storage lists them as "Old VEXT backups (from earlier
+  versions)". See docs/FILE_SAFETY.md.
+
+- VST3 plugins (and Waves, through their WaveShell VST3) are now hosted exclusively by VEXT's own VST3 host;
+  `pedalboard` was removed. The per-plugin VST3 "route" fallback (`vst3-routes.json`, `--vst3-route`) is gone
+  because there is one route. Plugin state saved by the old host still restores (JUCE state blobs are read
+  natively). Waves shell listings no longer load every plugin (seconds instead of ~20 s).
+
+### Removed
+
+- The `pedalboard` dependency (requirements, PyInstaller spec, third-party notices).
+- Experimental FL Native hosting, its adapter and workers, and the FLEX pack cache feature.
+  FL-NATIVE entries remain catalog-only and unavailable to open, like AAX.
+  Official FL Studio VSTi plugins continue to open through the normal VST2/VST3 hosts.
+- Playground BPM/metronome controls, automatic tempo detection and their API routes.
+- Removed Full Screen from the plugin container.
+
+### Fixed
+
+- Waves plugins whose window is a web view (for example Sync Vx) no longer open black in VEXT's frame. Their window is no longer cloaked before the plugin attaches (it was only hidden after that), and the render diagnostic no longer claims such a plugin "paints black" (a screen capture is needed to see Chromium surfaces).
+
+- Fixed the header plugin chip not restoring a minimized plugin ('current webview is not a WebviewWindow').
+- Waves plugins offered only by the ARA shell (e.g. Sync Vx) now open; stale "channel layout" failures from the old host no longer block Doppler, Enigma and GTR Solo Tool Rack Mono/Stereo.
+- Plugin editors are now told their size after opening and repainted after reveal and after restoring from minimize (helps editors that opened black, e.g. Sync Vx).
+
+### Added
+
+- FL Studio connection status, setup, exact preset loading and native preset drag
+  are available from the floating library bubble. Loads confirm the FL destination;
+  drag uses the uniquely matched Installed preset without requiring the controller.
+- Actions > Metadata has Vendor, Type, Categories, Links and Pictures sections,
+  each with filters, search, sorting, range/keyboard selection and scoped actions.
+  Re-scan, Re-analyze, Re-investigate and Re-capture work on one plugin, selected
+  plugins, everything listed or the whole section, with exact eligibility and
+  AI-call previews. Background jobs can be stopped; interrupted jobs offer Resume.
+- Replaced and removed plugin pictures keep five backups per plugin with Undo;
+  these backups can be cleared from Configuration > Storage. Waves pictures copied
+  from a bundle are marked Carried over and can be reviewed, removed or re-captured.
+  New scans leave each Waves plugin's picture empty until captured or chosen.
+  Mono/Stereo variants of the same plugin can share one capture; different plugins
+  in the bundle keep separate pictures. Stale VEXT thumbnails in FL are refreshed
+  only when requested.
+- Every Waves variant shows its bundle size; library and dashboard totals count
+  each bundle once. Metadata counts no longer count ambiguous vendors twice.
+- Optional FL Database tools replace FL Studio Sync. Organization uses Installed
+  Generators/Effects, preserves Vendor/Category folders and matches thumbnails
+  through `.nfo` `ps_file_filename_0`. New is never consumed. Missing-catalog lists
+  are informational, without dashboard warnings.
+- Adding, editing or enabling a scan path in Configuration starts an automatic scan
+  right away (when automatic scanning is on). The VST and VST2 format folders default to
+  `Program Files\Steinberg\VstPlugins` (64-bit) and `Program Files (x86)\Steinberg\VstPlugins`
+  (32-bit); folders shared by several rows are read once.
+- Waves plugins stay current by themselves, with no refresh button: a background thread
+  fingerprints what decides which plugins the Waves shell offers (Waves Central's license file,
+  the installed bundles, the shell file) and, when that changes, lists the shell again in a
+  worker process (about 20 seconds, off every request and scan). A scan runs only when the
+  plugins offered differ, so licensing, deactivating or installing a Waves plugin shows up in
+  the library within about a minute.
+- The backend starts about 2.5 seconds faster (about 1.5 s to its first answer instead of
+  3.9 s): it ships unpacked (`vext-backend.exe` with an `_internal` folder beside it) instead of
+  as a one-file executable that unpacked 72 MB on every start. Plugin host workers start from
+  the same executable and benefit too.
+- Startup work the first screen doesn't need (location tracking, picture recovery, AI agent
+  checks, old-setting clean-up) runs on a background thread, the folder watcher waits 3 seconds
+  before its first pass, and the database waits up to 30 seconds for a lock instead of 5, since
+  several background threads share it.
+- Waves plugins are listed one by one like FL Studio and every other DAW lists them: each
+  plugin a WaveShell offers ("C1 comp Mono", "C1 comp Stereo", "Q3 Stereo", ...) is its own
+  row with its own picture, instead of one row per bundle ("C1"). Existing bundle copies
+  are marked for review; new variants start without a picture. The shell is listed once
+  (about 20 seconds, cached); a bundle whose shell isn't listed yet, or that the shell doesn't
+  offer, stays one row. FL Database matches FL's Waves records to these rows by shell version
+  and name ("Mono/Stereo" is "Mono-Stereo" in FL's names).
+- Several AI investigations can run at once (up to 6), for different lists or different
+  plugins of one list, each with its own Stop. A plugin already queued or running in another
+  investigation of the same kind is left out of a new one.
+- Metadata lists can select plugins: tick rows, or "Select listed", then "Investigate selected"
+  (also for ones already tried).
+- AAX plugins that Avid ships with Pro Tools (ChannelStrip, DownMixer, ...) are named by
+  their file instead of all being listed as "Pro Tools".
+- Support libraries are no longer cataloged as plugins: a VST2 `.dll` with no VST2 entry
+  point (iZotope's `iZRelay.dll`, "Relay (Core)", which `Relay.dll` loads) is skipped.
+- Configuration > MIDI redesigned: the styles were scoped to the Audio pane only, so the
+  MIDI and Performance panes were unstyled. Inputs are selectable cards and the keyboard
+  options sit in their own rows.
+- AAX library visibility follows the detected Pro Tools installation automatically.
+  Its files and metadata are retained, without a cleanup warning.
+- Signal now generates continuous audio in native blocks, directly or through an effect.
+  Knob changes preserve playback and phase; Record and Analyzer use the live stream.
+  Creating a finite WAV is a separate action. Source power icons are centered.
+- Signal designer: animated waveform cards, source power and phase-invert buttons,
+  larger scaled knobs, a live unison voice diagram, noise spectrum/stereo cards,
+  and an impulse timing/polarity preview. Keyboard editing and reduced motion are supported.
+- Fruity Dance follows Playground playback and BPM in its native character window.
+  The character is owned by the plugin editor and hidden with it without activating
+  another window. Picture capture includes the settings editor only.
+- FL Slayer's editor now opens. Its 32-bit engine runs in FL Studio's installed plugin bridge (ilbridge.exe), the only child process the native editor worker may start; it ends with the worker.
+- FL Slayer now plays audio and MIDI through its bridge. Its pinned wrapper ignored the generic time-signature call, leaving the bridged engine's signature at zero and causing the remote bridge process to divide by zero and disconnect; VEXT now drives the wrapper's own signature setter instead, and primes one silent block on resume so the first note is not lost. Wasp and Wasp XT stay unavailable: their x64 files are notices without an engine.
+- FLEX's editor now opens. It needed one more host call intercepted (PathFileExistsW) so its shared-codec check doesn't show an invisible hard-error dialog.
+- FLEX's Library and Play tabs now show all eight installed factory packs (Core Synths, Core 808s, Arksun Cityscape, General Midi Library, Melodic Techno, Mobile Synth Pluck, Mobile Tuned 808 Bass, Olbaid Compendium) with real preset names and macro-knob labels, copied read-only from the FL Studio installation.
+- FLEX now plays audio and MIDI. Its channel volume started at zero until a native event supplied it; VEXT now sends that event on activation. Factory presets load in the background, so the very first note can be silent until loading finishes.
+- FLEX no longer closes when opening an installed factory pack or the Store. Five of the eight installed packs weren't recognized by the adapter's pack resolver; the Store page looked up optional cached demo audio through a path selector the adapter didn't know and treated as fatal. Demo playback/download, installing, purchasing and account services remain unavailable.
+- FLEX no longer closes partway through some presets that build in another installed FL effect (for example Maximus, Fruity WaveShaper, Fruity Love Philter, EQUO, Fruity Flangus, Fruity Convolver). VEXT now resolves any such dependency by its real installed name rather than one hardcoded case, and stops re-copying the same already-prepared effect data on every request, which could otherwise run out of room after enough preset changes in one session and fail a later, previously-working preset.
+- FLEX now also shows some of the FLEX packs you already downloaded to this PC (Documents\Image-Line\FLEX\Packs), alongside the installed factory packs: VEXT validates each pack once against a pinned checksum, keeps its own read-only copy, and checks for added, updated or removed packs whenever it starts, when those folders change and when you press Re-index now in FL Database, which shows each step. Not every downloaded pack is included — some require an Image-Line account to use even though the file is already on disk, and VEXT never fakes an account to unlock them, so those stay unavailable. Nothing is downloaded and FL Studio's folders are never modified.
+
+### Fixed
+
+- Waves plugins now open through the WaveShell that actually offers them (e.g. AudioTrack, VEQ3, VComp via the 17.1 shell) instead of always the newest one.
+
+- Waves plugins that only take a mono input (Doppler Mono/Stereo, Enigma Mono/Stereo and similar) now open: VEXT's VST3 host tries stereo, the plugin's own channel counts and default arrangement, then mono-in/stereo-out, mono-in/mono-out and stereo-in/mono-out, feeds a mono input the L/R mean, duplicates a mono output to both channels and logs the arrangement it chose.
+
+- Configuration > DAWs > VEXT MIDI port: "Install / repair MIDI port" now installs the port when it is not installed (it used to run a repair that did nothing), the button reads "Install MIDI port" or "Repair MIDI port" from the verified driver state, and a success message appears only after the port is confirmed installed or removed.
+
+- VEXT MIDI port install no longer fails with "manifest.json is not valid JSON": the payload manifest is written as UTF-8 without a BOM, and the installer also accepts a leading BOM.
+
+- VEXT MIDI port is installed under `%ProgramData%\VEXTMIDI` instead of `Program Files\VEXT MIDI`: Windows does not load a MIDI driver registered from a path with a space, so the port never appeared. The installer refuses any registered path with a space or quote, its folders get an exact admin-only ACL with an Administrators owner, and an older Program Files install must be removed with uninstall before installing again.
+- The green "FL" badge is gone from library rows: FL integration lives in the FL Database tab.
+- The "Clear" button of the filter dropdowns sits at the top, beside the search box, instead of
+  at the bottom of a long list.
+- Plugin relocations preserve catalog identity, pictures and picture provenance.
+  Old path-keyed pictures can be recovered. Folder analysis covers external moves,
+  offline removals, FL database records and thumbnails, with short debouncing and
+  a periodic fallback. New organization previews are required after folder changes.
+- Automatic plugin detection catches installs completed while VEXT was closed or
+  restarting, and installs a concurrent scan missed before it finished.
+- Autogun's **Enter preset number** opens a text dialog instead of stopping its plugin worker.
+  Cancel leaves the current preset number unchanged. Native modal-idle callbacks no longer flood the log.
+
 ## [0.9.0-beta.1] - 2026-11-08
 
 First beta testing candidate. VEXT began as a private tool and is free software under GPL-3.0-or-later.
@@ -117,10 +288,10 @@ The stable 1.0.0 release has not been announced. Experimental FL native support 
   Its browser header restores the full app with the current page and Playground session preserved,
   including after opening the Playground's embedded browser. VEXT
   starts in the full interface. Hover or click the bubble to open the
-  complete FL preset index inside the bubble: categories or vendors with counts, Effects / Instruments scope,
-  search of the full `.fst` index, and Cards, List or Compact list views (remembered). It lists FL's Installed
-  plugin database only, so presets are not duplicated; ones without a VEXT picture show their filed copy's.
-  The header shows Connected, Waiting or FL closed. Click a plugin to send it to FL, or drag it in.
+  VEXT's plugin catalog inside the bubble with category and maker filters, type scope,
+  search, and Cards, List or Compact views. The header shows Connected, Waiting or FL closed;
+  setup controls manage the MIDI port and controller. Click a plugin to load its matched
+  Installed FL preset after destination confirmation, or drag the exact preset into FL.
 - FL controller errors and tracebacks appear in the Log, with the preset and build context, an error badge and
   duplicate suppression.
 - **Branches, builds and releases**: pull-request CI, rebase-only merges and protected linear history on `main`.

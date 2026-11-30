@@ -22,33 +22,36 @@
 // already been declared" on the first top-level const/let/function below and
 // aborts the whole file. Wrapping everything in an IIFE behind this flag makes
 // a second execution a harmless no-op instead of a crash.
-if (!window.__VEXT_APP_LOADED__) {
-window.__VEXT_APP_LOADED__ = true;
+if (!globalThis.__VEXT_APP_LOADED__) {
+globalThis.__VEXT_APP_LOADED__ = true;
 // window.__VEXT__ = { apiBase, token } is set before this script runs: by the desktop
 // shell (an initialization script, per launch) or by the backend when it serves this
 // page (injected into index.html). Without it, the old guess still applies.
 const API_BASE = (() => {
-  const given = window.__VEXT__ && window.__VEXT__.apiBase;
+  const given = globalThis.__VEXT__?.apiBase;
   if (given) return String(given).replace(/\/+$/, '');
-  const tauri = !!window.__TAURI__ || /(^|\.)tauri\.localhost$/i.test(location.hostname);
+  const tauri = !!globalThis.__TAURI__ || /(^|\.)tauri\.localhost$/i.test(location.hostname);
   return !tauri && /^https?:$/.test(location.protocol) && location.host ? location.origin : 'http://localhost:8000';
 })();
 
 // The backend refuses every write (any method but GET) that doesn't carry this
 // launch's token, so a web page open in the in-app browser, or anywhere else on
 // this PC, can't drive the local API. Reads stay token-free (<img> needs that).
-const apiToken = () => (window.__VEXT__ && window.__VEXT__.token) || '';
+const apiToken = () => globalThis.__VEXT__?.token || '';
+let backendReadyPromise = null;
+const backendReady = () => backendReadyPromise || (backendReadyPromise = waitForBackend());
 
 const api = async (path, opts) => {
-  const method = String((opts && opts.method) || 'GET').toUpperCase();
+  if (isTauri() && !await backendReady()) throw new Error('The backend is still starting. Reload VEXT to retry.');
+  const method = String(opts?.method || 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD' && apiToken()) {
-    const headers = new Headers((opts && opts.headers) || {});
+    const headers = new Headers(opts?.headers || {});
     headers.set('X-VEXT-Token', apiToken());
     opts = { ...opts, headers };
   }
   const res = await fetch(API_BASE + path, opts);
   // Any write to a setting makes the cached GET /api/settings stale (see settings()).
-  if (opts && opts.method && opts.method !== 'GET' && path.startsWith('/api/settings')) settingsCache = null;
+  if (opts?.method && opts.method !== 'GET' && path.startsWith('/api/settings')) settingsCache = null;
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
     const err = new Error(body.detail || res.statusText);
@@ -74,7 +77,7 @@ function settings(force = false) {
 
 // Visual effects (js/fx.js, loaded after this file): VEXT.fx once it's there, else null.
 // Every call site below does the plain thing without it, or when effects are off.
-const fx = () => (window.VEXT && window.VEXT.fx) || null;
+const fx = () => globalThis.VEXT?.fx || null;
 // Rewrites a list; with effects on, its items glide to their new places (FLIP).
 const fxFlip = (el, mutate, opts) => { const f = fx(); if (f) f.flip(el, mutate, opts); else mutate(); };
 // Lets a row or card leave before its list is reloaded.
@@ -99,6 +102,12 @@ const toast = (msg, isError = false) => {
 // normal DOM/JS, nothing synchronous or native-dialog-based involved.
 // In-app text prompt (native prompt()/confirm() freeze inside the desktop shell; see confirmDialog).
 // Resolves to the trimmed text, or null when cancelled.
+function finishDialog(root, onKey, resolve, result) {
+  root.innerHTML = '';
+  document.removeEventListener('keydown', onKey);
+  resolve(result);
+}
+
 function promptDialog(message, placeholder = '') {
   return new Promise((resolve) => {
     const root = document.getElementById('confirm-root');
@@ -114,11 +123,7 @@ function promptDialog(message, placeholder = '') {
         </form>
       </div>`;
     const input = document.getElementById('prompt-input');
-    const finish = (result) => {
-      root.innerHTML = '';
-      document.removeEventListener('keydown', onKey);
-      resolve(result);
-    };
+    const finish = (result) => finishDialog(root, onKey, resolve, result);
     const onKey = (e) => { if (e.key === 'Escape') finish(null); };
     document.addEventListener('keydown', onKey);
     document.getElementById('prompt-form').onsubmit = (e) => { e.preventDefault(); finish(input.value.trim() || null); };
@@ -131,7 +136,7 @@ function promptDialog(message, placeholder = '') {
 function confirmDialog(message) {
   return new Promise((resolve) => {
     const root = document.getElementById('confirm-root');
-    const esc = String(message).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const esc = String(message).replaceAll('&', '&amp;').replaceAll('<', '&lt;');
     root.innerHTML = `
       <div class="modal-backdrop" id="confirm-backdrop">
         <div class="modal">
@@ -143,11 +148,7 @@ function confirmDialog(message) {
         </div>
       </div>
     `;
-    const finish = (result) => {
-      root.innerHTML = '';
-      document.removeEventListener('keydown', onKey);
-      resolve(result);
-    };
+    const finish = (result) => finishDialog(root, onKey, resolve, result);
     const onKey = (e) => { if (e.key === 'Escape') finish(false); };
     document.addEventListener('keydown', onKey);
     document.getElementById('confirm-ok').onclick = () => finish(true);
@@ -208,7 +209,8 @@ function cropDialog(src, title = 'Crop the picture') {
         left: `${img.offsetLeft + r.x / k}px`, top: `${img.offsetTop + r.y / k}px`,
         width: `${r.w / k}px`, height: `${r.h / k}px`,
       });
-      sizeEl.textContent = `${r.w} × ${r.h} px${whole() ? ' (whole picture)' : ` of ${W} × ${H}`}`;
+      const pictureExtent = whole() ? ' (whole picture)' : ` of ${W} × ${H}`;
+      sizeEl.textContent = `${r.w} × ${r.h} px${pictureExtent}`;
       document.getElementById('crop-ok').disabled = whole();
     };
     // A pointer position, in picture pixels (clamped to the picture).
@@ -262,7 +264,7 @@ function cropDialog(src, title = 'Crop the picture') {
       paint();
     });
     const endDrag = () => {
-      if (drag && drag.mode === 'new' && r.w < 4 && r.h < 4) r = { x: 0, y: 0, w: W, h: H }; // a click, not a drag
+      if (drag?.mode === 'new' && r.w < 4 && r.h < 4) r = { x: 0, y: 0, w: W, h: H }; // a click, not a drag
       drag = null;
       paint();
     };
@@ -312,7 +314,7 @@ function cropDialog(src, title = 'Crop the picture') {
 // Administrator (the same as right-clicking "Run as Administrator").
 async function handleActionError(err) {
   const msg = err?.message || String(err);
-  if (err && err.folder) {
+  if (err?.folder) {
     const ask = `${msg}\n\nAllow VEXT to manage ${err.folder}? Windows asks for permission once; after that, VEXT `
       + 'can move, organize and delete plugins there without running as Administrator. (Other programs you run '
       + 'could then change files there too.)';
@@ -327,10 +329,10 @@ async function handleActionError(err) {
       return;
     }
   }
-  const isPermissionError = !!(err && err.folder) || /permission denied|access is denied|read-only attribute|restrictive ACL/i.test(msg);
+  const isPermissionError = !!err?.folder || /permission denied|access is denied|read-only attribute|restrictive ACL/i.test(msg);
   if (isPermissionError && isTauri()) {
     if (await confirmDialog(msg + '\n\nRelaunch this app as Administrator and try again?')) {
-      window.__TAURI__.core.invoke('relaunch_elevated').catch(e => toast('Could not relaunch elevated: ' + e, true));
+      globalThis.__TAURI__.core.invoke('relaunch_elevated').catch(e => toast('Could not relaunch elevated: ' + e, true));
       return;
     }
   }
@@ -345,10 +347,12 @@ const fmtSize = (n) => {
   return `${n.toFixed(i === 0 ? 0 : 1)}${units[i]}`;
 };
 
-const escHtml = (v) => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const escHtml = (v) => String(v ?? '').replaceAll(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 const statusBadge = (status) => {
-  const cls = status === 'ok' ? 'ok' : status === 'corrupted' ? 'danger' : 'warn';
+  let cls = 'warn';
+  if (status === 'ok') cls = 'ok';
+  else if (status === 'corrupted') cls = 'danger';
   return `<span class="badge ${cls}">${status}</span>`;
 };
 
@@ -369,10 +373,10 @@ function hostPathToFolderFileUrl(hostPath) {
 // in Explorer, file selected" via the opener plugin — window.__TAURI__ is only
 // present there (withGlobalTauri: true in tauri.conf.json), so the plain browser
 // version of this same page still falls back to the best-effort file:// link.
-const isTauri = () => typeof window !== 'undefined' && !!window.__TAURI__;
+const isTauri = () => globalThis.window !== undefined && !!globalThis.__TAURI__;
 
 async function revealInExplorer(hostPath) {
-  await window.__TAURI__.core.invoke('plugin:opener|reveal_item_in_dir', { paths: [hostPath] });
+  await globalThis.__TAURI__.core.invoke('plugin:opener|reveal_item_in_dir', { paths: [hostPath] });
 }
 
 // A plain <a target="_blank"> doesn't hand off to the OS's real default
@@ -396,14 +400,14 @@ document.addEventListener('click', async (e) => {
   if (!vendorLink || !isTauri()) return;
   e.preventDefault();
   try {
-    await window.__TAURI__.core.invoke('plugin:opener|open_url', { url: vendorLink.href });
+    await globalThis.__TAURI__.core.invoke('plugin:opener|open_url', { url: vendorLink.href });
   } catch (err) {
     toast('Could not open link: ' + err, true);
   }
 }, true);
 
 function pathActions(hostPath) {
-  const esc = hostPath.replace(/"/g, '&quot;');
+  const esc = hostPath.replaceAll('"', '&quot;');
   const openBtn = isTauri()
     ? `<button type="button" class="path-btn" data-reveal-path="${esc}">📂 Open in Explorer</button>`
     : `<a class="path-btn" href="${hostPathToFolderFileUrl(hostPath)}" target="_blank" rel="noopener noreferrer" ` +
@@ -452,8 +456,8 @@ const vendorCell = (r) => {
   const inferredTag = r.vendor_source === 'inferred' ? ' <span class="tag">inferred</span>' : '';
   let warnBadge = '';
   if (r.vendor_status === 'deprecated' || r.vendor_status === 'down') {
-    warnBadge = `<span class="vendor-warn-badge" data-warn-vendor="${r.vendor.replace(/"/g, '&quot;')}" ` +
-      `data-warn-status="${r.vendor_status}" data-warn-note="${(r.vendor_status_note || '').replace(/"/g, '&quot;')}"></span>`;
+    warnBadge = `<span class="vendor-warn-badge" data-warn-vendor="${r.vendor.replaceAll('"', '&quot;')}" ` +
+      `data-warn-status="${r.vendor_status}" data-warn-note="${(r.vendor_status_note || '').replaceAll('"', '&quot;')}"></span>`;
   }
   return label + inferredTag + warnBadge;
 };
@@ -469,21 +473,20 @@ const vendorCell = (r) => {
 // vendor's website (see vendorCell), so the two are visibly different.
 const storeIcon = (r) => {
   if (!r.store_url) return '';
-  const url = String(r.store_url).replace(/"/g, '&quot;');
+  const url = String(r.store_url).replaceAll('"', '&quot;');
   return `<a class="vendor-link store-icon" href="${url}" target="_blank" rel="noopener noreferrer" ` +
-    `title="Open this plugin's store page&#10;${url}" aria-label="Open store page for ${String(r.name).replace(/"/g, '&quot;')}" ` +
+    `title="Open this plugin's store page&#10;${url}" aria-label="Open store page for ${String(r.name).replaceAll('"', '&quot;')}" ` +
     `onclick="event.stopPropagation()"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" ` +
     `stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">` +
     `<path d="M2.5 5.5h11l-.8 8h-9.4z"/><path d="M5.5 5.5V4a2.5 2.5 0 0 1 5 0v1.5"/></svg></a>`;
 };
-const bitBadge = (r) => r.bitness
-  ? ` <span class="tag bits" title="${r.bitness}-bit binary (read from the PE header).">x${r.bitness === 64 ? '64' : '86'}</span>`
-  : '';
+const bitBadge = (r) => {
+  if (!r.bitness) return '';
+  const architecture = r.bitness === 64 ? '64' : '86';
+  return ` <span class="tag bits" title="${r.bitness}-bit binary (read from the PE header).">x${architecture}</span>`;
+};
 const flCloudBadge = (r) => r.fl_cloud
   ? ` <span class="tag fl-cloud" title="Unorganizable — pinned to its install path; never moved, deduped or quarantined.">☁ Unorganizable</span>`
-  : '';
-const flBadge = (r) => r.fl_detected
-  ? ` <span class="tag fl-detected" title="Also found in FL Studio's own plugin database${r.fl_name ? ' as “' + r.fl_name + '”' : ''}.">FL</span>`
   : '';
 
 // Every row, tile or card that stands for ONE plugin carries data-plugin-id and ends
@@ -495,9 +498,9 @@ const rowMenuBtn = (id) =>
 
 // Without the context-menu module the ⋯ button still does something useful: open the details.
 document.addEventListener('click', (e) => {
-  const btn = e.target.closest && e.target.closest('.row-menu-btn');
-  if (!btn || (window.VEXT && window.VEXT.contextMenu)) return;
-  const id = parseInt(btn.dataset.pluginId, 10);
+  const btn = e.target.closest?.('.row-menu-btn');
+  if (!btn || globalThis.VEXT?.contextMenu) return;
+  const id = Number.parseInt(btn.dataset.pluginId, 10);
   if (id) showPluginModal(id);
 });
 
@@ -509,7 +512,7 @@ document.addEventListener('click', (e) => {
 // opened from the button at the foot of the sidebar.
 const SECTION_TITLES = {
   dashboard: 'Dashboard', playground: 'Playground', analyzer: 'Analyzer', scan: 'Scan', database: 'Database',
-  actions: 'Actions', quarantine: 'Quarantine', flsync: 'FL Studio Sync', config: 'Configuration', logs: 'Log',
+  actions: 'Actions', quarantine: 'Quarantine', flsync: 'FL Database', config: 'Configuration', logs: 'Log',
 };
 const SHELL_SECTIONS = {
   scan: (params) => loadScanSection(params),
@@ -518,8 +521,10 @@ const SHELL_SECTIONS = {
   quarantine: () => loadQuarantine(),
   // Only exists while FL Studio is installed (the sidebar hides it otherwise, see applyFlStudioPresence).
   // The page itself is js/flsync.js (Organize) and js/flsync-check.js (Check & fix).
-  flsync: () => settings().then(s => (s.fl_studio_installed
-    ? (window.VEXT.flSync ? window.VEXT.flSync.load() : null) : navigate('dashboard'))),
+  flsync: () => settings().then(s => {
+    if (!s.fl_studio_installed) return navigate('dashboard');
+    return globalThis.VEXT.flDatabase ? globalThis.VEXT.flDatabase.load() : null;
+  }),
   config: (params) => showConfigPane(params.pane || configPane),
   logs: () => loadLogsSection(),
 };
@@ -563,7 +568,7 @@ function loadSection(section, params = {}) {
   }
   if (!SHELL_SECTIONS[section]) { moduleRootOrPlaceholder(section); return; }
   // Synchronously, so a pane is set up (or left) in the same order navigate() was called.
-  const fail = (e) => toast((e && e.message) || String(e), true);
+  const fail = (e) => toast(e?.message || String(e), true);
   try {
     const r = SHELL_SECTIONS[section](params);
     if (r && typeof r.catch === 'function') r.catch(fail);
@@ -633,19 +638,16 @@ document.getElementById('config-btn').addEventListener('click', () => {
 // (remembered across restarts), else Pending. {focus: 'duplicates'|'flagged'} scrolls
 // Cleanup to that subsection.
 const ACTION_GROUPS = ['pending', 'cleanup', 'organize', 'metadata'];
-const METADATA_CHIPS = ['vendor', 'inferred', 'ambiguous', 'type', 'categories', 'links', 'picture'];
 const storedPick = (key, allowed, fallback) => {
   try { const v = localStorage.getItem(key); return allowed.includes(v) ? v : fallback; } catch { return fallback; }
 };
 let actionsGroup = storedPick('pa-actions-group', ACTION_GROUPS, 'pending');
-let metadataChip = storedPick('pa-metadata-chip', METADATA_CHIPS, 'vendor');
 
 function loadActionsSection(params = {}) {
-  if (METADATA_CHIPS.includes(params.chip)) { metadataChip = params.chip; actionsGroup = 'metadata'; }
+  if (params.chip || params.section) actionsGroup = 'metadata';
   if (ACTION_GROUPS.includes(params.group)) actionsGroup = params.group;
   try {
     localStorage.setItem('pa-actions-group', actionsGroup);
-    localStorage.setItem('pa-metadata-chip', metadataChip);
   } catch { /* storage unavailable */ }
   document.querySelectorAll('#actions-groups button[data-group]').forEach(b => {
     const on = b.dataset.group === actionsGroup;
@@ -653,37 +655,27 @@ function loadActionsSection(params = {}) {
     b.setAttribute('aria-selected', String(on));
   });
   document.querySelectorAll('#panel-actions .actions-group').forEach(g => g.classList.toggle('active', g.dataset.group === actionsGroup));
-  document.querySelectorAll('#metadata-chips button[data-chip]').forEach(b => {
-    const on = b.dataset.chip === metadataChip;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-selected', String(on));
-  });
-  document.querySelectorAll('#panel-actions .metadata-pane').forEach(p => p.classList.toggle('active', p.dataset.chip === metadataChip));
 
   if (actionsGroup === 'pending') return loadActions();
   if (actionsGroup === 'cleanup') {
-    return Promise.all([loadCleanup(), loadFlagged()]).then(() => {
-      const to = { duplicates: 'cleanup-duplicates', flagged: 'cleanup-flagged' }[params.focus];
+    return Promise.all([loadCleanup(), loadFlagged(), loadAaxCleanup()]).then(() => {
+      const to = { duplicates: 'cleanup-duplicates', flagged: 'cleanup-flagged', aax: 'cleanup-aax' }[params.focus];
       if (to) document.getElementById(to).scrollIntoView({ block: 'start' });
     });
   }
   if (actionsGroup === 'organize') return loadOrganize();
-  return metadataChip === 'ambiguous' ? loadAmbiguous() : loadReview(metadataChip);
+  return globalThis.VEXT.metadata.load(params);
 }
 
 document.querySelectorAll('#actions-groups button[data-group]').forEach(b => {
   b.addEventListener('click', () => navigate('actions', { group: b.dataset.group }));
 });
-document.querySelectorAll('#metadata-chips button[data-chip]').forEach(b => {
-  b.addEventListener('click', () => navigate('actions', { group: 'metadata', chip: b.dataset.chip }));
-});
-
 // ---------- configuration panes ----------
 // Configuration is split into panes so one long list doesn't have to be scrolled
 // past to reach the rest. Each pane loads when it's shown. Audio comes from
 // js/audio-settings.js (registered as 'config-audio'): load() when its pane is
 // shown, unload() when the pane or Configuration is left.
-const CONFIG_PANES = ['general', 'locations', 'daws', 'audio', 'midi', 'performance', 'ai', 'ignored', 'outofscope', 'registry', 'storage'];
+const CONFIG_PANES = new Set(['general', 'locations', 'daws', 'audio', 'midi', 'performance', 'ai', 'ignored', 'outofscope', 'registry', 'storage']);
 // Panes drawn by js/audio-settings.js ('config-audio'): one part each, in its own root.
 const AUDIO_MODULE_PANES = { audio: 'config-audio-root', midi: 'config-midi-root', performance: 'config-performance-root' };
 const CONFIG_LOADERS = {
@@ -694,7 +686,7 @@ const CONFIG_LOADERS = {
   ignored: () => loadConfigIgnored(),
   outofscope: () => Promise.all([loadOutOfScope(), loadScopePaths()]),
   // js/config-storage.js: caches and backups, measured, cleared.
-  storage: () => (window.VEXT.configStorage ? window.VEXT.configStorage.load(document.getElementById('config-storage-root')) : null),
+  storage: () => (globalThis.VEXT.configStorage ? globalThis.VEXT.configStorage.load(document.getElementById('config-storage-root')) : null),
 };
 let configPane = 'general';
 let audioPaneShown = false;
@@ -706,7 +698,7 @@ function leaveAudioPane() {
 }
 
 function showConfigPane(pane) {
-  if (!CONFIG_PANES.includes(pane)) pane = 'general';
+  if (!CONFIG_PANES.has(pane)) pane = 'general';
   leaveAudioPane();
   configPane = pane;
   document.querySelectorAll('#config-tabs button[data-pane]').forEach(b => {
@@ -733,7 +725,7 @@ document.querySelectorAll('#config-tabs button[data-pane]').forEach(btn => {
 });
 
 // ---------- FL Studio present? ----------
-// FL Studio Sync (sidebar) and the FL Cloud options only make sense with FL Studio installed.
+// FL Database (sidebar) and the FL Cloud options only make sense with FL Studio installed.
 async function applyFlStudioPresence(force = false) {
   let s;
   try { s = await settings(force); } catch { return; }
@@ -792,7 +784,7 @@ function currentView(section) {
 
 function setView(section, view, opts = {}) {
   const cfg = VIEW_SECTIONS[section];
-  if (!cfg || !cfg.modes.includes(view)) return;
+  if (!cfg?.modes.includes(view)) return;
   const root = document.getElementById(cfg.root);
   const changed = viewModes[section] !== view;
   const update = () => {
@@ -805,7 +797,7 @@ function setView(section, view, opts = {}) {
   };
   // With effects on, the items in view morph into their new shape (rows <-> tiles).
   const f = fx();
-  if (f && changed && opts.animate !== false && root && root.getClientRects().length) f.swap(update, { morph: viewListEl(root) });
+  if (f && changed && opts.animate !== false && root?.getClientRects().length) f.swap(update, { morph: viewListEl(root) });
   else update();
 }
 
@@ -813,7 +805,8 @@ function setView(section, view, opts = {}) {
 // list): the visible one with the most items; they carry data-plugin-id / data-id.
 function viewListEl(root) {
   const lists = [...root.querySelectorAll('#browse-tbody, .card-list, .pg-list')].filter(el => el.getClientRects().length);
-  return lists.sort((a, b) => b.childElementCount - a.childElementCount)[0] || null;
+  lists.sort((a, b) => b.childElementCount - a.childElementCount);
+  return lists[0] || null;
 }
 
 // The selector: one small segmented control, the same in every section.
@@ -822,14 +815,14 @@ function viewToggleHtml(section) {
   if (!cfg) return '';
   const cur = currentView(section);
   return `<div class="view-toggle" role="group" aria-label="${cfg.label}" data-view-for="${section}">` + cfg.modes.map((m) => {
-    const name = (cfg.names && cfg.names[m]) || VIEW_LABELS[m];
+    const name = cfg.names?.[m] || VIEW_LABELS[m];
     return `<button type="button" data-view-mode="${m}" aria-pressed="${m === cur}" aria-label="${name}" title="${name}">` +
       `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor">${VIEW_ICONS[m]}</svg></button>`;
   }).join('') + '</div>';
 }
 
 document.addEventListener('click', (e) => {
-  const b = e.target.closest && e.target.closest('.view-toggle[data-view-for] button[data-view-mode]');
+  const b = e.target.closest?.('.view-toggle[data-view-for] button[data-view-mode]');
   if (b) setView(b.closest('.view-toggle').dataset.viewFor, b.dataset.viewMode);
 });
 (function initViews() {
@@ -847,21 +840,25 @@ document.addEventListener('click', (e) => {
 // one place for every overlay: 'vext:overlay' {open} on document when it changes,
 // and VEXT.overlayOpen() for the current state.
 let overlayIsOpen = false;
+// The fullscreen Patcher is reparented to <body> and covers the whole window the same way
+// a modal does, so it gets a body class to join the same overlay accounting.
+const fullscreenPatcherOpen = () => !!document.body.classList.contains('patcher-fullscreen');
 const overlayOpen = () => !!(document.getElementById('modal-root').childElementCount
   || document.getElementById('confirm-root').childElementCount
   || document.querySelector('#imgsearch-root > *')
-  || document.querySelector('body > .fl-launch-dialog')
-  || document.querySelector('body > .cm'));
+  || document.querySelector('body > .cm')
+  || fullscreenPatcherOpen());
 // Whether an overlay covers the rectangle r ({x, y, width, height}, window coordinates).
-// Modals, confirmations and the image search fill the window; the context menu only covers
-// where it sits, so one opened over the plugin list leaves the browser showing. A menu still
-// pending hasn't been placed yet (contextmenu.js announces it again once it is). offset* are
-// unaffected by the menu's open animation (a scale), unlike getBoundingClientRect.
+// Modals, confirmations, the image search and the fullscreen Patcher fill the window; the
+// context menu only covers where it sits, so one opened over the plugin list leaves the
+// browser showing. A menu still pending hasn't been placed yet (contextmenu.js announces it
+// again once it is). offset* are unaffected by the menu's open animation (a scale), unlike
+// getBoundingClientRect.
 const overlayCovers = (r) => {
   if (document.getElementById('modal-root').childElementCount
     || document.getElementById('confirm-root').childElementCount
-    || document.querySelector('#imgsearch-root > *')) return true;
-  if (document.querySelector('body > .fl-launch-dialog')) return true;
+    || document.querySelector('#imgsearch-root > *')
+    || fullscreenPatcherOpen()) return true;
   return [...document.querySelectorAll('body > .cm:not(.is-pending)')].some((m) => (
     m.offsetLeft < r.x + r.width && m.offsetLeft + m.offsetWidth > r.x
     && m.offsetTop < r.y + r.height && m.offsetTop + m.offsetHeight > r.y));
@@ -874,11 +871,12 @@ const overlayWatch = new MutationObserver(() => {
 });
 overlayWatch.observe(document.getElementById('modal-root'), { childList: true });
 overlayWatch.observe(document.getElementById('confirm-root'), { childList: true });
-overlayWatch.observe(document.body, { childList: true }); // the context menu (.cm) is appended to body
+// The context menu (.cm) is appended to body; the fullscreen Patcher marks body with a class.
+overlayWatch.observe(document.body, { childList: true, attributes: true, attributeFilter: ['class'] });
 
 // ---------- runtime contract for /static/js modules ----------
 // See the shared UI spec: modules use only this object and the DOM.
-window.VEXT = {
+globalThis.VEXT = {
   API_BASE,
   api,
   token: apiToken,
@@ -888,6 +886,7 @@ window.VEXT = {
   escHtml,
   fmtSize,
   confirmDialog,
+  promptDialog,
   handleActionError,
   isTauri,
   showPluginModal,
@@ -964,6 +963,36 @@ document.addEventListener('keydown', (e) => {
 });
 setSidebar();
 
+// ---------- a desktop app, not a web page: no native right-click menu or browser shortcuts ----------
+// Anything with its own right-click menu (contextmenu.js, the Patcher canvas, the Analyzer's panes)
+// already calls preventDefault itself; this is the fallback everywhere else. A reload would desync
+// the Playground's native browser webview from the page underneath it (it isn't part of the page
+// that reloads), on top of just throwing the session away, so it and the other native-browser-only
+// commands (back/forward, save page as, print) are turned off outright rather than left to leak
+// through unmapped.
+document.addEventListener('contextmenu', (e) => {
+  if (e.defaultPrevented || !(e.target instanceof Element)) return;
+  if (e.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+  e.preventDefault();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented) return;
+  const k = e.key;
+  const mod = e.ctrlKey || e.metaKey;
+  const t = e.target instanceof Element ? e.target : null;
+  const editable = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+  if (k === 'F5'
+    || (mod && !e.altKey && (k === 'r' || k === 'R'))                 // reload
+    || (mod && !e.altKey && (k === 's' || k === 'S'))                 // save page as
+    || (mod && !e.altKey && (k === 'p' || k === 'P'))                 // print
+    || (e.altKey && !mod && (k === 'ArrowLeft' || k === 'ArrowRight')) // back / forward
+    || (!editable && !mod && !e.altKey && k === 'Backspace')) {        // back (older browsers)
+    e.preventDefault();
+  }
+}, true);
+
 // ---------- appearance (light / dark / system) ----------
 // "system" stores nothing and removes data-theme, so the stylesheet follows the
 // OS. Light and dark are stored per-user in localStorage. A storage failure
@@ -1012,44 +1041,22 @@ function setNavBadge(id, n, attention, title) {
 }
 
 async function loadStats() {
-  let s, rs;
-  try {
-    [s, rs] = await Promise.all([api('/api/stats'), api('/api/review-summary').catch(() => null)]);
-  } catch { return null; }
+  let s, ms;
+  try { [s, ms] = await Promise.all([api('/api/stats'), api('/api/metadata/summary')]); }
+  catch { return null; }
   lastStats = s;
-  const listed = (kind, fallback) => (rs && rs[kind] ? rs[kind].total : fallback);
-  const c = {
-    pending: s.pending_actions,
-    dedup: s.dedup_candidates,
-    flagged: s.flagged,
-    organize: s.unorganized,
-    vendor: listed('vendor', s.missing_vendor),
-    inferred: listed('inferred_vendor', s.inferred_vendor),
-    ambiguous: s.ambiguous_vendor,
-    type: listed('type', s.missing_type),
-    categories: listed('categories', s.without_categories),
-    links: listed('links', null),
-    picture: listed('picture', null),
-  };
-  c.cleanup = c.dedup + c.flagged;
-  // A missing picture is cosmetic, not a gap to fix: it has its chip count only, outside the
-  // Metadata total and the sidebar badge.
-  c.metadata = METADATA_CHIPS.reduce((n, k) => n + (k === 'picture' ? 0 : (c[k] || 0)), 0);
-  document.querySelectorAll('#panel-actions [data-count]').forEach(el => {
+  const c = { pending: s.pending_actions, dedup: s.dedup_candidates, flagged: s.flagged,
+    organize: s.unorganized, metadata: ms.metadata_total };
+  c.cleanup = c.dedup + c.flagged + (s.aax_cleanup || 0);
+  globalThis.VEXT.metadata?.setSummary(ms);
+  document.querySelectorAll('#actions-groups [data-count]').forEach(el => {
     const v = c[el.dataset.count];
-    const text = v == null ? '' : String(v);
-    const changed = statsShown && el.textContent !== '' && el.textContent !== text;
-    el.textContent = text;
-    el.classList.toggle('zero', !v);
-    if (changed && fx()) fx().pulse(el);
+    el.textContent = v == null ? '' : String(v); el.classList.toggle('zero', !v);
   });
-  const issues = c.cleanup + c.organize + c.metadata;
-  setNavBadge('nav-badge-actions', c.pending + issues, c.pending > 0,
-    `${c.pending} pending · ${c.cleanup} to clean up · ${c.organize} to organize · ${c.metadata} metadata gaps`);
+  setNavBadge('nav-badge-actions', c.pending + c.cleanup + c.organize + c.metadata, c.pending > 0,
+    `${c.pending} pending ? ${c.cleanup} to clean up ? ${c.organize} to organize ? ${c.metadata} metadata gaps`);
   setNavBadge('nav-badge-quarantine', s.quarantined, false, `${s.quarantined} in quarantine`);
-  statsShown = true;
-  loadPictureIndex();
-  return s;
+  statsShown = true; loadPictureIndex(); return s;
 }
 
 // ---------- browse (inside Scan) ----------
@@ -1065,9 +1072,11 @@ function createMultiSelect(containerId, label, onChange) {
   el.innerHTML = `
     <button type="button" class="ms-btn">${label}</button>
     <div class="ms-panel">
-      <input type="text" class="ms-search" placeholder="Filter…">
+      <div class="ms-head">
+        <input type="text" class="ms-search" placeholder="Filter…">
+        <button type="button" class="ms-clear">Clear</button>
+      </div>
       <div class="ms-options"></div>
-      <div class="ms-actions"><button type="button" class="ms-clear">Clear</button></div>
     </div>
   `;
   const btn = el.querySelector('.ms-btn');
@@ -1081,7 +1090,7 @@ function createMultiSelect(containerId, label, onChange) {
     const q = searchEl.value.trim().toLowerCase();
     const visible = q ? allOptions.filter(o => o.label.toLowerCase().includes(q)) : allOptions;
     optionsEl.innerHTML = visible.length ? visible.map(o => `
-      <label class="ms-option"><input type="checkbox" value="${o.value.replace(/"/g, '&quot;')}" ${selected.has(o.value) ? 'checked' : ''}> ${o.label}</label>
+      <label class="ms-option"><input type="checkbox" value="${o.value.replaceAll('"', '&quot;')}" ${selected.has(o.value) ? 'checked' : ''}> ${o.label}</label>
     `).join('') : `<div class="ms-empty">No matches.</div>`;
   }
   function updateButton() {
@@ -1110,7 +1119,18 @@ function createMultiSelect(containerId, label, onChange) {
   });
 
   return {
-    setOptions(opts) { allOptions = opts; renderOptions(); },
+    setOptions(opts) {
+      allOptions = opts;
+      const allowed = new Set(opts.map(o => o.value));
+      for (const value of selected) if (!allowed.has(value)) selected.delete(value);
+      renderOptions(); updateButton();
+    },
+    setSelected(values) {
+      const allowed = new Set(allOptions.map(o => o.value));
+      selected.clear();
+      values.forEach(value => { if (allowed.has(value)) selected.add(value); });
+      renderOptions(); updateButton();
+    },
     getSelected: () => [...selected],
   };
 }
@@ -1130,7 +1150,7 @@ async function initFilters() {
     ['ok', 'needs_review', 'corrupted'].forEach(s => {
       statusSel.innerHTML += `<option value="${s}">${s}</option>`;
     });
-    ['moduleinfo', 'binary', 'installer', 'inferred', 'default'].forEach(v => {
+    ['moduleinfo', 'vst3_factory', 'binary', 'installer', 'inferred', 'default'].forEach(v => {
       vsSel.innerHTML += `<option value="${v}">${v}</option>`;
     });
   }
@@ -1158,7 +1178,7 @@ async function initFilters() {
     vendorOptions.unshift({ value: '', label: `(No vendor) (${missingVendor.count})` });
   }
 
-  msFilters.format.setOptions(['CLAP', 'VST3', 'VST2', 'WAVES', 'AAX', 'FL-NATIVE'].map(f => ({ value: f, label: f })));
+  msFilters.format.setOptions(['CLAP', 'VST3', 'VST2', 'WAVES', 'AAX', 'FL-NATIVE'].filter(f => f !== 'AAX' || stats.aax_visible).map(f => ({ value: f, label: f })));
   msFilters.type.setOptions(types.map(t => ({ value: t.type, label: `${t.type} (${t.count})` })));
   msFilters.category.setOptions(categoryOptions);
   msFilters.vendor.setOptions(vendorOptions);
@@ -1203,7 +1223,10 @@ document.getElementById('f-tags').addEventListener('click', (e) => {
   if (next) browseTags[t] = next; else delete browseTags[t];
   b.dataset.state = next || '';
   b.setAttribute('aria-pressed', next ? 'true' : 'false');
-  b.setAttribute('aria-label', `${b.textContent.trim()}: ${next === 'include' ? 'only these' : next === 'exclude' ? 'without these' : 'any'}`);
+  let stateLabel = 'any';
+  if (next === 'include') stateLabel = 'only these';
+  else if (next === 'exclude') stateLabel = 'without these';
+  b.setAttribute('aria-label', `${b.textContent.trim()}: ${stateLabel}`);
   reloadBrowseSoon();
 });
 
@@ -1248,7 +1271,9 @@ function setBrowseSort(key, dir) {
   if (sel) sel.value = key;
   const dirBtn = document.getElementById('browse-sort-dir');
   if (dirBtn) {
-    const label = key === 'id' ? (dir === 1 ? 'Oldest first' : 'Newest first') : (dir === 1 ? 'Ascending order' : 'Descending order');
+    const chronologicalLabel = dir === 1 ? 'Oldest first' : 'Newest first';
+    const alphabeticalLabel = dir === 1 ? 'Ascending order' : 'Descending order';
+    const label = key === 'id' ? chronologicalLabel : alphabeticalLabel;
     dirBtn.classList.toggle('desc', dir !== 1);
     dirBtn.setAttribute('aria-label', label);
     dirBtn.title = label;
@@ -1271,7 +1296,7 @@ document.getElementById('browse-sort-dir').addEventListener('click', () => setBr
 function renderBrowse(rows) {
   const tbody = document.getElementById('browse-tbody');
   fxFlip(tbody, () => fillBrowse(tbody, rows));
-  const files = rows.reduce((n, r) => n + ((r.copies && r.copies.length) || 1), 0);
+  const files = rows.reduce((n, r) => n + (r.copies?.length || 1), 0);
   document.getElementById('browse-count').textContent = `${rows.length.toLocaleString('en-US')} ${rows.length === 1 ? 'plugin' : 'plugins'}`
     + (files > rows.length ? ` (${files.toLocaleString('en-US')} files)` : '');
 }
@@ -1293,8 +1318,14 @@ function browseFormatCell(r) {
   if (copies.length <= 1) return `<span class="badge">${escHtml(copies.length ? copies[0].label : r.format)}</span>${bitBadge(r)}`;
   return `<span class="fmt-copies">${copies.map(c => {
     const label = `${c.label}${c.bitness === 32 ? ' x86' : ''}`;
-    const tip = `${c.host_path}${c.status !== 'ok' ? ` (${c.status})` : ''}${c.action_status ? ` (${c.action_status.action} ${c.action_status.applied ? 'applied' : 'proposed'})` : ''}`;
-    return `<button type="button" class="badge fmt-copy${c.id === r.id ? ' is-main' : ''}${c.status !== 'ok' ? ' is-flagged' : ''}" data-copy-id="${c.id}" title="${escHtml(tip)}" aria-label="${escHtml(label)}: ${escHtml(c.host_path)}">${escHtml(label)}</button>`;
+    const copyStatus = c.status === 'ok' ? '' : ` (${c.status})`;
+    let actionStatus = '';
+    if (c.action_status) {
+      const appliedLabel = c.action_status.applied ? 'applied' : 'proposed';
+      actionStatus = ` (${c.action_status.action} ${appliedLabel})`;
+    }
+    const tip = `${c.host_path}${copyStatus}${actionStatus}`;
+    return `<button type="button" class="badge fmt-copy${c.id === r.id ? ' is-main' : ''}${c.status === 'ok' ? '' : ' is-flagged'}" data-copy-id="${c.id}" title="${escHtml(tip)}" aria-label="${escHtml(label)}: ${escHtml(c.host_path)}">${escHtml(label)}</button>`;
   }).join('')}</span>`;
 }
 
@@ -1312,13 +1343,13 @@ function fillBrowse(tbody, rows) {
   tbody.innerHTML = rows.map(r => `
     <tr data-id="${r.id}" data-plugin-id="${r.id}">
       <td class="b-pic">${listPictureHtml(r)}</td>
-      <td class="b-name">${storeIcon(r)}<span class="b-title">${escHtml(r.name)}</span>${flBadge(r)}${flCloudBadge(r)}</td>
+      <td class="b-name">${storeIcon(r)}<span class="b-title">${escHtml(r.name)}</span>${flCloudBadge(r)}</td>
       <td class="b-vendor">${vendorCell(r)}</td>
       <td class="b-format">${browseFormatCell(r)}</td>
       <td class="b-type">${escHtml(r.plugin_type) || '<span class="none">-</span>'}</td>
       <td class="b-cats">${browseCats(r)}</td>
       <td class="b-status">${r.status === 'ok' ? '<span class="badge ok st-ok">ok</span>' : statusBadge(r.status)}${actionStatusBadge(r.action_status)}</td>
-      <td class="b-size">${fmtSize(r.size_bytes)}</td>
+      <td class="b-size"${r.size_shared_with > 1 ? ` title="The size of its Waves bundle, shared by ${r.size_shared_with} plugins"` : ''}>${fmtSize(r.size_bytes)}${r.size_shared_with > 1 ? ' <span class="muted">shared</span>' : ''}</td>
       <td class="row-menu-cell">${rowMenuBtn(r.id)}</td>
     </tr>
   `).join('');
@@ -1327,9 +1358,9 @@ function fillBrowse(tbody, rows) {
     tr.addEventListener('click', (e) => {
       if (e.target.closest('.row-menu-btn')) return;
       const copy = e.target.closest('.fmt-copy');
-      showPluginModal(parseInt(copy ? copy.dataset.copyId : tr.dataset.id));
+      showPluginModal(Number.parseInt(copy ? copy.dataset.copyId : tr.dataset.id));
     });
-    tr.addEventListener('mouseenter', (e) => showTooltip(e, parseInt(tr.dataset.id)));
+    tr.addEventListener('mouseenter', (e) => showTooltip(e, Number.parseInt(tr.dataset.id)));
     tr.addEventListener('mousemove', positionTooltip);
     tr.addEventListener('mouseleave', hideTooltip);
   });
@@ -1387,27 +1418,105 @@ let pmTab = 'general';   // the last tab used: reopening after Save / Link stays
 let pmDirty = false;
 let pmCatSel = new Set();
 
+function pluginModalLinkedHtml(p) {
+  const linked = (p.linked || []).map(l => {
+    const architecture = l.bitness === 64 ? '64' : '86';
+    const bitnessLabel = l.bitness ? ' x' + architecture : '';
+    return `<li>${escHtml(l.name)} <span class="muted">${escHtml(l.format)}${bitnessLabel}</span><div class="pm-path muted">${escHtml(l.host_path)}</div></li>`;
+  }).join('');
+  return linked ? `<ul class="pm-linked">${linked}</ul>` : '<p class="hint">Not linked to any other copy.</p>';
+}
+
+function pluginModalHeroFactsHtml(p) {
+  const q = (v) => escHtml(v || '');
+  const sharedSize = p.size_shared_with > 1 ? ` (its Waves bundle, shared by ${p.size_shared_with} plugins)` : '';
+  const heroFacts = [
+    ['Type', p.plugin_type], ['Version', p.version], ['Size', p.size_bytes ? fmtSize(p.size_bytes) + sharedSize : ''],
+  ].filter(([, v]) => v);
+  if (!heroFacts.length) return '';
+  const heroFactRows = heroFacts.map(([k, v]) => `<div><dt>${k}</dt><dd>${q(v)}</dd></div>`).join('');
+  return `<dl class="pm-hero-facts">${heroFactRows}</dl>`;
+}
+
+function pluginModalGeneralFactsHtml(p) {
+  if (p.status === 'ok' && !p.action_status) return '';
+  const q = (v) => escHtml(v || '');
+  const statusFact = p.status === 'ok' ? '' : `<div><dt>Status</dt><dd>${statusBadge(p.status)} ${q(p.status_reason)}</dd></div>`;
+  const actionFact = p.action_status ? `<div><dt>Action</dt><dd>${actionStatusBadge(p.action_status)} ${q(p.action_status.reason)}</dd></div>` : '';
+  return `<dl class="pm-facts pm-general-facts">
+              ${statusFact}
+              ${actionFact}
+            </dl>`;
+}
+
+function pluginModalFlCloudAction(p, flStudio, busy, actionRow) {
+  if (!flStudio) return '';
+  const disabled = !p.fl_cloud && busy ? 'disabled' : '';
+  const markLabel = p.fl_cloud ? 'Unmark' : 'Mark';
+  const markTitle = p.fl_cloud ? 'Unorganizable' : 'Mark as Unorganizable';
+  const markDescription = p.fl_cloud ? 'Pinned to its install path: never moved, deduplicated or quarantined.' : 'For plugins that must stay where they were installed (FL Cloud plugins, for one). Marking keeps VEXT from ever moving it.';
+  const markButton = `<button type="button" id="modal-fl-cloud" ${disabled}>${markLabel}</button>`;
+  return actionRow(markButton, markTitle, markDescription);
+}
+
+function pluginModalSubHtml(p) {
+  const vendor = p.vendor ? vendorCell(p) : '<span class="muted">No vendor</span>';
+  const status = p.status === 'ok' ? '' : ' ' + statusBadge(p.status);
+  const action = p.action_status ? ' ' + actionStatusBadge(p.action_status) : '';
+  return `${vendor}<span class="pm-dot">·</span>${escHtml(p.format)}${bitBadge(p)}${flCloudBadge(p)}${status}${action}`;
+}
+
+function pluginModalUnsetTypeHtml(p, types) {
+  return p.plugin_type && types.some(t => t.name === p.plugin_type) ? '' : '<option value="" selected>Not set</option>';
+}
+
+function pluginModalTypeOptionsHtml(p, types) {
+  const q = (v) => escHtml(v || '');
+  return types.map(t => `<option value="${q(t.name)}" title="${q(t.description)}" ${t.name === p.plugin_type ? 'selected' : ''}>${q(t.name.charAt(0).toUpperCase() + t.name.slice(1))}</option>`).join('');
+}
+
+function pluginModalActionsHtml(p, flStudio) {
+  const q = (v) => escHtml(v || '');
+  const busy = p.action_status ? 'Resolve the pending/unresolved action first' : '';
+  const pinned = p.fl_cloud ? 'Unorganizable plugin — must stay at its install path' : '';
+  const actionRow = (btn, title, text) => `<div class="pm-action"><div class="pm-action-text"><div class="pm-action-title">${title}</div><p class="hint">${text}</p></div>${btn}</div>`;
+  const flCloudAction = pluginModalFlCloudAction(p, flStudio, busy, actionRow);
+  const moveDisabled = busy || pinned ? 'disabled' : '';
+  const moveTitle = q(pinned || busy);
+  const ignoreDisabled = busy ? 'disabled' : '';
+  const reorgBtn = `<button type="button" id="modal-propose-reorg" ${moveDisabled} title="${moveTitle}">Propose</button>`;
+  const reorgDesc = `Moves it into a “${q(p.vendor || 'Unknown')}” subfolder of its format folder.`;
+  const reorgAction = actionRow(reorgBtn, 'Move to its vendor folder', reorgDesc);
+  const quarantineBtn = `<button type="button" class="danger" id="modal-propose-quarantine" ${moveDisabled} title="${moveTitle}">Propose</button>`;
+  const quarantineAction = actionRow(quarantineBtn, 'Quarantine', 'Moves the file to quarantine, where it can be restored or deleted for good later.');
+  const ignoreBtn = `<button type="button" class="danger" id="modal-ignore" ${ignoreDisabled} title="${q(busy)}">Ignore…</button>`;
+  const ignoreAction = actionRow(ignoreBtn, 'Ignore', 'Removes it from the catalog and skips it on future scans. The file itself is never touched.');
+  return `${reorgAction}
+            ${quarantineAction}
+            ${flCloudAction}
+            ${ignoreAction}`;
+}
+
 async function showPluginModal(id, opts = {}) {
   if (opts.tab) pmTab = opts.tab;
   const [p, s] = await Promise.all([api('/api/plugins/' + id), settings().catch(() => ({}))]);
-  if (!window._refCache) await loadReference();
-  const { vendors, types } = window._refCache;
+  if (!globalThis._refCache) await loadReference();
+  const { vendors, types } = globalThis._refCache;
   // Unorganizable (FL Cloud plugins and the like) is only offered when FL Studio is installed.
   const flStudio = !!s.fl_studio_installed;
-  const busy = p.action_status ? 'Resolve the pending/unresolved action first' : '';
-  const pinned = p.fl_cloud ? 'Unorganizable plugin — must stay at its install path' : '';
   const q = (v) => escHtml(v || '');
   pmDirty = false;
-  pmCatSel = new Set((p.categories || []).map(c => c.slug));
-  const guessed = new Set((p.categories || []).filter(c => c.source === 'heuristic').map(c => c.slug));
-  const linked = (p.linked || []).map(l => `<li>${escHtml(l.name)} <span class="muted">${escHtml(l.format)}${l.bitness ? ' x' + (l.bitness === 64 ? '64' : '86') : ''}</span><div class="pm-path muted">${escHtml(l.host_path)}</div></li>`).join('');
-  const actionRow = (btn, title, text) => `<div class="pm-action"><div class="pm-action-text"><div class="pm-action-title">${title}</div><p class="hint">${text}</p></div>${btn}</div>`;
+  const cats = p.categories || [];
+  pmCatSel = new Set(cats.map(c => c.slug));
+  const guessed = new Set(cats.filter(c => c.source === 'heuristic').map(c => c.slug));
   // The hero: the saved picture whole, on a blurred copy of itself (pictureHtml), which also
   // tints the whole header; then the name, the key facts and the way to open it.
   const stamp = Date.now();
-  const heroFacts = [
-    ['Type', p.plugin_type], ['Version', p.version], ['Size', p.size_bytes ? fmtSize(p.size_bytes) : ''],
-  ].filter(([, v]) => v);
+  const heroFactsHtml = pluginModalHeroFactsHtml(p);
+  const generalFacts = pluginModalGeneralFactsHtml(p);
+  const linkRow = (field, label, hint, flag) => linkInputsHtml([{
+    field, label, hint, flag, value: p[field], none: !p[field] && !!p[flag],
+  }]).replace(`data-field="${field}"`, `id="ef-${field.replaceAll('_', '-')}" data-field="${field}"`);
 
   const root = document.getElementById('modal-root');
   root.innerHTML = `
@@ -1417,8 +1526,8 @@ async function showPluginModal(id, opts = {}) {
           ${pictureHtml(p, 'pm-hero-pic', stamp)}
           <div class="pm-hero-text">
             <h2 id="pm-title">${storeIcon(p)}${escHtml(p.name)}</h2>
-            <div class="pm-sub">${p.vendor ? vendorCell(p) : '<span class="muted">No vendor</span>'}<span class="pm-dot">·</span>${escHtml(p.format)}${bitBadge(p)}${flBadge(p)}${flCloudBadge(p)}${p.status !== 'ok' ? ' ' + statusBadge(p.status) : ''}${p.action_status ? ' ' + actionStatusBadge(p.action_status) : ''}</div>
-            ${heroFacts.length ? `<dl class="pm-hero-facts">${heroFacts.map(([k, v]) => `<div><dt>${k}</dt><dd>${q(v)}</dd></div>`).join('')}</dl>` : ''}
+            <div class="pm-sub">${pluginModalSubHtml(p)}</div>
+            ${heroFactsHtml}
             <div class="pm-hero-actions" id="pm-preview"></div>
           </div>
           <button type="button" class="close-x" id="modal-close" aria-label="Close">✕</button>
@@ -1429,10 +1538,7 @@ async function showPluginModal(id, opts = {}) {
         <div class="pm-body">
 
           <section class="pm-pane" data-pm-pane="general">
-            ${p.status !== 'ok' || p.action_status ? `<dl class="pm-facts pm-general-facts">
-              ${p.status !== 'ok' ? `<div><dt>Status</dt><dd>${statusBadge(p.status)} ${q(p.status_reason)}</dd></div>` : ''}
-              ${p.action_status ? `<div><dt>Action</dt><dd>${actionStatusBadge(p.action_status)} ${q(p.action_status.reason)}</dd></div>` : ''}
-            </dl>` : ''}
+            ${generalFacts}
             <div class="edit-form pm-form">
               <div>
                 <label for="ef-name">Name</label>
@@ -1455,8 +1561,8 @@ async function showPluginModal(id, opts = {}) {
                 <label for="ef-type">Type</label>
                 <!-- Fixed types (effect, synth): one per plugin, never added or renamed. -->
                 <select id="ef-type">
-                  ${p.plugin_type && types.some(t => t.name === p.plugin_type) ? '' : '<option value="" selected>Not set</option>'}
-                  ${types.map(t => `<option value="${q(t.name)}" title="${q(t.description)}" ${t.name === p.plugin_type ? 'selected' : ''}>${q(t.name.charAt(0).toUpperCase() + t.name.slice(1))}</option>`).join('')}
+                  ${pluginModalUnsetTypeHtml(p, types)}
+                  ${pluginModalTypeOptionsHtml(p, types)}
                 </select>
               </div>
               <div>
@@ -1482,15 +1588,15 @@ async function showPluginModal(id, opts = {}) {
             <div class="edit-form pm-form">
               <div>
                 <label>Store (the official, current product page, never a reseller)</label>
-                ${linkInputsHtml([{ field: 'store_url', label: 'Store', hint: 'https://…', flag: 'no_store', value: p.store_url, none: !p.store_url && !!p.no_store }]).replace('data-field="store_url"', 'id="ef-store-url" data-field="store_url"')}
+                ${linkRow('store_url', 'Store', 'https://…', 'no_store')}
               </div>
               <div>
                 <label>KVR Audio page</label>
-                ${linkInputsHtml([{ field: 'kvr_url', label: 'KVR', hint: 'https://www.kvraudio.com/product/…', flag: 'no_kvr', value: p.kvr_url, none: !p.kvr_url && !!p.no_kvr }]).replace('data-field="kvr_url"', 'id="ef-kvr-url" data-field="kvr_url"')}
+                ${linkRow('kvr_url', 'KVR', 'https://www.kvraudio.com/product/…', 'no_kvr')}
               </div>
               <div>
                 <label>Equipboard page</label>
-                ${linkInputsHtml([{ field: 'equipboard_url', label: 'Equipboard', hint: 'https://equipboard.com/items/…', flag: 'no_equipboard', value: p.equipboard_url, none: !p.equipboard_url && !!p.no_equipboard }]).replace('data-field="equipboard_url"', 'id="ef-equipboard-url" data-field="equipboard_url"')}
+                ${linkRow('equipboard_url', 'Equipboard', 'https://equipboard.com/items/…', 'no_equipboard')}
               </div>
             </div>
             <p class="hint">"No page" means someone looked and the site has none, so the link is settled rather than missing.
@@ -1501,11 +1607,11 @@ async function showPluginModal(id, opts = {}) {
           <section class="pm-pane" data-pm-pane="files">
             <dl class="pm-facts pm-facts-wide">
               <div><dt>Path</dt><dd><span class="pm-path">${q(p.host_path)}</span> ${pathActions(p.host_path)}</dd></div>
-              <div><dt>Size</dt><dd>${fmtSize(p.size_bytes)}</dd></div>
+              <div><dt>Size</dt><dd>${fmtSize(p.size_bytes)}${p.size_shared_with > 1 ? ` <span class="muted">(its Waves bundle, shared by ${p.size_shared_with} plugins)</span>` : ''}</dd></div>
               <div><dt>Status</dt><dd>${statusBadge(p.status)} ${q(p.status_reason)}</dd></div>
             </dl>
             <h3 class="pm-h3">Same plugin in other formats or bitness</h3>
-            ${linked ? `<ul class="pm-linked">${linked}</ul>` : '<p class="hint">Not linked to any other copy.</p>'}
+            ${pluginModalLinkedHtml(p)}
             <p class="hint">Linking tells VEXT two files are the same plugin when it can't pair them by name and vendor. It only changes grouping; no file moves.</p>
             <div class="fast-add-row">
               <input type="text" id="link-input" data-pm-aux list="link-list" placeholder="Type a plugin name to link…">
@@ -1524,14 +1630,7 @@ async function showPluginModal(id, opts = {}) {
 
           <section class="pm-pane" data-pm-pane="actions">
             <p class="hint">Proposals don't touch any file: they wait in Actions › Pending until you apply them.</p>
-            ${actionRow(`<button type="button" id="modal-propose-reorg" ${busy || pinned ? 'disabled' : ''} title="${q(pinned || busy)}">Propose</button>`,
-              'Move to its vendor folder', `Moves it into a “${q(p.vendor || 'Unknown')}” subfolder of its format folder.`)}
-            ${actionRow(`<button type="button" class="danger" id="modal-propose-quarantine" ${busy || pinned ? 'disabled' : ''} title="${q(pinned || busy)}">Propose</button>`,
-              'Quarantine', 'Moves the file to quarantine, where it can be restored or deleted for good later.')}
-            ${flStudio ? actionRow(`<button type="button" id="modal-fl-cloud" ${!p.fl_cloud && busy ? 'disabled' : ''}>${p.fl_cloud ? 'Unmark' : 'Mark'}</button>`,
-              p.fl_cloud ? 'Unorganizable' : 'Mark as Unorganizable', p.fl_cloud ? 'Pinned to its install path: never moved, deduplicated or quarantined.' : 'For plugins that must stay where they were installed (FL Cloud plugins, for one). Marking keeps VEXT from ever moving it.') : ''}
-            ${actionRow(`<button type="button" class="danger" id="modal-ignore" ${busy ? 'disabled' : ''} title="${q(busy)}">Ignore…</button>`,
-              'Ignore', 'Removes it from the catalog and skips it on future scans. The file itself is never touched.')}
+            ${pluginModalActionsHtml(p, flStudio)}
           </section>
         </div>
         <footer class="pm-foot">
@@ -1587,7 +1686,7 @@ async function showPluginModal(id, opts = {}) {
   // Categories: a filterable picker; the selection survives filtering and re-rendering.
   const renderCats = () => {
     const f = $('#ef-cat-filter').value.trim().toLowerCase();
-    const cats = window._refCache.categories.filter(c => !f || c.name.toLowerCase().includes(f) || (c.description || '').toLowerCase().includes(f));
+    const cats = globalThis._refCache.categories.filter(c => !f || c.name.toLowerCase().includes(f) || (c.description || '').toLowerCase().includes(f));
     $('#ef-categories').innerHTML = cats.map(c => `
       <label class="${guessed.has(c.slug) ? 'heuristic' : ''}" title="${q(c.description)}">
         <input type="checkbox" value="${q(c.slug)}" ${pmCatSel.has(c.slug) ? 'checked' : ''}> ${escHtml(c.name)}
@@ -1822,35 +1921,50 @@ function showPictureLightbox(src, caption) {
 // Playground: it opens the editor in VEXT's plugin frame, plays audio through it, and
 // its Capture menu saves the picture shown in the hero. 64-bit VST3, VST2, CLAP and
 // Waves; p.host_issue says why a plugin can't open ({code, reason, retry, at?}).
-function setupHostControls(p) {
-  const box = document.getElementById('pm-preview');
-  const issue = p.host_issue;
-  // No picture: an AI can look for one on the web (Actions › Metadata › Missing picture).
-  // Pictures found online and waiting: "Choose picture…" opens the picker over the sheet.
+function hostControlButtonsHtml(p) {
   const waitingPics = p.picture_candidates || 0;
   const cropPic = p.has_image ? '<button type="button" class="pm-find-pic" id="pm-crop-pic" title="Keep only part of this picture (the plugin’s window, without whatever surrounds it)">Crop…</button>' : '';
-  const findBtn = cropPic + (waitingPics ? `<button type="button" class="pm-find-pic primary" id="pm-choose-pic" title="Compare the pictures found online, large, and pick one">Choose picture… (${waitingPics})</button>` : '')
-    + `<button type="button" class="pm-find-pic" id="pm-link-pic" title="Paste the address of an image on the internet: VEXT downloads it and shows it in the picker${p.has_image ? '; applying it replaces the current picture' : ''}">${p.has_image ? 'Replace via link…' : 'Image link…'}</button>`
-    + `<button type="button" class="pm-find-pic" id="pm-search-pic" title="Opens an image search (Google Images) here in VEXT: point at an image and press Use this image${p.has_image ? '; applying one replaces the current picture' : ''}">Search images…</button>`
-    + (p.has_image ? '' : '<button type="button" class="pm-find-pic" id="pm-find-pic" title="VEXT reads its store and KVR pages, and an AI looks on the web if they have none. What it finds waits for your choice (Choose picture…, or Actions › Metadata › Missing picture).">Find a picture online</button>');
-  const webNote = p.picture && p.picture.source === 'web' && (p.picture.page_url || p.picture.url)
-    ? `Picture from <a class="vendor-link" href="${escHtml(p.picture.page_url || p.picture.url)}" target="_blank" rel="noopener noreferrer">${escHtml(linkHost(p.picture.page_url || p.picture.url))}</a>.` : '';
-  if (!p.hostable && !(issue && issue.retry)) {
-    box.innerHTML = `${findBtn}<p class="pm-hero-note">Can't be opened in the Playground: ${escHtml(issue ? issue.reason : 'unknown reason')}.${webNote ? ' ' + webNote : ''}</p>`;
-  } else {
-    const lastTry = issue ? `${issue.at ? `Last try ${escHtml(new Date(issue.at).toLocaleString())}` : 'Last check'}: ${escHtml(issue.reason)}.` : '';
-    box.innerHTML = `
+  const undoPic = '<button type="button" class="pm-find-pic" id="pm-undo-pic" hidden>Undo picture change</button>';
+  const choosePic = waitingPics ? `<button type="button" class="pm-find-pic primary" id="pm-choose-pic" title="Compare the pictures found online, large, and pick one">Choose picture… (${waitingPics})</button>` : '';
+  const replaceSuffix = p.has_image ? '; applying it replaces the current picture' : '';
+  const searchReplaceSuffix = p.has_image ? '; applying one replaces the current picture' : '';
+  const linkLabel = p.has_image ? 'Replace via link…' : 'Image link…';
+  const findOnline = p.has_image ? '' : '<button type="button" class="pm-find-pic" id="pm-find-pic" title="VEXT reads its store and KVR pages, and an AI looks on the web if they have none. What it finds waits for your choice (Choose picture…, or Actions › Metadata › Missing picture).">Find a picture online</button>';
+  return undoPic + cropPic + choosePic
+    + `<button type="button" class="pm-find-pic" id="pm-link-pic" title="Paste the address of an image on the internet: VEXT downloads it and shows it in the picker${replaceSuffix}">${linkLabel}</button>`
+    + `<button type="button" class="pm-find-pic" id="pm-search-pic" title="Opens an image search (Google Images) here in VEXT: point at an image and press Use this image${searchReplaceSuffix}">Search images…</button>`
+    + findOnline;
+}
+
+function hostPictureNote(p) {
+  const webUrl = p.picture?.page_url || p.picture?.url;
+  if (p.picture?.source === 'web' && webUrl) {
+    return `Picture from <a class="vendor-link" href="${escHtml(webUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(linkHost(webUrl))}</a>.`;
+  }
+  if (p.picture) {
+    return escHtml(globalThis.VEXT.metadata?.provenance(p.picture) || '');
+  }
+  return '';
+}
+
+function hostPlayableHtml(p, findBtn, webNote) {
+  const issue = p.host_issue;
+  let lastTry = '';
+  if (issue) {
+    const checkTime = issue.at ? `Last try ${escHtml(new Date(issue.at).toLocaleString())}` : 'Last check';
+    lastTry = `${checkTime}: ${escHtml(issue.reason)}.`;
+  }
+  const fallbackNote = p.has_image ? '' : 'No picture yet: open it, then use Capture › Set as plugin picture in its window.';
+  return `
       <button class="primary pm-play" id="host-playground" title="Opens the plugin in the Playground, where you can play audio through it">
         <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M5 2.9v10.2a.6.6 0 0 0 .92.5l8-5.1a.6.6 0 0 0 0-1l-8-5.1A.6.6 0 0 0 5 2.9z"/></svg>
         ${issue ? 'Try again in Playground' : 'Open in Playground'}
       </button>${findBtn}
       <p class="pm-hero-note">${lastTry || webNote
-        || (p.has_image ? '' : 'No picture yet: open it, then use Capture › Set as plugin picture in its window.')}</p>`;
-    document.getElementById('host-playground').onclick = () => {
-      closeModal();
-      navigate('playground', { pluginId: p.id });
-    };
-  }
+        || fallbackNote}</p>`;
+}
+
+function wireHostPictureButtons(p) {
   const find = document.getElementById('pm-find-pic');
   if (find) find.onclick = () => findPictureOnline(p);
   const search = document.getElementById('pm-search-pic');
@@ -1879,8 +1993,35 @@ function setupHostControls(p) {
       showPluginModal(p.id);
     } catch (e) { handleActionError(e); }
   };
+  const undo = document.getElementById('pm-undo-pic');
+  api(`/api/plugins/${p.id}/picture/history`).then(h => { if (undo?.isConnected) undo.hidden = !(h.items || []).length; }).catch(() => {});
+  if (undo) undo.onclick = async () => {
+    if (!(await confirmDialog('Undo the last picture change? The current picture is kept as a backup.'))) return;
+    try { await reviewPost(`/api/plugins/${p.id}/picture/undo`, {}); loadPictureIndex(); showPluginModal(p.id); } catch (e) { handleActionError(e); }
+  };
   const choose = document.getElementById('pm-choose-pic');
   if (choose) choose.onclick = () => openPicturePicker(p.id, { onDone: () => showPluginModal(p.id) });
+}
+
+function setupHostControls(p) {
+  const box = document.getElementById('pm-preview');
+  const issue = p.host_issue;
+  // No picture: an AI can look for one on the web (Actions › Metadata › Missing picture).
+  // Pictures found online and waiting: "Choose picture…" opens the picker over the sheet.
+  const findBtn = hostControlButtonsHtml(p);
+  const webNote = hostPictureNote(p);
+  if (['FL-NATIVE', 'AAX'].includes(p.format) || (!p.hostable && !issue?.retry)) {
+    const reason = escHtml(issue ? issue.reason : 'unknown reason');
+    const suffix = webNote ? ' ' + webNote : '';
+    box.innerHTML = `${findBtn}<p class="pm-hero-note">Can't be opened in the Playground: ${reason}.${suffix}</p>`;
+  } else {
+    box.innerHTML = hostPlayableHtml(p, findBtn, webNote);
+    document.getElementById('host-playground').onclick = () => {
+      closeModal();
+      navigate('playground', { pluginId: p.id });
+    };
+  }
+  wireHostPictureButtons(p);
 }
 
 // From the plugin sheet: starts the web search for this one plugin and shows its row in
@@ -1894,9 +2035,7 @@ async function findPictureOnline(p) {
   if (agent === null) return;
   if (agent === '') { openImageSearch(p); return; }
   closeModal();
-  reviewFilter.picture = p.name;
-  picShow = 'all';
-  navigate('actions', { group: 'metadata', chip: 'picture' });
+  navigate('actions', { group: 'metadata', section: 'pictures', filter: 'missing', q: p.name });
   startReviewBatch('image', [p.id], 'plugin', agent);
 }
 
@@ -1919,7 +2058,7 @@ function openImageSearch(p, opts = {}) {
 // #imgsearch-root is created per opening and removed on close, so the overlay watch (body
 // childList) sees it: the Playground's browser hides while it's open.
 function openImageBrowser(p, opts = {}) {
-  const T = window.__TAURI__;
+  const T = globalThis.__TAURI__;
   const invoke = (cmd, args) => T.core.invoke(cmd, args);
   if (document.getElementById('imgsearch-root')) return;
   const root = document.createElement('div');
@@ -1977,7 +2116,7 @@ function openImageBrowser(p, opts = {}) {
   async function pump() {
     pumping = true;
     try {
-      while (wanted && open) {
+      while (wanted) {
         const w = wanted;
         wanted = null;
         const key = JSON.stringify(w);
@@ -2007,7 +2146,7 @@ function openImageBrowser(p, opts = {}) {
     } catch { /* about:blank */ }
   };
   const onPick = async (pick) => {
-    if (!open || !pick || !pick.image_url || picking) return;
+    if (!open || !pick?.image_url || picking) return;
     picking = true;
     const from = pick.image_url.startsWith('data:') ? 'Google (thumbnail)' : linkHost(pick.image_url);
     setStatus(`<span class="spinner" aria-hidden="true"></span> Downloading the image from ${escHtml(from)}…`);
@@ -2040,6 +2179,8 @@ function openImageBrowser(p, opts = {}) {
   const close = () => {
     if (!open) return;
     open = false;
+    // Discard queued placements; pump closes the webview after any in-flight call.
+    wanted = null;
     cancelAnimationFrame(raf);
     document.removeEventListener('keydown', onKey, true);
     window.removeEventListener('resize', schedule);
@@ -2086,7 +2227,7 @@ function openImageBrowser(p, opts = {}) {
   setTimeout(schedule, 200);
 }
 // Reloading the page while the image browser was open would leave its webview behind.
-if (isTauri()) window.__TAURI__.core.invoke('imgsearch_close').catch(() => { /* an older shell */ });
+if (isTauri()) globalThis.__TAURI__.core.invoke('imgsearch_close').catch(() => { /* an older shell */ });
 
 function openWebImageSearch(p, opts = {}) {
   let root = document.getElementById('picker-root');
@@ -2200,14 +2341,19 @@ async function renderResearchPanel(p, s) {
   const researchOthers = Array.isArray(s.secondary_vendors) ? s.secondary_vendors : (() => {
     try { return JSON.parse(s.secondary_vendors || '[]'); } catch { return []; }
   })();
-  if (!window._refCache) await loadReference();
+  if (!globalThis._refCache) await loadReference();
   const currentSlugs = new Set(s.categories || []);
-  const cats = window._refCache.categories;
+  const cats = globalThis._refCache.categories;
+  let sourcesHtml = '';
+  if (s.sources?.length) {
+    const sourceLinks = s.sources.map(u => `<div><a class="vendor-link" href="${u}" target="_blank" rel="noopener noreferrer">${u}</a></div>`).join('');
+    sourcesHtml = `<div><label>Sources consulted</label><div class="v">${sourceLinks}</div></div>`;
+  }
   panel.innerHTML = `
     <div class="edit-form" style="margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
       <p class="hint" style="margin-top:0;">The AI's suggestion (confidence: ${s.confidence || 'unknown'}) — review/edit before applying. Nothing here has touched the plugin yet.</p>
-      <div><label>Vendor</label><input type="text" id="rs-vendor" value="${(s.vendor || '').replace(/"/g, '&quot;')}"></div>
-      <div><label>Vendor URL</label><input type="text" id="rs-vendor-url" value="${(s.vendor_url || '').replace(/"/g, '&quot;')}"></div>
+      <div><label>Vendor</label><input type="text" id="rs-vendor" value="${(s.vendor || '').replaceAll('"', '&quot;')}"></div>
+      <div><label>Vendor URL</label><input type="text" id="rs-vendor-url" value="${(s.vendor_url || '').replaceAll('"', '&quot;')}"></div>
       <div><label>Vendor status</label>
         <select id="rs-vendor-status">
           <option value="">Unknown</option>
@@ -2216,8 +2362,8 @@ async function renderResearchPanel(p, s) {
           <option value="down" ${s.vendor_status === 'down' ? 'selected' : ''}>Down</option>
         </select>
       </div>
-      <div><label>Vendor status note</label><input type="text" id="rs-vendor-status-note" value="${(s.vendor_status_note || '').replace(/"/g, '&quot;')}"></div>
-      <div><label>Other vendors involved (comma-separated, up to 5)</label><input type="text" id="rs-others" value="${researchOthers.join(', ').replace(/"/g, '&quot;')}"></div>
+      <div><label>Vendor status note</label><input type="text" id="rs-vendor-status-note" value="${(s.vendor_status_note || '').replaceAll('"', '&quot;')}"></div>
+      <div><label>Other vendors involved (comma-separated, up to 5)</label><input type="text" id="rs-others" value="${researchOthers.join(', ').replaceAll('"', '&quot;')}"></div>
       <div><label>Type</label>
         <select id="rs-type">
           <option value="">Unknown</option>
@@ -2229,14 +2375,14 @@ async function renderResearchPanel(p, s) {
         <label>Categories</label>
         <div class="category-picker" id="rs-categories">
           ${cats.map(c => `
-            <label title="${c.description.replace(/"/g, '&quot;')}">
+            <label title="${c.description.replaceAll('"', '&quot;')}">
               <input type="checkbox" value="${c.slug}" ${currentSlugs.has(c.slug) ? 'checked' : ''}> ${c.name}
             </label>
           `).join('')}
         </div>
       </div>
       <div><label>Descripción (Spanish)</label><textarea id="rs-description-es">${s.description_es || ''}</textarea></div>
-      ${s.sources && s.sources.length ? `<div><label>Sources consulted</label><div class="v">${s.sources.map(u => `<div><a class="vendor-link" href="${u}" target="_blank" rel="noopener noreferrer">${u}</a></div>`).join('')}</div></div>` : ''}
+      ${sourcesHtml}
       ${s.notes ? `<div><label>Notes from the AI</label><div class="v">${s.notes}</div></div>` : ''}
       <div style="margin-top:12px; display:flex; gap:8px;">
         <button class="primary" id="rs-apply">Apply to plugin</button>
@@ -2285,9 +2431,13 @@ async function renderResearchPanel(p, s) {
 async function setupLinkControls(p) {
   const all = await api('/api/plugins');
   const rows = (all.plugins || all).filter(x => x.id !== p.id);
-  const label = (x) => `${x.name} — ${x.format}${x.bitness ? ' x' + (x.bitness === 64 ? '64' : '86') : ''} (#${x.id})`;
+  const label = (x) => {
+    const architecture = x.bitness === 64 ? '64' : '86';
+    const bitnessLabel = x.bitness ? ' x' + architecture : '';
+    return `${x.name} — ${x.format}${bitnessLabel} (#${x.id})`;
+  };
   const byLabel = new Map(rows.map(x => [label(x), x]));
-  document.getElementById('link-list').innerHTML = rows.map(x => `<option value="${label(x).replace(/"/g, '&quot;')}">`).join('');
+  document.getElementById('link-list').innerHTML = rows.map(x => `<option value="${label(x).replaceAll('"', '&quot;')}">`).join('');
   document.getElementById('link-btn').onclick = async () => {
     const hit = byLabel.get(document.getElementById('link-input').value);
     if (!hit) { toast('Pick a plugin from the suggestions list.', true); return; }
@@ -2326,7 +2476,7 @@ async function proposeAction(plugin_id, action, reason) {
 // A list's "Propose …" button: the card glows once when its list comes back with the
 // proposal on it (fx.mark, with effects on).
 function proposeMarked(b, action) {
-  const id = parseInt(b.dataset.id);
+  const id = Number.parseInt(b.dataset.id);
   const f = fx();
   if (f) f.mark(id);
   return proposeAction(id, action, b.dataset.reason);
@@ -2348,9 +2498,10 @@ async function bulkPropose(targets, action) {
         body: JSON.stringify({ plugin_id: t.id, action, reason: t.reason }),
       });
       ok++;
-    } catch (e) { fail++; }
+    } catch { fail++; }  // per-item failure; the caller shows a failed count, not each error
   }
-  toast(`Proposed ${ok}${fail ? `, ${fail} failed (likely already had an action)` : ''}.`);
+  const failureSummary = fail ? `, ${fail} failed (likely already had an action)` : '';
+  toast(`Proposed ${ok}${failureSummary}.`);
   refresh();
 }
 
@@ -2373,7 +2524,7 @@ async function loadCleanup() {
         <div class="path">kept: ${c.keeper.host_path}</div>
       </div>
       <div class="actions-inline">
-        <button class="danger" data-id="${c.superseded.id}" data-reason="${c.reason.replace(/"/g, '&quot;')}" ${c.superseded.action_status ? 'disabled' : ''}>
+        <button class="danger" data-id="${c.superseded.id}" data-reason="${c.reason.replaceAll('"', '&quot;')}" ${c.superseded.action_status ? 'disabled' : ''}>
           ${c.superseded.action_status ? 'Already proposed' : 'Propose quarantine'}
         </button>
         ${rowMenuBtn(c.superseded.id)}
@@ -2387,28 +2538,231 @@ async function loadCleanup() {
 }
 
 // ---------- organize (Actions > Organize: vendor-subfolder gaps) ----------
-async function loadOrganize() {
-  const rows = await api('/api/unorganized');
-  const list = document.getElementById('organize-list');
-  if (!rows.length) { fxFlip(list, () => { list.innerHTML = `<div class="empty-state">Everything's already organized into a vendor folder.</div>`; }); return; }
-  fxFlip(list, () => { list.innerHTML = rows.map(r => `
-    <div class="candidate-card" data-plugin-id="${r.id}">
+// Unorganizable from Actions > Organize: the same flag as the plugin details modal, a single POST
+// (the server refuses with 409 while the plugin has a pending or unresolved action).
+const UNORGANIZABLE_HINT = 'Keep it where it is installed: VEXT will never move, dedup or quarantine it.';
+const setUnorganizable = (id, enabled) => api(`/api/plugins/${id}/fl-cloud`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }),
+});
+
+async function markUnorganizable(card, id) {
+  try { await setUnorganizable(id, true); }
+  catch (e) { handleActionError(e); return; }
+  toast('Marked Unorganizable — it will stay where it is installed.');
+  await fxLeave(card);
+  loadOrganize();
+  loadStats();
+}
+
+async function unmarkUnorganizable(row, id) {
+  try { await setUnorganizable(id, false); }
+  catch (e) { handleActionError(e); return; }
+  toast('Unmarked Unorganizable.');
+  await fxLeave(row);
+  loadOrganize();
+  loadStats();
+}
+
+// Sequential, one summary toast, per-item failures counted (same pattern as bulkPropose).
+async function bulkMarkUnorganizable(ids) {
+  if (!ids.length) return;
+  if (!(await confirmDialog(`Mark ${ids.length} plugin(s) Unorganizable? They stay where they are installed, and VEXT will never move, dedup or quarantine them. This is reversible: unmark from a plugin's details or from the Unorganizable list below.`))) return;
+  let ok = 0, fail = 0;
+  for (const id of ids) {
+    try { await setUnorganizable(id, true); ok++; }
+    catch { fail++; }
+  }
+  toast(`Marked ${ok} Unorganizable${fail ? `, ${fail} failed` : ''}.`);
+  loadOrganize();
+  loadStats();
+}
+
+// Unmark several Unorganizable rows: sequential, one summary toast (same pattern as bulkMarkUnorganizable).
+async function bulkUnmarkUnorganizable(ids) {
+  let ok = 0, fail = 0;
+  for (const id of ids) {
+    try { await setUnorganizable(id, false); ok++; }
+    catch { fail++; }
+  }
+  toast(`Unmarked ${ok}${fail ? `, ${fail} failed` : ''}.`);
+  loadOrganize();
+  loadStats();
+}
+
+// ---------- organize: multi-select ----------
+// Each list keeps its own selection (ids). Bulk buttons act only on the ticked ids of their own list.
+// orgSel.shown[kind] = the ids that can be ticked right now, in DOM order (shift-range uses it).
+const orgSel = { main: new Set(), pinned: new Set(), shown: { main: [], pinned: [] }, anchor: { main: null, pinned: null }, busy: false };
+const ORG_REORGANIZE_REASON = 'Loose in the format root, not in its own vendor subfolder';
+const ORG_LIST_IDS = { main: 'organize-list', pinned: 'organize-pinned-list' };
+const orgBar = (kind) => document.querySelector(`[data-org-bar="${kind}"]`);
+
+// Keeps checkboxes, card highlight and the toolbar (count, disabled states) in step with the selection.
+function renderOrgSelection(kind) {
+  const set = orgSel[kind];
+  const shown = orgSel.shown[kind];
+  document.getElementById(ORG_LIST_IDS[kind])?.querySelectorAll('input.org-pick').forEach(cb => {
+    const on = set.has(Number(cb.dataset.id));
+    cb.checked = on;
+    cb.closest('.candidate-card')?.classList.toggle('is-selected', on);
+  });
+  const bar = orgBar(kind);
+  if (!bar) return;
+  const allOn = shown.length > 0 && shown.every(id => set.has(id));
+  bar.querySelector('[data-org-count]').textContent = `${set.size} selected`;
+  bar.querySelector('[data-org-all]').disabled = orgSel.busy || !shown.length || allOn;
+  bar.querySelector('[data-org-clear]').disabled = orgSel.busy || !set.size;
+  bar.querySelectorAll('[data-org-run]').forEach(b => { b.disabled = orgSel.busy || !set.size; });
+}
+
+// Called after a list is rendered: drops selected ids that are gone or no longer selectable.
+function syncOrgSelection(kind, ids) {
+  orgSel.shown[kind] = ids;
+  const keep = new Set(ids);
+  for (const id of [...orgSel[kind]]) if (!keep.has(id)) orgSel[kind].delete(id);
+  if (orgSel.anchor[kind] != null && !keep.has(orgSel.anchor[kind])) orgSel.anchor[kind] = null;
+  renderOrgSelection(kind);
+}
+
+// A checkbox click. Shift+click selects (or clears) everything between the last clicked row and this one.
+function pickOrgRow(kind, id, on, range) {
+  const set = orgSel[kind];
+  const shown = orgSel.shown[kind];
+  const a = range && orgSel.anchor[kind] != null ? shown.indexOf(orgSel.anchor[kind]) : -1;
+  const b = shown.indexOf(id);
+  if (a !== -1 && b !== -1) {
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+      if (on) set.add(shown[i]); else set.delete(shown[i]);
+    }
+  } else if (on) set.add(id); else set.delete(id);
+  orgSel.anchor[kind] = id;
+  renderOrgSelection(kind);
+}
+
+function selectAllOrg(kind) {
+  orgSel.shown[kind].forEach(id => orgSel[kind].add(id));
+  renderOrgSelection(kind);
+}
+
+function clearOrgSelection(kind) {
+  orgSel[kind].clear();
+  orgSel.anchor[kind] = null;
+  renderOrgSelection(kind);
+}
+
+// Runs one bulk action on a snapshot of the selection. Disables the toolbars while it runs (double-click guard).
+async function runOrgBulk(kind, act) {
+  if (orgSel.busy || !orgSel[kind].size) return;
+  const ids = [...orgSel[kind]];
+  orgSel.busy = true;
+  renderOrgSelection('main');
+  renderOrgSelection('pinned');
+  try { await act(ids); }
+  finally {
+    orgSel.busy = false;
+    renderOrgSelection('main');
+    renderOrgSelection('pinned');
+  }
+}
+
+// Wires the toolbars and the keyboard once; the static Organize markup is never replaced.
+function wireOrganizeSelection() {
+  const group = document.querySelector('.actions-group[data-group="organize"]');
+  if (!group || group.dataset.orgSelWired) return;
+  group.dataset.orgSelWired = '1';
+  group.addEventListener('click', (e) => {
+    const pick = e.target.closest('input.org-pick');
+    if (pick && !pick.disabled) { pickOrgRow(pick.dataset.orgPick, Number(pick.dataset.id), pick.checked, e.shiftKey); return; }
+    const b = e.target.closest('button[data-org-all], button[data-org-clear], button[data-org-run]');
+    if (!b || b.disabled) return;
+    const kind = b.closest('[data-org-bar]').dataset.orgBar;
+    if (b.hasAttribute('data-org-all')) selectAllOrg(kind);
+    else if (b.hasAttribute('data-org-clear')) clearOrgSelection(kind);
+    else if (b.dataset.orgRun === 'propose') runOrgBulk('main', ids => bulkPropose(ids.map(id => ({ id, reason: ORG_REORGANIZE_REASON })), 'reorganize'));
+    else if (b.dataset.orgRun === 'mark') runOrgBulk('main', ids => bulkMarkUnorganizable(ids));
+    else if (b.dataset.orgRun === 'unmark') runOrgBulk('pinned', ids => bulkUnmarkUnorganizable(ids));
+  });
+  // Ctrl/Cmd+A selects every visible ticked-able row of the list that has focus; Esc clears both selections.
+  group.addEventListener('keydown', (e) => {
+    const inField = e.target.matches?.('input:not(.org-pick), textarea, select, [contenteditable]');
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a' && !inField) {
+      e.preventDefault();
+      selectAllOrg(group.querySelector('#organize-pinned')?.contains(e.target) ? 'pinned' : 'main');
+    } else if (e.key === 'Escape' && (orgSel.main.size || orgSel.pinned.size)) {
+      e.preventDefault();
+      clearOrgSelection('main');
+      clearOrgSelection('pinned');
+    }
+  });
+}
+
+function renderUnorganizablePinned(pinned) {
+  const details = document.getElementById('organize-pinned');
+  const list = document.getElementById('organize-pinned-list');
+  const count = document.getElementById('organize-pinned-count');
+  if (!details || !list) return;
+  if (count) count.textContent = String(pinned.length);
+  if (!pinned.length) {
+    fxFlip(list, () => { list.innerHTML = `<div class="empty-state">Nothing is marked Unorganizable.</div>`; });
+    syncOrgSelection('pinned', []);
+    return;
+  }
+  fxFlip(list, () => { list.innerHTML = pinned.map(r => `
+    <div class="candidate-card${orgSel.pinned.has(r.id) ? ' is-selected' : ''}" data-plugin-id="${escHtml(r.id)}">
+      <input type="checkbox" class="org-pick" data-org-pick="pinned" data-id="${escHtml(r.id)}" aria-label="Select ${escHtml(r.name)}${r.vendor ? ` (${escHtml(r.vendor)})` : ''}">
       <div class="info">
-        <strong>${r.name}</strong> — ${r.vendor} ${actionStatusBadge(r.action_status)}
-        <div class="path">${r.host_path} ${pathActions(r.host_path)}</div>
+        <strong>${escHtml(r.name)}</strong>${r.vendor ? ` — ${escHtml(r.vendor)}` : ''} ${flCloudBadge(r)}
+        <div class="path">${escHtml(r.host_path)} ${pathActions(r.host_path)}</div>
       </div>
       <div class="actions-inline">
-        <button data-id="${r.id}" data-reason="Loose in the format root, not in its own vendor subfolder" ${r.action_status ? 'disabled' : ''}>
-          ${r.action_status ? 'Already proposed' : `Propose: move into "${r.vendor}\\"`}
-        </button>
+        <button type="button" data-unmark="${escHtml(r.id)}">Unmark</button>
         ${rowMenuBtn(r.id)}
       </div>
     </div>
   `).join(''); });
-  list.querySelectorAll('.actions-inline button[data-id]:not([disabled])').forEach(b => b.onclick = () => proposeMarked(b, 'reorganize'));
-  document.getElementById('organize-propose-all').onclick = () => bulkPropose(
-    rows.filter(r => !r.action_status).map(r => ({ id: r.id, reason: 'Loose in the format root, not in its own vendor subfolder' })), 'reorganize'
+  list.querySelectorAll('button[data-unmark]').forEach(b => b.onclick = () =>
+    unmarkUnorganizable(b.closest('.candidate-card'), Number(b.dataset.unmark)));
+  syncOrgSelection('pinned', pinned.map(r => Number(r.id)));
+}
+
+async function loadOrganize() {
+  wireOrganizeSelection();
+  const [rows, pinned] = await Promise.all([api('/api/unorganized'), api('/api/fl-cloud')]);
+  const list = document.getElementById('organize-list');
+  const markAll = document.getElementById('organize-mark-all');
+  const proposeAll = document.getElementById('organize-propose-all');
+  if (!rows.length) {
+    fxFlip(list, () => { list.innerHTML = `<div class="empty-state">Everything's already organized into a vendor folder.</div>`; });
+  } else {
+    fxFlip(list, () => { list.innerHTML = rows.map(r => `
+      <div class="candidate-card${orgSel.main.has(r.id) ? ' is-selected' : ''}" data-plugin-id="${r.id}">
+        <input type="checkbox" class="org-pick" data-org-pick="main" data-id="${r.id}" aria-label="Select ${escHtml(r.name)}${r.vendor ? ` (${escHtml(r.vendor)})` : ''}" ${r.action_status ? 'disabled title="Resolve its pending action first (Actions > Pending)."' : ''}>
+        <div class="info">
+          <strong>${escHtml(r.name)}</strong> — ${escHtml(r.vendor)} ${actionStatusBadge(r.action_status)}
+          <div class="path">${escHtml(r.host_path)} ${pathActions(r.host_path)}</div>
+        </div>
+        <div class="actions-inline">
+          <button data-id="${r.id}" data-reason="${ORG_REORGANIZE_REASON}" ${r.action_status ? 'disabled' : ''}>
+            ${r.action_status ? 'Already proposed' : String.raw`Propose: move into "${escHtml(r.vendor)}\"`}
+          </button>
+          <button type="button" data-mark="${r.id}" title="${r.action_status ? 'Resolve its pending action first (Actions > Pending).' : UNORGANIZABLE_HINT}" ${r.action_status ? 'disabled' : ''}>Mark Unorganizable</button>
+          ${rowMenuBtn(r.id)}
+        </div>
+      </div>
+    `).join(''); });
+    list.querySelectorAll('.actions-inline button[data-id]:not([disabled])').forEach(b => b.onclick = () => proposeMarked(b, 'reorganize'));
+    list.querySelectorAll('.actions-inline button[data-mark]:not([disabled])').forEach(b => b.onclick = () =>
+      markUnorganizable(b.closest('.candidate-card'), Number(b.dataset.mark)));
+  }
+  syncOrgSelection('main', rows.filter(r => !r.action_status).map(r => Number(r.id)));
+  proposeAll.onclick = () => bulkPropose(
+    rows.filter(r => !r.action_status).map(r => ({ id: r.id, reason: ORG_REORGANIZE_REASON })), 'reorganize'
   );
+  if (markAll) {
+    markAll.disabled = !rows.some(r => !r.action_status);
+    markAll.onclick = () => bulkMarkUnorganizable(rows.filter(r => !r.action_status).map(r => r.id));
+  }
+  renderUnorganizablePinned(pinned);
 }
 
 // ---------- flagged (Actions > Cleanup) ----------
@@ -2416,7 +2770,10 @@ async function loadFlagged() {
   const rows = await api('/api/flagged');
   const list = document.getElementById('flagged-list');
   if (!rows.length) { fxFlip(list, () => { list.innerHTML = `<div class="empty-state">Nothing flagged.</div>`; }); return; }
-  fxFlip(list, () => { list.innerHTML = rows.map(r => `
+  fxFlip(list, () => { list.innerHTML = rows.map(r => {
+    const unpinnedLabel = r.action_status ? 'Already proposed' : 'Propose quarantine';
+    const quarantineLabel = r.fl_cloud ? 'Unorganizable — pinned' : unpinnedLabel;
+    return `
     <div class="candidate-card" data-plugin-id="${r.id}">
       <div class="info">
         <strong>${r.name}</strong> ${statusBadge(r.status)}${flCloudBadge(r)}${actionStatusBadge(r.action_status)}
@@ -2424,46 +2781,62 @@ async function loadFlagged() {
         <div class="path">${r.status_reason || ''}</div>
       </div>
       <div class="actions-inline">
-        <button class="danger" data-id="${r.id}" data-reason="${(r.status_reason || r.status).replace(/"/g, '&quot;')}" ${r.action_status || r.fl_cloud ? 'disabled' : ''}>
-          ${r.fl_cloud ? 'Unorganizable — pinned' : r.action_status ? 'Already proposed' : 'Propose quarantine'}
+        <button class="danger" data-id="${r.id}" data-reason="${(r.status_reason || r.status).replaceAll('"', '&quot;')}" ${r.action_status || r.fl_cloud ? 'disabled' : ''}>
+          ${quarantineLabel}
         </button>
         ${rowMenuBtn(r.id)}
       </div>
     </div>
-  `).join(''); });
+  `;
+  }).join(''); });
   list.querySelectorAll('.actions-inline button[data-id]:not([disabled])').forEach(b => b.onclick = () => proposeMarked(b, 'quarantine'));
   document.getElementById('flagged-propose-all').onclick = () => bulkPropose(
     rows.filter(r => !r.action_status && !r.fl_cloud).map(r => ({ id: r.id, reason: r.status_reason || r.status })), 'quarantine'
   );
 }
 
+// ---------- AAX plugins (Actions > Cleanup), listed once "I don't use Pro Tools" is on ----------
+async function loadAaxCleanup() {
+  const list = document.getElementById('aax-list');
+  if (!list) return;
+  const [rows, s] = await Promise.all([api('/api/aax-cleanup'), settings()]);
+  const count = document.getElementById('aax-count');
+  if (count) { count.textContent = String(rows.length); count.classList.toggle('zero', !rows.length); }
+  const propose = document.getElementById('aax-propose-all');
+  if (propose) propose.disabled = !rows.some(r => !r.action_status);
+  if (!rows.length) {
+    const off = s.suggest_quarantine_aax !== '1';
+    const text = off
+      ? `Off. Turn on "I don't use Pro Tools" in Configuration > DAWs > Pro Tools to list your AAX plugins here.`
+      : 'No AAX plugins to quarantine.';
+    fxFlip(list, () => { list.innerHTML = `<div class="empty-state">${text}</div>`; });
+    return;
+  }
+  fxFlip(list, () => { list.innerHTML = rows.map(r => `
+    <div class="candidate-card" data-plugin-id="${r.id}">
+      <div class="info">
+        <strong>${escHtml(r.name)}</strong> ${r.vendor ? `<span class="badge muted">${escHtml(r.vendor)}</span>` : ''}${actionStatusBadge(r.action_status)}
+        <div class="path">${escHtml(r.host_path)} ${pathActions(r.host_path)}</div>
+      </div>
+      <div class="actions-inline">
+        <button class="danger" data-id="${r.id}" data-reason="${escHtml(r.reason)}" ${r.action_status ? 'disabled' : ''}>
+          ${r.action_status ? 'Already proposed' : 'Propose quarantine'}
+        </button>
+        ${rowMenuBtn(r.id)}
+      </div>
+    </div>`).join(''); });
+  list.querySelectorAll('.actions-inline button[data-id]:not([disabled])').forEach(b => b.onclick = () => proposeMarked(b, 'quarantine'));
+  if (propose) propose.onclick = () => bulkPropose(
+    rows.filter(r => !r.action_status).map(r => ({ id: r.id, reason: r.reason })), 'quarantine');
+}
+
 // Unorganizable has no section of its own: a plugin is marked or unmarked from its details,
-// its ⋯ menu (only while FL Studio is installed) or FL Studio Sync's "Left at the root" list.
+// its ⋯ menu (only while FL Studio is installed) or FL Database's "Left at the root" list.
 
 // ---------- ambiguous (Actions > Metadata) ----------
 async function openPluginEditor(id) {
   const p = await api('/api/plugins/' + id);
   showPluginEditForm(p);
-}
-
-async function loadAmbiguous() {
-  const rows = await api('/api/ambiguous');
-  const list = document.getElementById('ambiguous-list');
-  if (!rows.length) { list.innerHTML = `<div class="empty-state">Nothing ambiguous.</div>`; return; }
-  list.innerHTML = rows.map(r => `
-    <div class="candidate-card" data-plugin-id="${r.id}">
-      <div class="info">
-        <strong>${r.name}</strong>
-        <div class="path">${r.host_path}</div>
-        <div class="path">${r.vendor_note || ''}</div>
-      </div>
-      <div class="actions-inline">
-        <button data-edit-id="${r.id}">✎ Fix vendor</button>
-        ${rowMenuBtn(r.id)}
-      </div>
-    </div>
-  `).join('');
-  list.querySelectorAll('[data-edit-id]').forEach(b => b.onclick = () => openPluginEditor(parseInt(b.dataset.editId)));
 }
 
 // ---------- pending actions (Actions > Pending) ----------
@@ -2494,7 +2867,7 @@ async function loadActions() {
 
   pendingList.querySelectorAll('.actions-inline button[data-do]').forEach(b => {
     b.onclick = async () => {
-      const id = parseInt(b.dataset.id);
+      const id = Number.parseInt(b.dataset.id);
       const originalText = b.textContent;
       try {
         if (b.dataset.do === 'apply') {
@@ -2528,9 +2901,10 @@ async function loadActions() {
       try {
         await api(`/api/actions/${a.id}/apply`, { method: 'POST' });
         ok++;
-      } catch (e) { fail++; }
+      } catch { fail++; }  // per-item failure; the caller shows a failed count, not each error
     }
-    toast(`Applied ${ok}${fail ? `, ${fail} failed — check the item(s) individually` : ''}.`);
+    const failureSummary = fail ? `, ${fail} failed — check the item(s) individually` : '';
+    toast(`Applied ${ok}${failureSummary}.`);
     loadStats();
     loadActions();
   };
@@ -2549,9 +2923,10 @@ async function loadQuarantine() {
       try {
         await api(`/api/quarantine/${a.id}/delete-forever`, { method: 'POST' });
         ok++;
-      } catch (e) { fail++; }
+      } catch { fail++; }  // per-item failure; the caller shows a failed count, not each error
     }
-    toast(`Deleted ${ok}${fail ? `, ${fail} failed — check the item(s) individually` : ''} forever.`);
+    const failureSummary = fail ? `, ${fail} failed — check the item(s) individually` : '';
+    toast(`Deleted ${ok}${failureSummary} forever.`);
     loadQuarantine();
     loadStats();
   };
@@ -2565,15 +2940,15 @@ async function loadQuarantine() {
         <div class="path">Quarantined ${new Date(a.ts).toLocaleString()} — ${a.reason}</div>
       </div>
       <div class="actions-inline">
-        <button class="primary" data-id="${a.id}" data-name="${a.plugin_name.replace(/"/g, '&quot;')}" data-do="restore">Restore</button>
-        <button class="danger" data-id="${a.id}" data-name="${a.plugin_name.replace(/"/g, '&quot;')}" data-do="delete-forever">Delete forever</button>
+        <button class="primary" data-id="${a.id}" data-name="${a.plugin_name.replaceAll('"', '&quot;')}" data-do="restore">Restore</button>
+        <button class="danger" data-id="${a.id}" data-name="${a.plugin_name.replaceAll('"', '&quot;')}" data-do="delete-forever">Delete forever</button>
         ${rowMenuBtn(a.plugin_id)}
       </div>
     </div>
   `).join(''); });
   list.querySelectorAll('.actions-inline button[data-do]').forEach(b => {
     b.onclick = async () => {
-      const id = parseInt(b.dataset.id);
+      const id = Number.parseInt(b.dataset.id);
       const msg = b.dataset.do === 'restore'
         ? `Restore "${b.dataset.name}" to its original location?`
         : `Permanently delete "${b.dataset.name}"? This cannot be undone. Are you sure?`;
@@ -2589,7 +2964,7 @@ async function loadQuarantine() {
         // that's a leftover Windows "Programs and Features" entry, unrelated
         // to the file we just removed. Surface any that look related so it
         // can be cleaned up right here instead of resurfacing at install time.
-        if (res && res.registry_hits && res.registry_hits.length) {
+        if (res?.registry_hits?.length) {
           showRegistryCleanupModal(res.registry_hits, b.dataset.name);
         }
       } catch (e) { handleActionError(e); }
@@ -2616,19 +2991,28 @@ function showRegistryCleanupModal(hits, contextLabel) {
             only track what an installer registered — removing one does not touch any files, and does not
             undo whatever the entry's own vendor/version info might still prove useful for.</p>
           <div class="card-list" id="reg-list" style="max-height:400px; overflow-y:auto;">
-            ${hits.length ? hits.map((h, i) => `
+            ${hits.length ? hits.map((h, i) => {
+              let locationHtml = '';
+              if (h.install_location) {
+                let locationStatus = '';
+                if (h.install_location_exists === false) locationStatus = ' — missing on disk';
+                else if (h.install_location_exists === true) locationStatus = ' — still exists on disk';
+                locationHtml = `<div class="path">${h.install_location}${locationStatus}</div>`;
+              }
+              return `
               <div class="candidate-card">
                 <div class="info">
                   <strong>${h.display_name}</strong> ${h.display_version ? `(${h.display_version})` : ''}
                   <div class="path">${h.publisher || 'unknown publisher'} — matched by ${h.match_reason}</div>
-                  ${h.install_location ? `<div class="path">${h.install_location}${h.install_location_exists === false ? ' — missing on disk' : h.install_location_exists === true ? ' — still exists on disk' : ''}</div>` : ''}
+                  ${locationHtml}
                   <div class="path">${h.hive}\\${h.key_path}</div>
                 </div>
                 <div class="actions-inline">
                   <button class="danger" data-idx="${i}" data-do="delete-reg">Remove entry</button>
                 </div>
               </div>
-            `).join('') : `<div class="empty-state">No related registry entries found.</div>`}
+            `;
+            }).join('') : `<div class="empty-state">No related registry entries found.</div>`}
           </div>
           <div style="margin-top:16px;">
             <button id="reg-close">Close</button>
@@ -2641,7 +3025,7 @@ function showRegistryCleanupModal(hits, contextLabel) {
     document.getElementById('modal-backdrop').onclick = (e) => { if (e.target.id === 'modal-backdrop') closeModal(); };
     root.querySelectorAll('button[data-do="delete-reg"]').forEach(b => {
       b.onclick = async () => {
-        const h = hits[parseInt(b.dataset.idx)];
+        const h = hits[Number.parseInt(b.dataset.idx)];
         if (!(await confirmDialog(`Remove this registry entry?\n\n${h.display_name}\n${h.hive}\\${h.key_path}\n\nThis only deletes the "Programs and Features" bookkeeping entry — no files are touched.`))) return;
         try {
           await api('/api/registry-scan/delete', {
@@ -2712,10 +3096,8 @@ async function loadOutOfScope() {
   const includeIgnored = document.getElementById('outofscope-include-ignored').checked;
   const rows = await api('/api/out-of-scope?include_ignored=' + includeIgnored);
   const list = document.getElementById('outofscope-list');
-  window._outOfScopeRows = rows;
-  if (!rows.length) {
-    list.innerHTML = `<div class="empty-state">Nothing found outside the known scan folders${includeIgnored ? '' : ' (or everything found so far is ignored — check "Include ignored" above)'}.</div>`;
-  } else {
+  globalThis._outOfScopeRows = rows;
+  if (rows.length) {
     list.innerHTML = rows.map(r => `
       <div class="candidate-card">
         <div class="info">
@@ -2724,13 +3106,15 @@ async function loadOutOfScope() {
           <div class="path">${fmtSize(r.size_bytes)} — found ${new Date(r.found_at).toLocaleString()}</div>
         </div>
         <div class="actions-inline">
-          <button data-id="${r.id}" data-path="${r.host_path.replace(/"/g, '&quot;')}" data-format="${(r.format_guess || '').replace(/"/g, '&quot;')}" data-do="scope">Add folder to scope</button>
+          <button data-id="${r.id}" data-path="${r.host_path.replaceAll('"', '&quot;')}" data-format="${(r.format_guess || '').replaceAll('"', '&quot;')}" data-do="scope">Add folder to scope</button>
           <button data-id="${r.id}" data-do="${r.ignored ? 'unignore' : 'ignore'}">${r.ignored ? 'Unignore' : 'Ignore'}</button>
-          <button data-path="${r.host_path.replace(/"/g, '&quot;')}" data-do="ignore-folder">Ignore whole folder</button>
-          <button class="danger" data-id="${r.id}" data-name="${r.name.replace(/"/g, '&quot;')}" data-do="delete">Delete Forever</button>
+          <button data-path="${r.host_path.replaceAll('"', '&quot;')}" data-do="ignore-folder">Ignore whole folder</button>
+          <button class="danger" data-id="${r.id}" data-name="${r.name.replaceAll('"', '&quot;')}" data-do="delete">Delete Forever</button>
         </div>
       </div>
     `).join('');
+  } else {
+    list.innerHTML = `<div class="empty-state">Nothing found outside the known scan folders${includeIgnored ? '' : ' (or everything found so far is ignored — check "Include ignored" above)'}.</div>`;
   }
   list.querySelectorAll('.actions-inline button[data-do="scope"]').forEach(b => {
     b.onclick = () => fillAddScopeForm(b.dataset.path, b.dataset.format);
@@ -2776,9 +3160,10 @@ async function loadOutOfScope() {
     let ok = 0, fail = 0;
     for (const r of targets) {
       try { await api(`/api/out-of-scope/${r.id}/delete`, { method: 'POST' }); ok++; }
-      catch (e) { fail++; }
+      catch { fail++; }  // per-item failure; the caller shows a failed count, not each error
     }
-    toast(`Deleted ${ok}${fail ? `, ${fail} failed — check the item(s) individually` : ''} forever.`);
+    const failureSummary = fail ? `, ${fail} failed — check the item(s) individually` : '';
+    toast(`Deleted ${ok}${failureSummary} forever.`);
     loadOutOfScope();
     loadStats();
   };
@@ -2832,7 +3217,7 @@ const SCAN_FORMATS = ['VST3', 'VST2', 'CLAP', 'AAX', 'WAVES', 'FL-NATIVE'];
 
 // ---------- DAWs (Configuration > DAWs) ----------
 // One dropdown per DAW, laid out in index.html. FL Studio is the only one wired up: its install
-// folder is set here, and its controller setup is mounted by js/fl-launch.js. The open state is
+// folder is set here, and its Installed database is used by the optional database tools. The open state is
 // remembered per user ('pa-daw-open'); FL starts open.
 const DAW_OPEN_KEY = 'pa-daw-open';
 
@@ -2875,13 +3260,12 @@ function wireDawPanels() {
 
 function loadDaws() {
   wireDawPanels();
-  // The controller setup (and the FL badge on its panel) is mounted by js/fl-launch.js.
-  if (window.VEXT.flLaunch) window.VEXT.flLaunch.mount();
+  // Only installed locations are configured here.
   return Promise.all([loadFlStudioSetting(), loadFlNativeFolders(), loadProToolsSetting(),
-    loadConfigSettings('config-daw-settings-list', DAW_SETTINGS)]);
+    loadConfigSettings('config-daw-settings-list', DAW_SETTINGS), loadFlControllerSetting()]);
 }
 
-// Pro Tools: only whether it's installed matters (AAX plugins are suggested for removal without it).
+// Pro Tools: only whether it's installed matters (AAX visibility follows it).
 async function loadProToolsSetting() {
   const el = document.getElementById('config-pro-tools');
   if (!el) return;
@@ -2893,9 +3277,8 @@ async function loadProToolsSetting() {
   }
   const via = { registry: 'the list of installed programs', folder: 'Program Files' }[s.pro_tools_detected_from];
   const placeholder = s.pro_tools_detected ? `Detected: ${s.pro_tools_detected}` : 'Not found. Enter the install folder if Pro Tools is installed.';
-  const status = s.pro_tools_root
-    ? 'Using the folder you set.'
-    : via ? `Auto-detected from ${via}.` : "Pro Tools isn't installed: AAX plugins are suggested for removal.";
+  const detectedStatus = via ? `Auto-detected from ${via}.` : "Pro Tools isn't installed: AAX is filtered out of the library.";
+  const status = s.pro_tools_root ? 'Using the folder you set.' : detectedStatus;
 
   el.innerHTML = `
     <div class="candidate-card daw-row">
@@ -2911,6 +3294,8 @@ async function loadProToolsSetting() {
   el.querySelector('[data-daw-do="save"]').onclick =
     () => saveProToolsRoot(document.getElementById('pro-tools-root').value.trim());
   el.querySelector('[data-daw-do="auto"]').onclick = () => saveProToolsRoot('');
+  const aax = document.getElementById('suggest-quarantine-aax');
+  if (aax) aax.checked = s.suggest_quarantine_aax === '1';
 }
 
 async function saveProToolsRoot(value) {
@@ -2920,7 +3305,7 @@ async function saveProToolsRoot(value) {
     });
     toast(value ? 'Pro Tools folder saved.' : 'Back to auto-detect.');
     await loadProToolsSetting();
-    loadStats(); // AAX plugins were flagged or cleared at once
+    initFilters(); refresh(); // apply AAX visibility immediately
   } catch (e) { handleActionError(e); }
 }
 
@@ -2930,9 +3315,8 @@ async function loadFlStudioSetting() {
   const s = await settings(true);
   const via = { registry: 'the Windows registry', folder: 'Program Files', default: 'the default location' }[s.fl_studio_detected_from];
   const placeholder = s.fl_studio_detected ? `Detected: ${s.fl_studio_detected}` : 'Not found. Enter the install folder.';
-  const status = s.fl_studio_root
-    ? 'Using the folder you set.'
-    : (via ? `Auto-detected from ${via}.` : '');
+  const detectedStatus = via ? `Auto-detected from ${via}.` : '';
+  const status = s.fl_studio_root ? 'Using the folder you set.' : detectedStatus;
 
   el.innerHTML = `
     <div class="candidate-card daw-row">
@@ -2948,6 +3332,94 @@ async function loadFlStudioSetting() {
   el.querySelector('[data-daw-do="save"]').onclick =
     () => saveFlStudioRoot(document.getElementById('fl-studio-root').value.trim());
   el.querySelector('[data-daw-do="auto"]').onclick = () => saveFlStudioRoot('');
+}
+
+async function loadFlControllerSetting() {
+  const host = document.getElementById('config-daws');
+  if (!host) return;
+  const info = await api('/api/fl-launch/setup');
+  let card = document.getElementById('config-fl-controller');
+  if (!card) { card = document.createElement('div'); card.id = 'config-fl-controller'; host.after(card); }
+  const availableStatus = info.update_available ? 'Update available' : 'Not installed';
+  const installStatus = info.installed && !info.update_available ? 'Installed and current' : availableStatus;
+  const driver = info.midi_driver || { state: 'unknown', helper_found: false, installed: false };
+  const driverReady = !!driver.helper_found;
+  const driverStatus = !driverReady ? 'Helper not found (this build has no driver)'
+    : driver.state === 'installed_ok' ? 'Installed'
+    : driver.state === 'not_installed' ? 'Not installed'
+    : driver.state === 'unknown' ? 'Status unknown'
+    : 'Needs repair';
+  // The button follows the verified driver state: install when nothing is installed, else repair.
+  const notInstalled = driverReady && driver.state === 'not_installed';
+  const driverLabel = notInstalled ? 'Install MIDI port' : 'Repair MIDI port';
+  const driverAction = notInstalled ? 'install' : 'repair';
+  const binding = info.binding || { state: 'unknown', steps: [] };
+  const bindingLabels = {
+    ok: 'Ready: VEXT input and output share the same Port number',
+    unknown: 'Not checked (FL Studio settings could not be read)',
+    no_input: 'VEXT input not found in FL Studio',
+    input_disabled: 'VEXT input is not enabled',
+    wrong_controller: 'VEXT input is not set to the VEXT controller',
+    no_input_port: 'VEXT input has no Port number',
+    no_output_port: 'VEXT output has no Port number',
+    port_mismatch: 'VEXT input and output use different Port numbers',
+  };
+  const bindingLabel = bindingLabels[binding.state] || bindingLabels.unknown;
+  const bindingVersion = binding.fl_version ? ` (${escHtml(binding.fl_version)})` : '';
+  const bindingSteps = binding.state !== 'ok' && Array.isArray(binding.steps) && binding.steps.length
+    ? `<ol class="hint">${binding.steps.map(step => `<li>${escHtml(step)}</li>`).join('')}</ol>` : '';
+  card.innerHTML = `<div class="candidate-card"><div class="info"><strong>VEXT controller script</strong>
+    <p>${installStatus}</p>
+    <p class="path">${escHtml(info.script_path)}</p><button data-install-script>${info.installed ? 'Reinstall / update script' : 'Install script'}</button>
+    <p class="hint">After installation, select VEXT in FL Studio MIDI settings and reload the script.</p>
+    <p>VEXT MIDI port (driver): ${driverStatus}</p>
+    <p class="hint" data-fl-midi-binding>FL MIDI setup${bindingVersion}: ${escHtml(bindingLabel)}</p>${bindingSteps}
+    ${notInstalled ? `<p class="hint" data-midi-consent>VEXT will install its own virtual MIDI port named VEXT. Windows will ask for administrator permission once. The port appears in other apps (FL Studio, DAWs) after they restart; apps that are open now will not see it.</p>` : ''}
+    <button data-midi-driver-install ${driverReady ? '' : 'disabled'}>${driverLabel}</button>
+    <button data-midi-driver-remove ${driverReady && driver.state !== 'not_installed' ? '' : 'disabled'}>Remove MIDI port</button>
+    <p class="hint" data-midi-message></p></div></div>`;
+  card.querySelector('[data-install-script]').onclick = async () => {
+    const button = card.querySelector('[data-install-script]'); button.disabled = true;
+    try {
+      await api('/api/fl-launch/install', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({path: info.script_path, confirmed: true})});
+      await loadFlControllerSetting();
+    } catch (e) { toast(e.message); button.disabled = false; }
+  };
+  card.querySelector('[data-midi-driver-install]').onclick = () => runFlMidiDriverAction(driverAction);
+  card.querySelector('[data-midi-driver-remove]').onclick = () => runFlMidiDriverAction('uninstall');
+  return driver;
+}
+
+// Runs install/repair/uninstall of the VEXT MIDI port via the API (UAC is asked by the helper),
+// then re-renders the controller card. A success message is shown only when the reloaded
+// driver state confirms the change.
+async function runFlMidiDriverAction(action) {
+  const card = document.getElementById('config-fl-controller');
+  if (!card) return;
+  card.querySelectorAll('button').forEach(b => { b.disabled = true; });
+  const message = card.querySelector('[data-midi-message]');
+  if (message) message.textContent = 'Windows will ask for administrator permission. Waiting for the answer...';
+  let result = null;
+  let error = '';
+  try {
+    result = await api('/api/fl-launch/midi-driver', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action, confirmed: true})});
+  } catch (e) { error = e.message; }
+  const driver = await loadFlControllerSetting();
+  const wanted = action === 'uninstall' ? 'not_installed' : 'installed_ok';
+  let note;
+  if (result && result.ok && driver && driver.state === wanted) {
+    note = result.restart_note || (action === 'uninstall' ? 'VEXT MIDI port removed.' : 'VEXT MIDI port installed.');
+    toast(note);
+  } else if (result && result.declined) {
+    note = 'Administrator permission was declined. Nothing was changed.';
+  } else if (result && result.ok) {
+    note = `The MIDI port is not in the expected state (state=${driver ? driver.state : 'unknown'}). Check the status above.`;
+  } else {
+    note = (result && result.error) || error || 'The MIDI port could not be changed.';
+    toast(note);
+  }
+  const after = document.querySelector('#config-fl-controller [data-midi-message]');
+  if (after) after.textContent = note;
 }
 
 // FL Studio's own stock plugin folders. Read-only here: they follow the FL Studio folder,
@@ -2976,8 +3448,7 @@ async function saveFlStudioRoot(value) {
     toast(value ? 'FL Studio folder saved.' : 'Back to auto-detect.');
     await Promise.all([loadFlStudioSetting(), loadFlNativeFolders()]);
     // The folder also decides the controller's path and the FL badge.
-    if (window.VEXT.flLaunch) window.VEXT.flLaunch.mount();
-    // Installed or not may have changed with the folder: FL Studio Sync and FL Cloud follow it.
+    // Installed or not may have changed with the folder: FL Database and FL Cloud follow it.
     applyFlStudioPresence();
   } catch (e) { handleActionError(e); }
 }
@@ -3076,7 +3547,7 @@ function renderFixedFolderRows(el, rows) {
           method: 'PATCH', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ host_path: value }),
         });
-        toast('Path saved. Takes effect on the next rescan.');
+        toast('Path saved. Scanning it now when automatic scanning is on.');
         loadConfigScanRoots();
       } catch (e) { handleActionError(e); }
     };
@@ -3106,9 +3577,10 @@ function renderScanRootRows(el, rows, emptyText) {
     el.innerHTML = `<div class="empty-state">${emptyText}</div>`;
     return;
   }
-  const sourceLabel = (r) => r.location_key
-    ? (r.source === 'manual' ? 'Edited' : 'Detected')
-    : 'Custom';
+  const sourceLabel = (r) => {
+    if (!r.location_key) return 'Custom';
+    return r.source === 'manual' ? 'Edited' : 'Detected';
+  };
   el.innerHTML = rows.map(r => {
     const title = r.label || r.host_path;
     const canReset = r.location_key && (r.source !== 'builtin' || r.host_path !== r.detected_path);
@@ -3143,7 +3615,7 @@ function renderScanRootRows(el, rows, emptyText) {
           method: 'PATCH', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ recurse_vendor_dirs: b.checked }),
         });
-        toast('Saved. Takes effect on the next rescan.');
+        toast('Saved. Scanning it now when automatic scanning is on.');
       } catch (e) { b.checked = !b.checked; handleActionError(e); }
     };
   });
@@ -3152,7 +3624,7 @@ function renderScanRootRows(el, rows, emptyText) {
       const verb = b.checked ? 'enable' : 'disable';
       try {
         await api(`/api/scan-roots/${b.dataset.id}/${verb}`, { method: 'POST' });
-        toast(b.checked ? 'Will be scanned on the next rescan.' : 'Skipped on the next rescan.');
+        toast(b.checked ? 'Scanning it now when automatic scanning is on.' : 'Skipped on the next rescan.');
         loadConfigScanRoots();
       } catch (e) { b.checked = !b.checked; handleActionError(e); }
     };
@@ -3180,7 +3652,7 @@ function renderScanRootRows(el, rows, emptyText) {
     };
   });
   el.querySelectorAll('[data-do="edit"]').forEach(b => {
-    b.onclick = () => showScanRootEditForm(rows.find(r => r.id === parseInt(b.dataset.id)));
+    b.onclick = () => showScanRootEditForm(rows.find(r => r.id === Number.parseInt(b.dataset.id)));
   });
 }
 
@@ -3195,7 +3667,7 @@ async function loadConfigRemovedRoots() {
   el.innerHTML = rows.map(r => `
     <div class="candidate-card">
       <div class="info"><strong>${r.host_path}</strong></div>
-      <div class="actions-inline"><button data-path="${r.host_path.replace(/"/g, '&quot;')}">Restore</button></div>
+      <div class="actions-inline"><button data-path="${r.host_path.replaceAll('"', '&quot;')}">Restore</button></div>
     </div>
   `).join('');
   el.querySelectorAll('button[data-path]').forEach(b => {
@@ -3220,13 +3692,13 @@ function showScanRootEditForm(r) {
         <button class="close-x" id="modal-close">✕</button>
         <h2>Edit scan path</h2>
         <div class="edit-form">
-          <div><label>Path</label><input type="text" id="sr-host-path" value="${r.host_path.replace(/"/g, '&quot;')}"></div>
+          <div><label>Path</label><input type="text" id="sr-host-path" value="${r.host_path.replaceAll('"', '&quot;')}"></div>
           <div><label>Format</label>
             <select id="sr-format">${SCAN_FORMATS.map(f => `<option value="${f}" ${f === r.format ? 'selected' : ''}>${f}</option>`).join('')}</select>
           </div>
-          <div><label>Default type</label><input type="text" id="sr-default-type" value="${(r.default_type || '').replace(/"/g, '&quot;')}"></div>
+          <div><label>Default type</label><input type="text" id="sr-default-type" value="${(r.default_type || '').replaceAll('"', '&quot;')}"></div>
           <div><label>Extensions (comma-separated, e.g. .vst3 — leave blank for folder-per-plugin formats like FL-NATIVE)</label>
-            <input type="text" id="sr-extensions" value="${(r.extensions || '').replace(/"/g, '&quot;')}"></div>
+            <input type="text" id="sr-extensions" value="${(r.extensions || '').replaceAll('"', '&quot;')}"></div>
           <div><label><input type="checkbox" id="sr-recurse" ${r.recurse_vendor_dirs ? 'checked' : ''}> Organizable (propose moving loose plugins here into a vendor subfolder)</label></div>
         </div>
         ${r.source === 'builtin' ? '<p class="hint">Editing a built-in path marks it as customized so future app updates never silently overwrite your change.</p>' : ''}
@@ -3252,7 +3724,7 @@ function showScanRootEditForm(r) {
           recurse_vendor_dirs: document.getElementById('sr-recurse').checked,
         }),
       });
-      toast('Saved — takes effect on the next rescan.');
+      toast('Saved — scanning it now when automatic scanning is on.');
       closeModal();
       loadConfigScanRoots();
     } catch (e) { handleActionError(e); }
@@ -3304,7 +3776,7 @@ async function loadConfigIgnored() {
   candEl.innerHTML = candidates.length ? candidates.map(c => `
       <div class="candidate-card">
         <div class="info"><strong>${c.parent}</strong> — ${c.count} ignored item(s) here</div>
-        <div class="actions-inline"><button class="primary" data-parent="${c.parent.replace(/"/g, '&quot;')}">Consolidate into one folder rule</button></div>
+        <div class="actions-inline"><button class="primary" data-parent="${c.parent.replaceAll('"', '&quot;')}">Consolidate into one folder rule</button></div>
       </div>
     `).join('') : `<p class="hint">No folders with multiple ignored items right now.</p>`;
   candEl.querySelectorAll('button[data-parent]').forEach(b => {
@@ -3353,7 +3825,7 @@ async function loadConfigIgnored() {
   pluginsEl.innerHTML = ignoredPlugins.length ? ignoredPlugins.map(r => `
       <div class="candidate-card">
         <div class="info"><strong>${r.name}</strong><div class="path">${r.host_path}</div></div>
-        <div class="actions-inline"><button data-path="${r.host_path.replace(/"/g, '&quot;')}">Unignore</button></div>
+        <div class="actions-inline"><button data-path="${r.host_path.replaceAll('"', '&quot;')}">Unignore</button></div>
       </div>
     `).join('') : `<div class="empty-state">No ignored plugins.</div>`;
   pluginsEl.querySelectorAll('button[data-path]').forEach(b => {
@@ -3388,7 +3860,7 @@ const GENERAL_SETTINGS = [
   { key: 'quarantine_dir', label: 'Quarantine directory', hint: 'Where quarantined files are moved to. Can\'t be changed while anything is currently in quarantine. Empty Quarantine first.' },
 ];
 const DAW_SETTINGS = [
-  { key: 'fl_plugin_db_root', label: 'FL Studio plugin database path', hint: 'Used for the "FL" badge, FL Studio\'s own plugin names and types, plugin organization and FL Studio Sync.' },
+  { key: 'fl_plugin_db_root', label: 'FL Studio plugin database path', hint: 'Used for the "FL" badge, FL Studio\'s own plugin names and types, plugin organization and FL Database.' },
 ];
 
 async function loadConfigSettings(elId = 'config-settings-list', meta = GENERAL_SETTINGS) {
@@ -3400,7 +3872,7 @@ async function loadConfigSettings(elId = 'config-settings-list', meta = GENERAL_
       <div class="info" style="flex:1;">
         <strong>${s.label}</strong>
         <div class="path">${s.hint}</div>
-        <input type="text" id="setting-${s.key}" value="${(values[s.key] || '').replace(/"/g, '&quot;')}" style="width:100%; margin-top:6px;">
+        <input type="text" id="setting-${s.key}" value="${(values[s.key] || '').replaceAll('"', '&quot;')}" style="width:100%; margin-top:6px;">
       </div>
       <div class="actions-inline"><button class="primary" data-key="${s.key}">Save</button></div>
     </div>
@@ -3439,6 +3911,35 @@ function timeAgo(date) {
   return '';
 }
 
+function lastScanText(at) {
+  if (at && !Number.isNaN(at.getTime())) return `Last scan ${at.toLocaleString()} (${timeAgo(at)})`;
+  return lastStats?.total ? 'When the last scan ran isn\'t known.' : 'No scan yet. Press Scan to catalog every plugin.';
+}
+
+function storedScanParts(stored) {
+  const parts = [`${stored.found} plugins found`];
+  if (stored.new) parts.push(`${stored.new} new`);
+  parts.push(`${stored.flagged} flagged`);
+  const extras = [
+    [stored.vendor_filled_installer, 'vendors from installers'],
+    [stored.vendor_filled_research, 'vendors from research'],
+    [stored.category_heuristic_tagged, 'categories guessed from names'],
+    [stored.still_missing_vendor, 'still without a vendor'],
+  ];
+  for (const [count, label] of extras) {
+    if (count) parts.push(`${count} ${label}`);
+  }
+  if (stored.full) parts.push('full C: scan');
+  return parts;
+}
+
+function catalogScanParts(stats) {
+  if (!stats) return [];
+  const parts = [`${stats.total} plugins in the catalog`, `${stats.flagged} flagged`];
+  if (stats.out_of_scope) parts.push(`${stats.out_of_scope} out of scope`);
+  return parts;
+}
+
 async function renderScanInfo() {
   if (scanRunning) return;
   const last = document.getElementById('scan-last');
@@ -3447,32 +3948,17 @@ async function renderScanInfo() {
   let at = null;
   try {
     const d = await api('/api/dashboard');
-    if (d && d.last_scan_at) at = new Date(d.last_scan_at);
+    if (d?.last_scan_at) at = new Date(d.last_scan_at);
   } catch { /* older backend: fall back to what this window saw */ }
-  if (!at && stored && stored.at) at = new Date(stored.at);
+  if (!at && stored?.at) at = new Date(stored.at);
   if (scanRunning) return;
-  last.textContent = at && !isNaN(at)
-    ? `Last scan ${at.toLocaleString()} (${timeAgo(at)})`
-    : (lastStats && lastStats.total ? 'When the last scan ran isn\'t known.' : 'No scan yet. Press Scan to catalog every plugin.');
+  last.textContent = lastScanText(at);
 
   // The stored result belongs to that scan unless a newer one was recorded since (the
   // minute of slack covers a start-time vs finish-time stamp); otherwise just say what
   // the catalog holds now.
   const sameRun = stored && at && new Date(stored.at).getTime() >= at.getTime() - 60 * 1000;
-  const parts = [];
-  if (sameRun) {
-    parts.push(`${stored.found} plugins found`);
-    if (stored.new) parts.push(`${stored.new} new`);
-    parts.push(`${stored.flagged} flagged`);
-    if (stored.vendor_filled_installer) parts.push(`${stored.vendor_filled_installer} vendors from installers`);
-    if (stored.vendor_filled_research) parts.push(`${stored.vendor_filled_research} vendors from research`);
-    if (stored.category_heuristic_tagged) parts.push(`${stored.category_heuristic_tagged} categories guessed from names`);
-    if (stored.still_missing_vendor) parts.push(`${stored.still_missing_vendor} still without a vendor`);
-    if (stored.full) parts.push('full C: scan');
-  } else if (lastStats) {
-    parts.push(`${lastStats.total} plugins in the catalog`, `${lastStats.flagged} flagged`);
-    if (lastStats.out_of_scope) parts.push(`${lastStats.out_of_scope} out of scope`);
-  }
+  const parts = sameRun ? storedScanParts(stored) : catalogScanParts(lastStats);
   summary.textContent = parts.join(' · ');
 }
 
@@ -3503,7 +3989,7 @@ function showScanTab(tab) {
   document.dispatchEvent(new CustomEvent('vext:scantab', { detail: { tab: scanTab } }));
 }
 
-function loadScanSection(params = {}) {
+async function loadScanSection(params = {}) {
   if (params.browse) params = { ...params, tab: 'plugins' };
   if (params.tab) showScanTab(params.tab);
   else if (!params.refresh) showScanTab(scanTab);
@@ -3511,6 +3997,18 @@ function loadScanSection(params = {}) {
   if (scanTab !== 'plugins') {
     document.getElementById('browse-tbody').innerHTML = '';
     return;
+  }
+  if (Object.hasOwn(params, 'category')) {
+    await initFilters();
+    for (const filter of Object.values(msFilters)) filter.setSelected([]);
+    msFilters.category.setSelected([params.category]);
+    for (const id of ['f-search', 'f-status', 'f-vendor-source']) document.getElementById(id).value = '';
+    for (const tag of Object.keys(browseTags)) delete browseTags[tag];
+    document.querySelectorAll('#f-tags [data-tag]').forEach(button => {
+      button.dataset.state = '';
+      button.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-label', `${button.textContent.trim()}: any`);
+    });
   }
   // After a scan that found new plug-ins: newest first, so they're at the top.
   if (params.newest || scanNewestPending) {
@@ -3543,7 +4041,7 @@ document.querySelector('#panel-scan .scan-tabs').addEventListener('keydown', (e)
   const mainEl = document.querySelector('main');
   if (!mainEl || typeof ResizeObserver !== 'function') return;
   const set = () => {
-    const top = parseFloat(getComputedStyle(mainEl).paddingTop) || 0;
+    const top = Number.parseFloat(getComputedStyle(mainEl).paddingTop) || 0;
     document.documentElement.style.setProperty('--main-h', mainEl.clientHeight + 'px');
     document.documentElement.style.setProperty('--main-fold', Math.max(0, mainEl.clientHeight - top) + 'px');
   };
@@ -3553,6 +4051,34 @@ document.querySelector('#panel-scan .scan-tabs').addEventListener('keydown', (e)
 
 document.getElementById('scan-browse-jump').addEventListener('click', () => navigate('scan', { tab: 'plugins' }));
 
+async function finishScanUi(btn, label, scanOk, scanResult) {
+  scanRunning = false;
+  btn.disabled = false;
+  btn.classList.remove('scanning');
+  btn.removeAttribute('aria-busy');
+  label.textContent = 'Scan';
+  // New plug-ins found (summary.new): the Plug-ins tab shows them, newest first, with their
+  // count on the tab. Right away if Scan is still open, else the next time it opens.
+  const fresh = scanOk && scanResult && scanResult.new > 0 ? scanResult.new : 0;
+  const badge = document.getElementById('scan-tab-new');
+  badge.textContent = fresh ? `${fresh.toLocaleString('en-US')} new` : '';
+  badge.hidden = !fresh;
+  // Counts first, so the summary line can use them when it has nothing better. Then the
+  // visible section reloads (Scan redraws its own summary), like refresh() does.
+  await loadStats();
+  if (fresh && activeSection === 'scan') {
+    navigate('scan', { tab: 'plugins', newest: true });
+    return;
+  }
+  if (fresh) {
+    scanTab = 'plugins';
+    scanNewestPending = true;
+    try { localStorage.setItem('pa-scan-tab', scanTab); } catch { /* storage unavailable */ }
+  }
+  if (activeSection) loadSection(activeSection, { refresh: true });
+  if (activeSection !== 'scan') renderScanInfo();
+}
+
 document.getElementById('rescan-btn').addEventListener('click', async () => {
   const btn = document.getElementById('rescan-btn');
   const label = btn.querySelector('.scan-btn-label');
@@ -3561,7 +4087,7 @@ document.getElementById('rescan-btn').addEventListener('click', async () => {
   // end with ok. How long the last scan of this kind took sets how the 3D button ramps up.
   const startedAt = Date.now();
   const prev = storedScan();
-  const expectedMs = prev && prev.ms && !!prev.full === fullScan ? prev.ms : 0;
+  const expectedMs = prev?.ms && !!prev.full === fullScan ? prev.ms : 0;
   const scanEvent = (detail) => document.dispatchEvent(new CustomEvent('vext:scan', { detail }));
   let scanOk = false;
   let scanResult = null;
@@ -3579,39 +4105,16 @@ document.getElementById('rescan-btn').addEventListener('click', async () => {
     const summary = await api('/api/rescan?full_scan=' + fullScan, { method: 'POST' });
     const { log, per_root, ...kept } = summary;
     try { localStorage.setItem('pa-last-scan', JSON.stringify({ ...kept, full: fullScan, at: new Date().toISOString(), ms: Date.now() - startedAt })); } catch { /* storage unavailable */ }
-    toast(`Scan complete: ${summary.found} plugins${summary.new ? `, ${summary.new} new` : ''}, ${summary.flagged} flagged.`);
+    const newPlugins = summary.new ? `, ${summary.new} new` : '';
+    toast(`Scan complete: ${summary.found} plugins${newPlugins}, ${summary.flagged} flagged.`);
     scanOk = true;
     scanResult = summary;
   } catch (e) {
     toast(e.message, true);
     scanResult = { message: e.message };
   } finally {
-    scanEvent({ phase: 'end', ok: scanOk, found: scanResult && scanResult.found, flagged: scanResult && scanResult.flagged, message: scanResult && scanResult.message });
-    scanRunning = false;
-    btn.disabled = false;
-    btn.classList.remove('scanning');
-    btn.removeAttribute('aria-busy');
-    label.textContent = 'Scan';
-    // New plug-ins found (summary.new): the Plug-ins tab shows them, newest first, with their
-    // count on the tab. Right away if Scan is still open, else the next time it opens.
-    const fresh = scanOk && scanResult && scanResult.new > 0 ? scanResult.new : 0;
-    const badge = document.getElementById('scan-tab-new');
-    badge.textContent = fresh ? `${fresh.toLocaleString('en-US')} new` : '';
-    badge.hidden = !fresh;
-    // Counts first, so the summary line can use them when it has nothing better. Then the
-    // visible section reloads (Scan redraws its own summary), like refresh() does.
-    await loadStats();
-    if (fresh && activeSection === 'scan') {
-      navigate('scan', { tab: 'plugins', newest: true });
-    } else {
-      if (fresh) {
-        scanTab = 'plugins';
-        scanNewestPending = true;
-        try { localStorage.setItem('pa-scan-tab', scanTab); } catch { /* storage unavailable */ }
-      }
-      if (activeSection) loadSection(activeSection, { refresh: true });
-      if (activeSection !== 'scan') renderScanInfo();
-    }
+    scanEvent({ phase: 'end', ok: scanOk, found: scanResult?.found, flagged: scanResult?.flagged, message: scanResult?.message });
+    await finishScanUi(btn, label, scanOk, scanResult);
   }
 });
 
@@ -3622,7 +4125,7 @@ function labelCells(tbody, withTitles = false) {
   tbody.querySelectorAll('tr').forEach(tr => [...tr.children].forEach((td, i) => {
     if (td.colSpan > 1) return;
     if (heads[i]) td.dataset.label = heads[i];
-    if (withTitles && !td.title && td.textContent.trim()) td.title = td.textContent.trim().replace(/\s+/g, ' ');
+    if (withTitles && !td.title && td.textContent.trim()) td.title = td.textContent.trim().replaceAll(/\s+/g, ' ');
   }));
 }
 
@@ -3711,7 +4214,7 @@ async function loadReference() {
   refData = { categories, vendors };
   // cache for the plugin editor's dropdowns/fast-add, refreshed each time this loads.
   // Archived (orphan) rows are never offered there.
-  window._refCache = {
+  globalThis._refCache = {
     categories: categories.filter(c => c.orphan === false),
     vendors: vendors.filter(v => v.orphan === false),
     types,
@@ -3739,7 +4242,7 @@ function renderReference() {
     const filtered = refData[kind].length > 0;
     return `<tr><td colspan="${cols}" class="empty-state">${filtered ? 'No matches.' : 'None yet.'}</td></tr>`;
   };
-  const attr = (s) => escHtml(s).replace(/"/g, '&quot;');
+  const attr = (s) => escHtml(s).replaceAll('"', '&quot;');
   const orphanBadge = (r) => (r.orphan ? ' <span class="badge muted">No plugin</span>' : '');
   const clearButton = (r) => `<button type="button" class="danger" data-clear-archive="${attr(r.archive_id)}">Clear</button>`;
 
@@ -3755,11 +4258,19 @@ function renderReference() {
     </tr>
   `).join('') || empty('categories', 5);
 
-  document.getElementById('ref-vendors-tbody').innerHTML = vendors.map(v => `
+  document.getElementById('ref-vendors-tbody').innerHTML = vendors.map(v => {
+    let website;
+    if (v.url) website = `<a class="vendor-link" href="${attr(v.url)}" target="_blank" rel="noopener noreferrer">${escHtml(v.url)}</a>`;
+    else website = v.no_url ? '<span class="tag link-none">No website</span>' : '-';
+    const referenceLinks = [['kvr_url', 'KVR', 'no_kvr'], ['equipboard_url', 'Equipboard', 'no_equipboard']].map(([f, label, flag]) => {
+      if (v[f]) return `<a class="tag link-chip vendor-link" href="${attr(v[f])}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      return v[flag] ? `<span class="tag link-none">No ${label}</span>` : `<span class="tag link-missing">${label} ?</span>`;
+    }).join('');
+    return `
     <tr>
       <td>${escHtml(v.name)}${orphanBadge(v)}</td>
-      <td>${v.url ? `<a class="vendor-link" href="${attr(v.url)}" target="_blank" rel="noopener noreferrer">${escHtml(v.url)}</a>` : (v.no_url ? '<span class="tag link-none">No website</span>' : '-')}</td>
-      <td>${[['kvr_url', 'KVR', 'no_kvr'], ['equipboard_url', 'Equipboard', 'no_equipboard']].map(([f, label, flag]) => v[f] ? `<a class="tag link-chip vendor-link" href="${attr(v[f])}" target="_blank" rel="noopener noreferrer">${label}</a>` : (v[flag] ? `<span class="tag link-none">No ${label}</span>` : `<span class="tag link-missing">${label} ?</span>`)).join('')}</td>
+      <td>${website}</td>
+      <td>${referenceLinks}</td>
       <td>${escHtml(v.status) || '-'}</td>
       <td>${escHtml(v.status_note) || '-'}</td>
       <td><span class="badge ${v.source === 'manual' ? '' : 'muted'}">${escHtml(refSource('vendors', v))}</span></td>
@@ -3770,7 +4281,8 @@ function renderReference() {
         <button type="button" class="danger" data-delete-vendor="${attr(v.name)}">Delete</button>`}
       </td>
     </tr>
-  `).join('') || empty('vendors', 7);
+  `;
+  }).join('') || empty('vendors', 7);
 
   REF_KINDS_LIST.forEach(k => labelCells(document.getElementById(`ref-${k}-tbody`), true));
 
@@ -3903,7 +4415,7 @@ function showRefModal(kind, row) {
         });
       }
       await api(cfg.endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg.body(values, row)) });
-      toast(renamed && renamed.affected ? `Saved. ${renamed.affected} plugin(s) follow the new name.` : 'Saved.');
+      toast(renamed?.affected ? `Saved. ${renamed.affected} plugin(s) follow the new name.` : 'Saved.');
       closeModal();
       loadReference();
       if (renamed) { initFilters(); loadStats(); }
@@ -3959,7 +4471,7 @@ async function showVendorAssignModal(vendorName) {
     `).join('') : `<div class="empty-state">No matches.</div>`;
     listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => {
       cb.onchange = () => {
-        const id = parseInt(cb.value);
+        const id = Number.parseInt(cb.value);
         if (cb.checked) selected.add(id); else selected.delete(id);
       };
     });
@@ -3993,11 +4505,13 @@ async function showVendorAssignModal(vendorName) {
 // fetch" (confirmed real via CDP: reloading the page afterwards works fine,
 // since by then the backend's had time to come up). Wait for it explicitly
 // instead of just letting that first load look broken.
-async function waitForBackend(maxAttempts = 20, delayMs = 300) {
+async function waitForBackend(maxAttempts = 125, delayMs = 200) {
+  const deadline = performance.now() + 25000;
   for (let i = 0; i < maxAttempts; i++) {
+    if (performance.now() >= deadline) break;
     try {
-      const res = await fetch(API_BASE + '/api/stats');
-      if (res.ok) return true;
+      const res = await fetch(API_BASE + '/api/ready', { signal: AbortSignal.timeout(1000), cache: 'no-store' });
+      if (res.ok && (await res.json()).ready === true) return true;
     } catch { /* not up yet */ }
     await new Promise(r => setTimeout(r, delayMs));
   }
@@ -4047,14 +4561,15 @@ let logsAfter = 0;
 let logsSeenError = 0;
 
 function logsLineHtml(l) {
-  const cls = l.level === 'error' || l.level === 'critical' ? 'log-error' : l.level === 'warning' ? 'log-warn' : '';
+  const otherClass = l.level === 'warning' ? 'log-warn' : '';
+  const cls = l.level === 'error' || l.level === 'critical' ? 'log-error' : otherClass;
   return `<div class="log-line ${cls}"><span class="log-source">${escHtml(l.time || '')} ${escHtml(l.source)}</span>${escHtml(l.text)}</div>`;
 }
 
 function setLogsErrorDot(lastError) {
   const dot = document.getElementById('logs-error-dot');
   if (activeSection === 'logs') logsSeenError = Math.max(logsSeenError, lastError);
-  dot.hidden = !(lastError > logsSeenError);
+  dot.hidden = lastError <= logsSeenError;
 }
 
 async function pollLogs() {
@@ -4077,7 +4592,7 @@ async function pollLogsStatus() {
 }
 
 async function exportLogs() {
-  const name = `vext-log-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}.txt`;
+  const name = `vext-log-${new Date().toISOString().slice(0, 19).replaceAll(/[T:]/g, '-')}.txt`;
   if (!isTauri()) {
     // Plain browser: the backend serves it as a download.
     const a = document.createElement('a');
@@ -4086,7 +4601,7 @@ async function exportLogs() {
     a.click();
     return;
   }
-  const path = await window.__TAURI__.core.invoke('plugin:dialog|save', {
+  const path = await globalThis.__TAURI__.core.invoke('plugin:dialog|save', {
     options: { title: 'Export log', defaultPath: name, filters: [{ name: 'Text file', extensions: ['txt'] }] },
   });
   if (!path) return; // cancelled
@@ -4131,17 +4646,19 @@ async function pollPluginWatch() {
   try { w = await api('/api/plugin-watch'); } catch { return; /* retry next tick */ }
   if (pluginWatchSeq === null || w.seq === pluginWatchSeq) { pluginWatchSeq = w.seq; return; }
   pluginWatchSeq = w.seq;
+  settingsCache = null;
+  document.dispatchEvent(new CustomEvent('vext:folders-changed', { detail: w }));
   const last = w.last || {};
   const parts = [last.new ? `${last.new} new` : '', last.removed ? `${last.removed} removed` : ''].filter(Boolean);
-  toast(parts.length ? `Plugin folders changed: ${parts.join(', ')}.` : 'Plugin folders changed: the catalog is up to date.');
+  if (parts.length) toast(`Plugin folders changed: ${parts.join(', ')}.`);
   if (last.new) {
     const badge = document.getElementById('scan-tab-new');
     badge.textContent = `${last.new.toLocaleString('en-US')} new`;
     badge.hidden = false;
   }
-  if (!scanRunning) refresh();
+  if (!scanRunning) { await initFilters(); refresh(); }
 }
-setInterval(pollPluginWatch, 5000);
+setInterval(pollPluginWatch, 1500);
 pollPluginWatch();
 
 // ---------- Microsoft's C++ runtime (app/runtime_check.py) ----------
@@ -4183,21 +4700,20 @@ async function checkRuntime() {
 }
 
 async function init() {
-  loadAbout();
   const meta = document.getElementById('toolbar-meta');
   if (isTauri()) {
     if (meta) meta.textContent = 'Starting backend…';
-    const ready = await waitForBackend();
+    const ready = await backendReady();
     if (meta) meta.textContent = '';
     if (!ready) {
-      toast('Backend did not start in time — try reloading (Ctrl+R) in a moment.', true);
+      document.getElementById('dashboard-root').innerHTML = '<div class="mx-empty-state"><h2>VEXT could not start</h2><p>The local backend did not respond. Reload to retry.</p><button type="button" onclick="location.reload()">Reload VEXT</button></div>';
+      globalThis.VEXT.failStartup?.();
+      return;
     }
   }
 
   booted = true;
-  applyFlStudioPresence();
-  loadStats();
-  checkRuntime();
+  globalThis.VEXT.startupData = Promise.allSettled([loadAbout(), applyFlStudioPresence(), loadStats(), checkRuntime()]);
   // Dashboard is the landing section, unless something was opened while the backend started.
   navigate(activeSection || 'dashboard', activeParams);
 }
@@ -4210,43 +4726,90 @@ else setTimeout(init, 0);
 // changes how the agent searches. An agent VEXT can't drive yet (Freebuff: no non-interactive
 // mode) is still listed, with the reason; one that bills per use (Gemini CLI on an API key) only
 // becomes ready after the owner allows it here.
-function agentCardHtml(a) {
-  const recommended = a.recommended ? ' <span class="badge" title="Free, with light, fast models">Recommended</span>' : '';
+function agentBillingBadge(a) {
+  if (!a.billing_note) return '';
+  const billingClass = a.allow_billed ? 'warn' : 'muted';
+  const billingLabel = a.allow_billed ? 'Billed use allowed' : 'Billed: not allowed';
+  return ` <span class="badge ${billingClass}">${billingLabel}</span>`;
+}
+
+function agentStateBadges(a) {
   let stateBadges;
   if (!a.supported) stateBadges = `${a.installed ? '<span class="badge ok">Installed</span> ' : ''}<span class="badge muted">Not supported yet</span>`;
-  else if (a.installed) stateBadges = `<span class="badge ok">Installed</span> <span class="badge ${a.signed_in ? 'ok' : 'warn'}">${a.signed_in ? 'Signed in' : 'Not signed in'}</span>`
-    + (a.billing_note ? ` <span class="badge ${a.allow_billed ? 'warn' : 'muted'}">${a.allow_billed ? 'Billed use allowed' : 'Billed: not allowed'}</span>` : '');
+  else if (a.installed) {
+    stateBadges = `<span class="badge ok">Installed</span> <span class="badge ${a.signed_in ? 'ok' : 'warn'}">${a.signed_in ? 'Signed in' : 'Not signed in'}</span>`;
+    stateBadges += agentBillingBadge(a);
+  }
   else stateBadges = '<span class="badge muted">Not installed</span>';
+  return stateBadges;
+}
+
+function agentDetailHtml(a) {
   const install = a.install_url
     ? `<a class="vendor-link" href="${escHtml(a.install_url)}" target="_blank" rel="noopener noreferrer">Installation page ↗</a>` : '';
-  const detail = a.installed
-    ? [a.version, a.auth_detail].filter(Boolean).map(escHtml).join(' · ')
-    : `${escHtml(a.blurb || '')} ${a.supported ? 'Optional.' : ''}`.trim();
+  let detail;
+  if (a.installed) detail = [a.version, a.auth_detail].filter(Boolean).map(escHtml).join(' · ');
+  else {
+    const optionalLabel = a.supported ? 'Optional.' : '';
+    detail = `${escHtml(a.blurb || '')} ${optionalLabel}`.trim();
+  }
   const blurb = a.installed && a.blurb ? `<div class="path">${escHtml(a.blurb)}</div>` : '';
-  const unsupported = !a.supported
-    ? `<div class="agent-note">Not supported: ${escHtml(a.unsupported_reason)}${a.issue_url
-      ? ` <a class="vendor-link" href="${escHtml(a.issue_url)}" target="_blank" rel="noopener noreferrer">Follow the request ↗</a>` : ''}</div>` : '';
-  const billing = a.supported && a.installed && a.billing_note ? `
+  let unsupported = '';
+  if (!a.supported) {
+    const issueLink = a.issue_url ? ` <a class="vendor-link" href="${escHtml(a.issue_url)}" target="_blank" rel="noopener noreferrer">Follow the request ↗</a>` : '';
+    unsupported = `<div class="agent-note">Not supported: ${escHtml(a.unsupported_reason)}${issueLink}</div>`;
+  }
+  const hint = !a.installed && a.supported && !a.npm_installable && a.install_hint ? `<div class="path">${escHtml(a.install_hint)}</div>` : '';
+  return { install, detail, blurb, unsupported, hint };
+}
+
+function agentBillingHtml(a) {
+  let billing = '';
+  if (a.supported && a.installed && a.billing_note) {
+    const consentChecked = a.allow_billed ? 'checked' : '';
+    billing = `
     <div class="agent-billing">
       <div class="agent-note">${escHtml(a.billing_note)}</div>
-      <label class="check"><input type="checkbox" data-agent-consent ${a.allow_billed ? 'checked' : ''}>
+      <label class="check"><input type="checkbox" data-agent-consent ${consentChecked}>
         Allow VEXT to use ${escHtml(a.label)} this way (each investigation may be billed to your key)</label>
-    </div>` : '';
+    </div>`;
+  }
+  return billing;
+}
+
+function agentModelSettings(a) {
   const model = a.models.find(m => m.id === a.model);
-  const modelOpts = a.models.map(m => `<option value="${escHtml(m.id)}" ${m.id === a.model ? 'selected' : ''}>${escHtml(m.label)}${m.label !== m.id ? ` (${escHtml(m.id)})` : ''}</option>`).join('');
+  const modelOpts = a.models.map(m => {
+    const modelId = m.label === m.id ? '' : ` (${escHtml(m.id)})`;
+    return `<option value="${escHtml(m.id)}" ${m.id === a.model ? 'selected' : ''}>${escHtml(m.label)}${modelId}</option>`;
+  }).join('');
   const efforts = model ? model.efforts : [];
   const effortOpts = efforts.map(e => `<option value="${escHtml(e)}" ${e === a.effort ? 'selected' : ''}>${escHtml(e)}</option>`).join('');
-  const settings = a.supported && a.installed && a.models.length ? `
+  let settings = '';
+  if (a.supported && a.installed && a.models.length) {
+    const effortHidden = efforts.length ? '' : 'hidden';
+    const description = model?.description ? escHtml(model.description) + ' · ' : '';
+    const modelsNote = a.models_note ? `<div class="agent-note">${escHtml(a.models_note)}</div>` : '';
+    settings = `
     <div class="agent-settings">
       <label>Model <select data-field="model" aria-label="${escHtml(a.label)} model">${modelOpts}</select></label>
-      <label ${efforts.length ? '' : 'hidden'}>Effort <select data-field="effort" aria-label="${escHtml(a.label)} effort">${effortOpts}</select></label>
+      <label ${effortHidden}>Effort <select data-field="effort" aria-label="${escHtml(a.label)} effort">${effortOpts}</select></label>
     </div>
-    <div class="path">${model && model.description ? escHtml(model.description) + ' · ' : ''}${escHtml(a.models_source)}</div>
-    ${a.models_note ? `<div class="agent-note">${escHtml(a.models_note)}</div>` : ''}` : '';
+    <div class="path">${description}${escHtml(a.models_source)}</div>
+    ${modelsNote}`;
+  }
+  return settings;
+}
+
+function agentCardHtml(a) {
+  const recommended = a.recommended ? ' <span class="badge" title="Free, with light, fast models">Recommended</span>' : '';
+  const stateBadges = agentStateBadges(a);
+  const { install, detail, blurb, unsupported, hint } = agentDetailHtml(a);
+  const billing = agentBillingHtml(a);
+  const settings = agentModelSettings(a);
   const buttons = [];
   if (!a.installed && a.npm_installable && a.supported) buttons.push(`<button class="primary" data-agent-act="install">Install ${escHtml(a.label)}</button>`);
   else if (a.installed && a.supported && !a.signed_in) buttons.push(`<button class="primary" data-agent-act="signin">Sign in…</button>`);
-  const hint = !a.installed && a.supported && !a.npm_installable && a.install_hint ? `<div class="path">${escHtml(a.install_hint)}</div>` : '';
   return `<div class="candidate-card agent-card${a.supported ? '' : ' is-unsupported'}" data-agent="${escHtml(a.id)}">
     <div class="info"><strong>${escHtml(a.label)}</strong>${recommended} ${stateBadges}
       <div class="path">${detail}${install ? ` · ${install}` : ''}</div>${blurb}${hint}${unsupported}${billing}${settings}</div>
@@ -4325,7 +4888,8 @@ document.getElementById('ai-agents').addEventListener('change', async (e) => {
       body: JSON.stringify({ model: modelSel.value, effort: effortSel.value || null }),
     });
     agent.model = modelSel.value; agent.effort = effortSel.value;
-    toast(`${agent.label}: ${model.label}${effortSel.value ? `, effort ${effortSel.value}` : ''}.`);
+    const effortLabel = effortSel.value ? `, effort ${effortSel.value}` : '';
+    toast(`${agent.label}: ${model.label}${effortLabel}.`);
   } catch (err) { handleActionError(err); loadAi(); }
 });
 
@@ -4368,10 +4932,13 @@ async function pickAgent(opts = {}) {
   let last = null;
   try { last = localStorage.getItem('pa-last-agent'); } catch { /* storage unavailable */ }
   const chosen = ready.find(a => a.id === last) || ready.find(a => a.recommended) || ready[0];
-  const options = ready.map(a => ({
+  const options = ready.map(a => {
+    const effortLabel = a.effort ? ` · effort ${a.effort}` : '';
+    return {
     id: a.id, label: a.label + (a.recommended ? ' (recommended)' : ''),
-    sub: `${(a.models.find(m => m.id === a.model) || { label: a.model }).label}${a.effort ? ` · effort ${a.effort}` : ''}`,
-  }));
+    sub: `${(a.models.find(m => m.id === a.model) || { label: a.model }).label}${effortLabel}`,
+    };
+  });
   if (opts.noAi) options.push({ id: '', label: opts.noAiLabel || 'No AI', sub: opts.noAiSub || "Only read the plugin's store and KVR pages for pictures. Free and quick." });
   return new Promise((resolve) => {
     root.innerHTML = `
@@ -4429,6 +4996,12 @@ document.getElementById('ai-prompt-reset').addEventListener('click', async () =>
 });
 
 // ---------- reference data: one table at a time ----------
+document.getElementById('db-about-toggle').addEventListener('click', (e) => {
+  const open = e.currentTarget.getAttribute('aria-expanded') !== 'true';
+  e.currentTarget.setAttribute('aria-expanded', String(open));
+  e.currentTarget.classList.toggle('active', open);
+  document.getElementById('db-about-hint').hidden = !open;
+});
 document.querySelectorAll('#reference-tabs button[data-ref-pane]').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('#reference-tabs button[data-ref-pane]').forEach(b => {
@@ -4441,7 +5014,7 @@ document.querySelectorAll('#reference-tabs button[data-ref-pane]').forEach(btn =
     const metadata = btn.dataset.refPane === 'metadata';
     document.getElementById('db-sticky').hidden = metadata;
     if (metadata) {
-      if (window.VEXT.dbMetadata) window.VEXT.dbMetadata.load(document.getElementById('db-metadata-root'));
+      if (globalThis.VEXT.dbMetadata) globalThis.VEXT.dbMetadata.load(document.getElementById('db-metadata-root'));
       return;
     }
     refKind = btn.dataset.refPane;
@@ -4465,13 +5038,20 @@ function wireSettingSwitch(id, key, onMsg, offMsg) {
       settings(true);
       toast(e.target.checked ? onMsg : offMsg);
       loadStats(); // the Duplicates count follows the cleanup switch
+      document.dispatchEvent(new CustomEvent('vext:setting-changed', { detail: { key } }));
     } catch (err) { e.target.checked = !e.target.checked; handleActionError(err); }
   });
 }
 wireSettingSwitch('watch-plugin-folders', 'watch_plugin_folders',
-  'VEXT will scan by itself after a plugin install.', 'Automatic scans are off. Use the Scan button after an install.');
+  'Live folder analysis is on. Installs, moves and database changes refresh automatically.', 'Live folder analysis is off. Use Scan or Refresh after folder changes.');
 wireSettingSwitch('suggest-obsolete-formats', 'suggest_obsolete_formats',
   'Obsolete formats and copies will be suggested in Actions > Cleanup.', 'Obsolete-format suggestions are off.');
+// Configuration > DAWs > Pro Tools: "I don't use Pro Tools" lists every AAX plugin in Actions > Cleanup.
+wireSettingSwitch('suggest-quarantine-aax', 'suggest_quarantine_aax',
+  'Your AAX plugins are listed in Actions > Cleanup, ready to propose for quarantine.', 'AAX plugins are no longer listed for quarantine.');
+document.addEventListener('vext:setting-changed', (e) => {
+  if (e.detail.key === 'suggest_quarantine_aax') loadAaxCleanup();
+});
 
 // ---------- review lists (Actions > Metadata): Missing vendor / Inferred vendor / Missing type / categories / links ----------
 // Each list (a chip; `tab` below is its key) lists the plugins that lack one piece of metadata. The AI can investigate one plugin, or the
@@ -4485,13 +5065,8 @@ const REVIEW = {
   picture:    { kind: 'picture',         target: 'image',          empty: 'Every plugin has a picture.', what: 'picture' },
 };
 const REVIEW_CHUNKS = [10, 25, 50, 100, 0]; // 0 = every plugin listed
-const reviewData = {};
-const reviewFilter = {};
-let batchPollTimer = null;
-let batchWasRunning = false;
-
 function chunkPref(key) {
-  try { const v = parseInt(localStorage.getItem('pa-chunk-' + key), 10); if (REVIEW_CHUNKS.includes(v)) return v; } catch { /* storage unavailable */ }
+  try { const v = Number.parseInt(localStorage.getItem('pa-chunk-' + key), 10); if (REVIEW_CHUNKS.includes(v)) return v; } catch { /* storage unavailable */ }
   return 25;
 }
 function setChunkPref(key, value) {
@@ -4499,16 +5074,6 @@ function setChunkPref(key, value) {
 }
 const chunkOptions = (selected) => REVIEW_CHUNKS.map(n =>
   `<option value="${n}" ${n === selected ? 'selected' : ''}>${n ? n + ' at a time' : 'All'}</option>`).join('');
-
-function progressBlock(target) {
-  return `<div class="review-progress" data-progress-target="${target}" hidden>
-    <div class="review-progress-row">
-      <div class="batch-progress" aria-hidden="true"><span></span></div>
-      <button class="danger" data-role="stop" title="Stops now: running AI calls are cancelled and queued ones are skipped.">Stop investigation</button>
-    </div>
-    <p class="hint"></p>
-  </div>`;
-}
 
 const LINK_LABELS = [['store_url', 'Store'], ['kvr_url', 'KVR'], ['equipboard_url', 'Equipboard']];
 
@@ -4534,15 +5099,15 @@ function linkInputsHtml(entries) {
 
 // A ticked box clears and locks its field. Typing in the field unticks the box.
 document.addEventListener('change', (e) => {
-  const box = e.target.closest && e.target.closest('input[data-flag]');
+  const box = e.target.closest?.('input[data-flag]');
   if (!box) return;
   const input = box.closest('.link-input').querySelector('input[data-field]');
   input.disabled = box.checked;
   if (box.checked) input.value = '';
 });
 document.addEventListener('input', (e) => {
-  const input = e.target.closest && e.target.closest('.link-input input[data-field]');
-  if (!input || !input.value.trim()) return;
+  const input = e.target.closest?.('.link-input input[data-field]');
+  if (!input?.value.trim()) return;
   const box = input.closest('.link-input').querySelector('input[data-flag]');
   if (box) box.checked = false;
 });
@@ -4571,54 +5136,10 @@ function reviewSuggestionHtml(tab, r) {
   const why = [r.suggestion_confidence ? `confidence: ${escHtml(r.suggestion_confidence)}` : '', r.suggestion_notes ? escHtml(r.suggestion_notes) : '']
     .filter(Boolean).join(' · ');
   const src = (r.suggestion_sources || [])[0];
+  const sourceHtml = src ? `<div class="why"><a class="vendor-link" href="${escHtml(src)}" target="_blank" rel="noopener noreferrer">${escHtml(src)}</a></div>` : '';
   return `<div class="review-suggestion ${agree ? 'agree' : ''}">${text}
     ${why ? `<div class="why">${why}</div>` : ''}
-    ${src ? `<div class="why"><a class="vendor-link" href="${escHtml(src)}" target="_blank" rel="noopener noreferrer">${escHtml(src)}</a></div>` : ''}</div>`;
-}
-
-function reviewRowHtml(tab, r) {
-  const cfg = REVIEW[tab];
-  if (cfg.kind === 'picture') return pictureRowHtml(r);
-  const vendorLine = cfg.kind === 'inferred_vendor'
-    ? `Inferred vendor: <strong>${escHtml(r.vendor)}</strong>`
-    : (r.vendor ? escHtml(r.vendor) : 'unknown vendor');
-  const flHint = cfg.kind === 'type'
-    ? (r.fl_type ? `<div class="path">FL Studio reports this as: <strong>${escHtml(r.fl_type)}</strong></div>` : '')
-    : '';
-  const note = cfg.kind === 'vendor' && r.vendor_note ? `<div class="path">${escHtml(r.vendor_note)}</div>` : '';
-  const buttons = [];
-  if (r.suggestion) {
-    buttons.push(`<button class="primary" data-act="apply" data-id="${r.id}">Apply</button>`);
-    buttons.push(`<button data-act="discard" data-id="${r.id}">Discard</button>`);
-  }
-  if (cfg.kind === 'inferred_vendor') buttons.push(`<button data-act="confirm" data-id="${r.id}">Confirm ${escHtml(r.vendor)}</button>`);
-  if (cfg.kind === 'type') {
-    if (r.fl_type) buttons.push(`<button class="primary" data-act="settype" data-id="${r.id}" data-type="${escHtml(r.fl_type)}">Set type: ${escHtml(r.fl_type)}</button>`);
-    buttons.push(`<button data-act="settype" data-id="${r.id}" data-type="effect">Effect</button>`);
-    buttons.push(`<button data-act="settype" data-id="${r.id}" data-type="synth">Synth</button>`);
-  } else if (cfg.kind === 'categories') {
-    buttons.push(`<button data-act="edit" data-id="${r.id}">✎ Edit</button>`);
-  }
-  if (cfg.kind !== 'type' && cfg.kind !== 'categories') {
-    buttons.push(`<button data-act="manual" data-id="${r.id}">Enter manually</button>`);
-  }
-  buttons.push(`<button data-act="investigate" data-id="${r.id}">${r.suggestion ? 'Investigate again' : 'Investigate'}</button>`);
-  buttons.push(`<button data-act="details" data-id="${r.id}">Details</button>`);
-  buttons.push(rowMenuBtn(r.id));
-  return `
-    <div class="candidate-card" data-row-target="${cfg.target}" data-row-id="${r.id}" data-plugin-id="${r.id}">
-      <div class="info">
-        <span class="review-row-mark"></span>${storeIcon(r)}<strong>${escHtml(r.name)}</strong> <span class="badge">${escHtml(r.format)}</span>${flCloudBadge(r)} — ${vendorLine}
-        <div class="path">${escHtml(r.host_path)}</div>
-        ${cfg.kind === 'links' ? `<div class="path">${linkChips(r)}</div>` : ''}
-        ${flHint}${note}
-        ${!r.suggestion && r.investigated_at ? `<div class="path">Investigated ${escHtml(shortDate(r.investigated_at))}: nothing more found. Investigate again to retry.</div>` : ''}
-        ${reviewSuggestionHtml(tab, r)}
-        ${manualFormHtml(cfg, r)}
-        <div class="review-row-error" hidden></div>
-      </div>
-      <div class="actions-inline">${buttons.join('')}</div>
-    </div>`;
+    ${sourceHtml}</div>`;
 }
 
 // Inline form to type the value yourself instead of (or after) asking the AI.
@@ -4660,182 +5181,24 @@ function toggleManualForm(card) {
   if (!form.hidden) { ensureVendorNames(); form.querySelector('input,select')?.focus(); }
 }
 
-function reviewVisibleRows(tab) {
-  const q = (reviewFilter[tab] || '').trim().toLowerCase();
-  let rows = reviewData[tab] || [];
-  if (tab === 'picture') rows = rows.filter(PIC_SHOW[picShow].test);
-  return q ? rows.filter(r => `${r.name} ${r.vendor || ''} ${r.host_path}`.toLowerCase().includes(q)) : rows;
-}
-
-function renderReviewList(tab) {
-  const list = document.getElementById(`review-${tab}-list`);
-  const all = reviewData[tab] || [];
-  const rows = reviewVisibleRows(tab);
-  // Rows that were applied leave; the rest glide up into place (fx.flip, with effects on).
-  if (!all.length) { fxFlip(list, () => { list.innerHTML = `<div class="empty-state">${REVIEW[tab].empty}</div>`; }); return; }
-  fxFlip(list, () => {
-    list.innerHTML = rows.length ? rows.map(r => reviewRowHtml(tab, r)).join('') : `<div class="empty-state">No plugin matches that search.</div>`;
-  });
-  refreshBatch();
-}
-
-function renderReviewToolbar(tab) {
-  const cfg = REVIEW[tab];
-  if (cfg.kind === 'picture') { renderPictureToolbar(); return; }
-  const rows = reviewData[tab] || [];
-  const waiting = rows.filter(r => r.suggestion).length;
-  const bar = document.getElementById(`review-${tab}-toolbar`);
-  bar.innerHTML = `
-    <input type="text" class="grow" data-role="filter" placeholder="Search this list…" value="${escHtml(reviewFilter[tab] || '')}" aria-label="Search this list">
-    <span class="badge muted">${rows.length} listed · ${waiting} suggestion${waiting === 1 ? '' : 's'} waiting</span>
-    <select data-role="chunk" aria-label="How many to investigate at a time">${chunkOptions(chunkPref(tab))}</select>
-    <button class="primary" data-role="investigate-chunk">Investigate with AI</button>
-    ${cfg.kind === 'inferred_vendor' ? '<button data-role="confirm-all">Confirm all as they are</button>' : ''}
-    <button class="primary" data-role="apply-all" ${waiting ? '' : 'disabled'}>Apply all suggestions (${waiting})</button>
-    ${progressBlock(cfg.target)}`;
-}
-
-async function loadReview(tab) {
-  const cfg = REVIEW[tab];
-  const list = document.getElementById(`review-${tab}-list`);
-  if (!reviewData[tab]) list.innerHTML = '<div class="empty-state">Loading…</div>';
-  try {
-    reviewData[tab] = await api(`/api/review/${cfg.kind}`);
-  } catch (e) { handleActionError(e); return; }
-  if (tab === 'picture') await loadCaptureStatus();
-  renderReviewToolbar(tab);
-  renderReviewList(tab);
-  if (tab === 'vendor') loadVendorSites();
-}
-
 // `picked`: an agent id already chosen ('' = no AI, pictures only). `extra`: more batch options
 // (ask_ai for pictures).
 async function startReviewBatch(target, ids, label, picked = null, extra = {}) {
-  const agent = picked !== null ? picked : await pickAgent({ noAi: target === 'image' });
+  const agent = picked === null ? await pickAgent({ noAi: target === 'image' }) : picked;
   if (agent === null || (agent === '' && target !== 'image')) return;
   try {
     await api('/api/ai/batch/start', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target, ids, agent, ...extra }),
     });
-    const who = agent ? ((aiAgentsCache.find(a => a.id === agent) || {}).label || 'The AI') : 'VEXT';
+    const who = agent ? (aiAgentsCache.find(a => a.id === agent)?.label || 'The AI') : 'VEXT';
     toast(`${who} is ${target === 'image' ? 'looking for pictures of' : 'investigating'} ${ids.length} ${label}.`);
-    refreshBatch();
-  } catch (e) { handleActionError(e); }
-}
-
-async function investigateChunk(tab) {
-  const cfg = REVIEW[tab];
-  const isPic = cfg.kind === 'picture';
-  const pending = reviewVisibleRows(tab).filter(r => !r.suggestion && (!r.investigated_at || (isPic && pictureWorthRetry(r))));
-  if (!pending.length) { toast('Nothing new to investigate here. Everything listed already has a suggestion or was already tried. Use a row\'s Investigate again to retry one.'); return; }
-  const chunk = chunkPref(tab);
-  const ids = (chunk ? pending.slice(0, chunk) : pending).map(r => r.id);
-  const n = ids.length;
-  const ask = isPic
-    ? `Look for pictures of ${n} plugin${n === 1 ? '' : 's'}?\n\nVEXT first reads each one's store and KVR pages itself (no AI cost). The AI is only asked for the ones where that finds nothing: at most ${n} AI call${n === 1 ? '' : 's'}. Pictures wait here for your choice. Nothing is applied until you confirm it.`
-    : `Investigate ${n} plugin${n === 1 ? '' : 's'} with AI?\n\nThat is ${n} AI call${n === 1 ? '' : 's'}. Results wait here for your review. Nothing is applied until you confirm it.`;
-  if (!(await confirmDialog(ask))) return;
-  startReviewBatch(cfg.target, ids, `plugin${ids.length === 1 ? '' : 's'}`);
-}
-
-async function stopInvestigation() {
-  try {
-    await api('/api/ai/batch/stop', { method: 'POST' });
-    toast('Investigation stopped. Results already finished are kept.');
-    refreshBatch();
+    globalThis.VEXT.metadata.poll();
   } catch (e) { handleActionError(e); }
 }
 
 async function reviewPost(path, body) {
   return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
-
-async function reviewRowAction(tab, act, btn) {
-  const cfg = REVIEW[tab];
-  const id = parseInt(btn.dataset.id, 10);
-  if (cfg.kind === 'picture' && await pictureRowAction(act, btn, id)) return;
-  try {
-    if (act === 'investigate') { await startReviewBatch(cfg.target, [id], 'plugin'); return; }
-    if (act === 'details') { showPluginModal(id); return; }
-    if (act === 'edit') { openPluginEditor(id); return; }
-    if (act === 'manual') { toggleManualForm(btn.closest('.candidate-card')); return; }
-    if (act === 'save-manual') {
-      const form = btn.closest('.manual-edit');
-      const body = {};
-      form.querySelectorAll('input[data-field]').forEach(i => { if (i.value.trim()) body[i.dataset.field] = i.value.trim(); });
-      form.querySelectorAll('input[data-flag]').forEach(b => { body[b.dataset.flag] = b.checked; });
-      const hasValue = Object.entries(body).some(([k, v]) => (typeof v === 'string') || v === true);
-      if (!hasValue) { toast('Type a link, or tick "No page", first.', true); return; }
-      await api(`/api/plugins/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      toast('Saved.');
-    }
-    else if (act === 'apply') { await reviewPost(`/api/review/${cfg.kind}/apply`, { ids: [id] }); toast('Applied.'); }
-    else if (act === 'discard') { await reviewPost(`/api/review/${cfg.kind}/discard`, { ids: [id] }); toast('Suggestion discarded.'); }
-    else if (act === 'confirm') { await reviewPost('/api/review/inferred_vendor/confirm', { ids: [id] }); toast('Vendor confirmed.'); }
-    else if (act === 'settype') {
-      await api(`/api/plugins/${id}`, {
-        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ plugin_type: btn.dataset.type }),
-      });
-      toast(`Set to ${btn.dataset.type}.`);
-    }
-    await loadReview(tab);
-    loadStats();
-  } catch (e) { handleActionError(e); }
-}
-
-async function reviewToolbarAction(tab, role) {
-  const cfg = REVIEW[tab];
-  try {
-    if (role === 'investigate-chunk') { investigateChunk(tab); return; }
-    if (role === 'stop') { await stopInvestigation(); return; }
-    if (role === 'apply-all' && cfg.kind === 'picture') {
-      const rows = (reviewData[tab] || []).filter(r => r.suggestion);
-      const n = rows.length;
-      if (!n || !(await confirmDialog(`Use the chosen picture for all ${n} plugin${n === 1 ? '' : 's'} with pictures waiting?\n\nEach one uses the picture marked ✓ on its row. No AI cost.`))) return;
-      const res = await reviewPost('/api/review/picture/apply', { ids: rows.map(r => r.id), choices: pictureChoices(rows) });
-      toast(`Applied ${res.applied}.${res.skipped && res.skipped.length ? ` ${res.skipped.length} skipped: ${res.skipped[0].reason}` : ''}`, !!(res.skipped && res.skipped.length));
-      loadPictureIndex();
-    } else if (role === 'apply-all') {
-      const n = (reviewData[tab] || []).filter(r => r.suggestion).length;
-      if (!n || !(await confirmDialog(`Apply all ${n} waiting suggestion${n === 1 ? '' : 's'}?\n\nThis changes ${n} plugin${n === 1 ? '' : 's'}. No AI cost.`))) return;
-      const res = await reviewPost(`/api/review/${cfg.kind}/apply`, { ids: null });
-      toast(`Applied ${res.applied}.`);
-    } else if (role === 'confirm-all') {
-      const n = (reviewData[tab] || []).length;
-      if (!n || !(await confirmDialog(`Confirm all ${n} inferred vendors as they are?\n\nNo AI is used. They stop being inferred and rescans keep them.`))) return;
-      const res = await reviewPost('/api/review/inferred_vendor/confirm', { ids: null });
-      toast(`Confirmed ${res.confirmed}.`);
-    }
-    await loadReview(tab);
-    loadStats();
-  } catch (e) { handleActionError(e); }
-}
-
-Object.keys(REVIEW).forEach(tab => {
-  document.getElementById(`review-${tab}-list`).addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-act]');
-    if (btn) reviewRowAction(tab, btn.dataset.act, btn);
-  });
-  const bar = document.getElementById(`review-${tab}-toolbar`);
-  bar.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-role]');
-    if (btn) reviewToolbarAction(tab, btn.dataset.role);
-  });
-  bar.addEventListener('input', (e) => {
-    if (e.target.dataset.role !== 'filter') return;
-    reviewFilter[tab] = e.target.value;
-    renderReviewList(tab);
-  });
-  bar.addEventListener('change', (e) => {
-    if (e.target.dataset.role === 'chunk') setChunkPref(tab, parseInt(e.target.value, 10));
-    if (e.target.dataset.role === 'pic-show') {
-      picShow = PIC_SHOW[e.target.value] ? e.target.value : 'all';
-      try { localStorage.setItem('pa-pic-show', picShow); } catch { /* storage unavailable */ }
-      renderReviewList(tab);
-      renderCaptureBlock();
-    }
-  });
-});
 
 // ---------- Missing picture (Actions › Metadata) ----------
 // Plugins without a picture, and two ways to give them one. Both end as the plugin's picture
@@ -4845,18 +5208,12 @@ Object.keys(REVIEW).forEach(tab => {
 //  - Find online: the AI proposes up to three picture addresses; the backend downloads and
 //    checks each one and keeps the good ones as candidates (app/pictures.py). The owner picks
 //    one (✓) and presses Apply. Nothing becomes a plugin's picture before that.
-const PIC_SHOW = {
-  all:       { label: 'All', test: () => true },
-  waiting:   { label: 'Pictures found', test: (r) => !!r.suggestion },
-  cant_open: { label: "Can't open here", test: (r) => !!r.host_issue },
-  failed:    { label: 'Capture failed', test: (r) => { const c = captureFor(r); return !!c && !c.ok; } },
-  can_open:  { label: 'Can be captured', test: (r) => !r.host_issue },
-};
-let picShow = storedPick('pa-pic-show', Object.keys(PIC_SHOW), 'all');
 const picChoice = new Map();   // plugin id -> the candidate (suggestion id) its Apply uses
 
-const sugUrl = (sid, variant = '') =>
-  `${API_BASE}/api/pictures/suggestions/${sid}/image${variant ? `?variant=${variant}` : ''}`;
+const sugUrl = (sid, variant = '') => {
+  const query = variant ? `?variant=${variant}` : '';
+  return `${API_BASE}/api/pictures/suggestions/${sid}/image${query}`;
+};
 
 function chosenCandidate(r) {
   const list = r.suggestion || [];
@@ -4878,15 +5235,6 @@ function pictureTier(c) {
   if (c.tier === 'verified') return { cls: 'is-likely', text: 'Likely', title: c.note || 'The AI could tell it shows this plugin' };
   const why = (c.note || '').trim();
   return { cls: 'is-possible', text: why ? `Possible: ${why}` : 'Possible', title: why || 'Likely shows it, not confirmed' };
-}
-
-// A row tried before that a group run should try again: the plugin got a store or KVR page the
-// last search didn't read (the backend also retries one searched without an AI when an AI is used).
-function pictureWorthRetry(r) {
-  const s = r.search;
-  if (!s || s.found) return false;
-  const read = s.pages || [];
-  return [r.store_url, r.kvr_url].some(u => u && !read.includes(u));
 }
 
 function pictureCandidatesHtml(r) {
@@ -4922,116 +5270,6 @@ function pictureCandidatesHtml(r) {
   </div>`;
 }
 
-function pictureRowHtml(r) {
-  const issue = r.host_issue;
-  const cap = captureFor(r);
-  const flags = [];
-  if (issue) flags.push(`<span class="tag pic-flag is-warn">Can't open here: ${escHtml(issue.reason)}</span>`);
-  if (cap && !cap.ok) flags.push(`<span class="tag pic-flag is-bad">Capture failed${cap.reason ? `: ${escHtml(cap.reason)}` : ''}</span>`);
-  let searched = '';
-  if (!r.suggestion && r.search) {
-    const rej = r.search.rejected || [];
-    const how = r.search.ai_used ? '' : (r.search.pages && r.search.pages.length ? ' (store / KVR pages only, no AI)' : '');
-    const retry = pictureWorthRetry(r) ? ' It has a new store or KVR page since, so a group search will try it again.' : '';
-    searched = `<div class="path">Searched ${escHtml(shortDate(r.search.at))}${how}: no usable picture.${r.search.notes ? ' ' + escHtml(r.search.notes) : ''}${retry}</div>` +
-      (rej.length ? `<details class="pic-rejected"><summary>${rej.length} proposed, not kept</summary><ul>${rej.map(x =>
-        `<li><a class="vendor-link" href="${escHtml(x.url)}" target="_blank" rel="noopener noreferrer" title="${escHtml(x.url)}">${escHtml(linkHost(x.url))}</a>: ${escHtml(x.reason)}</li>`).join('')}</ul></details>` : '');
-  } else if (!r.suggestion && r.investigated_at) {
-    searched = `<div class="path">Searched ${escHtml(shortDate(r.investigated_at))}: nothing found.</div>`;
-  }
-  const running = !!(capture.status && capture.status.running);
-  const buttons = [];
-  if (r.suggestion) {
-    buttons.push(`<button class="primary" data-act="choose" data-id="${r.id}" title="Compare the pictures found, large, and pick one">Choose picture…</button>`);
-    buttons.push(`<button data-act="apply" data-id="${r.id}" title="Use the picture marked ✓">Apply</button>`);
-    buttons.push(`<button data-act="discard" data-id="${r.id}">Discard</button>`);
-  }
-  if (!issue) {
-    buttons.push(`<button data-act="capture" data-id="${r.id}" ${capture.available === false || running ? 'disabled' : ''} ` +
-      `title="Opens it in the background and saves a picture of its window">Capture</button>`);
-  }
-  const again = !!(r.suggestion || r.investigated_at);
-  buttons.push(`<button data-act="investigate" data-id="${r.id}" title="${again
-    ? 'Reads its store and KVR pages again and asks the AI to look on the web'
-    : 'Reads its store and KVR pages; the AI looks on the web if they have no picture'}">${again ? 'Find online again' : 'Find online'}</button>`);
-  buttons.push(`<button data-act="details" data-id="${r.id}">Details</button>`);
-  buttons.push(rowMenuBtn(r.id));
-  return `
-    <div class="candidate-card pic-row" data-row-target="image" data-row-id="${r.id}" data-plugin-id="${r.id}">
-      <div class="info">
-        <span class="review-row-mark"></span><span class="pic-cap-mark"></span>${storeIcon(r)}<strong>${escHtml(r.name)}</strong> <span class="badge">${escHtml(r.format)}</span>${flCloudBadge(r)} — ${r.vendor ? escHtml(r.vendor) : 'unknown vendor'}
-        ${flags.length ? `<div class="pic-flags">${flags.join('')}</div>` : ''}
-        ${searched}
-        ${pictureCandidatesHtml(r)}
-        <div class="review-row-error" hidden></div>
-      </div>
-      <div class="actions-inline">${buttons.join('')}</div>
-    </div>`;
-}
-
-function renderPictureToolbar() {
-  const rows = reviewData.picture || [];
-  const waiting = rows.filter(r => r.suggestion).length;
-  document.getElementById('review-picture-toolbar').innerHTML = `
-    <input type="text" class="grow" data-role="filter" placeholder="Search this list…" value="${escHtml(reviewFilter.picture || '')}" aria-label="Search this list">
-    <select data-role="pic-show" aria-label="Which plugins to list">${Object.entries(PIC_SHOW).map(([k, v]) =>
-      `<option value="${k}" ${k === picShow ? 'selected' : ''}>${v.label} (${rows.filter(v.test).length})</option>`).join('')}</select>
-    <select data-role="chunk" aria-label="How many to look up at a time">${chunkOptions(chunkPref('picture'))}</select>
-    <button class="primary" data-role="investigate-chunk" title="Reads the store and KVR pages of the next plugins listed that weren't looked up yet; the AI looks on the web for the ones without a picture there">Find pictures online</button>
-    <button data-role="apply-all" ${waiting ? '' : 'disabled'} title="Each plugin gets the picture marked ✓ on its row">Apply chosen pictures (${waiting})</button>
-    ${progressBlock('image')}`;
-}
-
-// Row buttons only this list has. Returns true when it handled the click.
-async function pictureRowAction(act, btn, id) {
-  const row = (reviewData.picture || []).find(r => r.id === id);
-  if (act === 'pick') {
-    picChoice.set(id, parseInt(btn.dataset.sid, 10));
-    btn.closest('.pic-cands').querySelectorAll('.pic-cand').forEach(fig => {
-      const on = fig.contains(btn);
-      fig.classList.toggle('is-chosen', on);
-      fig.querySelector('.pic-cand-pick').setAttribute('aria-pressed', String(on));
-    });
-    return true;
-  }
-  if (act === 'choose') {
-    const c = row && chosenCandidate(row);
-    openPicturePicker(id, { selected: c ? c.id : null });
-    return true;
-  }
-  if (act === 'zoom') {
-    const sid = parseInt(btn.dataset.sid, 10);
-    const c = row && (row.suggestion || []).find(x => x.id === sid);
-    const src = c ? (c.page_url || c.image_url) : '';
-    showPictureLightbox(sugUrl(sid), c ? `${escHtml(row.name)} · ${c.width}×${c.height} · from ` +
-      `<a class="vendor-link" href="${escHtml(src)}" target="_blank" rel="noopener noreferrer">${escHtml(linkHost(src))}</a>` : '');
-    return true;
-  }
-  if (act === 'capture') { await startCapture([id]); return true; }
-  if (act === 'investigate') {
-    // A row's search always runs. Again = the AI is asked even if the pages give pictures.
-    const again = !!(row && (row.suggestion || row.investigated_at));
-    await startReviewBatch('image', [id], 'plugin', null, again ? { ask_ai: true } : {});
-    return true;
-  }
-  if (act === 'apply' && row) {
-    const c = chosenCandidate(row);
-    if (!c) return true;
-    try {
-      const res = await reviewPost('/api/review/picture/apply', { ids: [id], choices: { [id]: c.id } });
-      if (res.skipped && res.skipped.length) { toast(res.skipped[0].reason, true); return true; }
-      toast(`Picture set for ${row.name}.`);
-      picChoice.delete(id);
-      await fxLeave(btn.closest('.candidate-card'));
-      await loadReview('picture');
-      loadStats();
-      loadPictureIndex();
-    } catch (e) { handleActionError(e); }
-    return true;
-  }
-  return false;
-}
-
 // ---------- the picture picker (Missing picture rows and the plugin sheet) ----------
 // Every candidate found for one plugin, large and whole on its blurred backdrop, with its label
 // ("Likely" / "Possible: <reason>"), the site it came from and its size. Select one (click or the
@@ -5056,17 +5294,22 @@ async function openPicturePicker(pluginId, opts = {}) {
           <button type="button" class="close-x" data-pp="close" aria-label="Close">✕</button>
         </div>
         <p class="hint">${cands.length === 1 ? 'One picture was found.' : `${cands.length} pictures were found.`} Select one and press Apply (Enter). Arrow keys move between them, Esc closes.
-          ${data.has_picture ? ' This plugin got a picture since (a capture?), and Apply never replaces one: discard these, or delete that picture first.' : ''}</p>
+          ${data.has_picture ? ' Applying replaces an automatic picture with a backup for Undo. Replacing a picture you chose asks first.' : ''}</p>
         <div class="pic-picker-grid" role="listbox" aria-label="Pictures found">${cands.map((c, i) => {
           const tier = pictureTier(c);
           const src = c.page_url || c.image_url;
+          let originLabel = '';
+          if (c.note === 'Cropped') originLabel = ' · cropped';
+          else if (c.origin === 'page') originLabel = ' · read by VEXT';
+          else if (c.origin === 'ai') originLabel = ' · found by the AI';
+          else if (c.origin === 'link') originLabel = c.note === 'From the image search' ? ' · image search' : ' · your link';
           return `<div class="pic-pick-item" role="option" tabindex="-1" data-i="${i}" aria-selected="false">
             <span class="plugin-pic" style="--pic-backdrop: url('${escHtml(sugUrl(c.id, 'backdrop'))}')"><img src="${escHtml(sugUrl(c.id))}" alt="Picture ${i + 1} found for ${escHtml(data.name)}" decoding="async"></span>
             <span class="pic-cand-check">${PIC_CHECK}</span>
             <div class="pic-pick-meta">
               <span class="pic-tier ${tier.cls}" title="${escHtml(tier.title)}">${escHtml(tier.text)}</span>
               <span class="pic-pick-line"><a class="vendor-link" href="${escHtml(src)}" target="_blank" rel="noopener noreferrer" title="${escHtml(src)}">${escHtml(linkHost(src))}</a>
-                <span class="muted">${c.width}×${c.height}${c.note === 'Cropped' ? ' · cropped' : c.origin === 'page' ? ' · read by VEXT' : (c.origin === 'ai' ? ' · found by the AI' : (c.origin === 'link' ? (c.note === 'From the image search' ? ' · image search' : ' · your link') : ''))}</span></span>
+                <span class="muted">${c.width}×${c.height}${originLabel}</span></span>
             </div>
           </div>`;
         }).join('')}</div>
@@ -5091,14 +5334,16 @@ async function openPicturePicker(pluginId, opts = {}) {
     picChoice.delete(pluginId);
     loadStats();
     loadPictureIndex();
-    if (reviewData.picture) await loadReview('picture');
+    if (globalThis.VEXT.metadata) await globalThis.VEXT.metadata.load({ section: 'pictures' });
     if (opts.onDone) opts.onDone();
   };
   const apply = async () => {
     const c = cands[index];
     try {
-      const res = await reviewPost('/api/review/picture/apply', { ids: [pluginId], choices: { [pluginId]: c.id } });
-      if (res.skipped && res.skipped.length) { toast(res.skipped[0].reason, true); return; }
+      const own = data.picture?.owner_set;
+      if (own && !(await confirmDialog('Replace the picture you chose? The current one is kept as a backup for Undo.'))) return;
+      const res = await reviewPost('/api/metadata/pictures/apply', { scope: { kind: 'ids', ids: [pluginId] }, overwrite_manual: !!own, choices: { [pluginId]: c.id } });
+      if (res.skipped?.length) { toast(res.skipped[0].reason, true); return; }
       finish();
       toast(`Picture set for ${data.name}.`);
       await afterChange();
@@ -5119,9 +5364,10 @@ async function openPicturePicker(pluginId, opts = {}) {
     } catch (e) { handleActionError(e); }
   };
   const discard = async () => {
-    if (!(await confirmDialog(`Discard the ${cands.length === 1 ? 'picture' : `${cands.length} pictures`} found for ${data.name}?`))) return;
+    const pictureCount = cands.length === 1 ? 'picture' : `${cands.length} pictures`;
+    if (!(await confirmDialog(`Discard the ${pictureCount} found for ${data.name}?`))) return;
     try {
-      await reviewPost('/api/review/picture/discard', { ids: [pluginId] });
+      await reviewPost('/api/metadata/pictures/discard', { scope: { kind: 'ids', ids: [pluginId] } });
       finish();
       toast('Discarded.');
       await afterChange();
@@ -5148,169 +5394,16 @@ async function openPicturePicker(pluginId, opts = {}) {
     }
     if (e.target.closest('a')) return;
     const item = e.target.closest('.pic-pick-item');
-    if (item) select(parseInt(item.dataset.i, 10));
+    if (item) select(Number.parseInt(item.dataset.i, 10));
   });
   root.querySelector('#pic-picker').addEventListener('dblclick', (e) => {
     const item = e.target.closest('.pic-pick-item');
-    if (item && !e.target.closest('a')) { select(parseInt(item.dataset.i, 10)); apply(); }
+    if (item && !e.target.closest('a')) { select(Number.parseInt(item.dataset.i, 10)); apply(); }
   });
   select(index);
 }
 
-// ---------- automatic capture: the plugin host's job ----------
-// POST /api/pictures/capture {ids?, only_missing: true} starts it (or answers with the job already
-// running); GET polls it: {running, total, done, ok, failed, current, started_at, finished_at,
-// cancelled, results: [{id, name, ok, reason}]}; DELETE cancels it. A 404 means this build has no
-// capture job: the panel then says so instead of offering it.
-const capture = { available: null, status: null, timer: null, wasRunning: false, results: new Map() };
-const picPaneOpen = () => activeSection === 'actions' && actionsGroup === 'metadata' && metadataChip === 'picture';
-
-// A plugin's capture result: from the plugin itself when the backend reports it, else from the last job.
-function captureFor(r) {
-  return r.picture_capture || capture.results.get(r.id) || null;
-}
-
-function applyCaptureStatus(s) {
-  if (!s || typeof s !== 'object' || !('running' in s)) return;
-  capture.status = s;
-  capture.results = new Map((s.results || []).map(x => [x.id, x]));
-  // Rows show how their capture went as it happens, without redrawing the whole list.
-  document.querySelectorAll('#review-picture-list .pic-row').forEach(row => {
-    const res = capture.results.get(parseInt(row.dataset.rowId, 10));
-    const mark = row.querySelector('.pic-cap-mark');
-    if (mark) mark.innerHTML = !res ? '' : res.ok
-      ? '<span class="tag pic-flag is-ok">Captured</span>' : '<span class="tag pic-flag is-bad">Capture failed</span>';
-    const btn = row.querySelector('button[data-act="capture"]');
-    if (btn) btn.disabled = !!s.running || capture.available === false;
-  });
-}
-
-async function loadCaptureStatus() {
-  clearTimeout(capture.timer);
-  try {
-    applyCaptureStatus(await api('/api/pictures/capture'));
-    capture.available = true;
-  } catch (e) {
-    if (e.status === 404 || e.status === 405) capture.available = false;
-  }
-  const s = capture.status;
-  if (s && s.running) {
-    capture.wasRunning = true;
-    if (picPaneOpen()) capture.timer = setTimeout(loadCaptureStatus, 1500);
-  } else if (capture.wasRunning) {
-    capture.wasRunning = false;
-    if (s) toast(`${s.cancelled ? 'Capture cancelled' : 'Capture finished'}: ${s.ok || 0} picture${s.ok === 1 ? '' : 's'} saved${s.failed ? `, ${s.failed} failed` : ''}.`);
-    loadPictureIndex();
-    loadStats();
-    if (picPaneOpen()) { loadReview('picture'); return; }
-  }
-  renderCaptureBlock();
-}
-
-async function startCapture(ids) {
-  try {
-    const body = ids ? { ids, only_missing: true, include_native: true }
-      : { only_missing: true, include_native: true };
-    const s = await api('/api/pictures/capture', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    });
-    capture.available = true;
-    applyCaptureStatus(s);
-    if (s && s.running) {
-      toast(`Capturing ${s.total} plugin${s.total === 1 ? '' : 's'}, one at a time. Their windows may flash on screen.`);
-    } else {
-      toast('Nothing to capture: every plugin listed already has a picture or can\'t open here.');
-    }
-  } catch (e) {
-    if (e.status === 404 || e.status === 405) {
-      capture.available = false;
-      renderCaptureBlock();
-      toast('Automatic capture isn\'t available in this version of VEXT yet.', true);
-      return;
-    }
-    handleActionError(e);
-  }
-  loadCaptureStatus();
-}
-
-// The job's end (loadCaptureStatus) says how it went: "Capture cancelled: N pictures saved…".
-async function cancelCapture() {
-  try {
-    applyCaptureStatus(await api('/api/pictures/capture', { method: 'DELETE' }));
-  } catch (e) { handleActionError(e); }
-  loadCaptureStatus();
-}
-
-function renderCaptureBlock() {
-  const el = document.getElementById('pic-capture');
-  if (!el) return;
-  const rows = reviewData.picture || [];
-  const capturable = rows.filter(r => !r.host_issue);
-  const listed = reviewVisibleRows('picture').filter(r => !r.host_issue);
-  const s = capture.status;
-  const running = !!(s && s.running);
-  const off = capture.available === false;
-  const allBtn = `<button class="primary" data-cap="all" ${off || running || !capturable.length ? 'disabled' : ''}>Capture all that can open (${capturable.length})</button>`;
-  const listedBtn = listed.length && listed.length !== capturable.length
-    ? `<button data-cap="listed" ${off || running ? 'disabled' : ''}>Capture the ${listed.length} listed</button>` : '';
-  let progress = '';
-  if (s && s.total && (s.running || s.finished_at)) {
-    const done = s.done || 0;
-    const line = s.running
-      ? `${done} of ${s.total} · ${s.ok || 0} captured · ${s.failed || 0} failed${s.current ? ` · now: ${escHtml(s.current)}` : ''}`
-      : `${s.cancelled ? 'Cancelled' : 'Finished'}${s.finished_at ? ' ' + escHtml(new Date(s.finished_at).toLocaleString()) : ''}: ` +
-        `${s.ok || 0} captured, ${s.failed || 0} failed${s.cancelled && s.total > done ? `, ${s.total - done} not tried` : ''}.`;
-    progress = `<div class="pic-cap-progress">
-      <div class="review-progress-row"><div class="batch-progress" aria-hidden="true"><span style="width:${Math.round(done / s.total * 100)}%"></span></div>
-        ${running ? '<button class="danger" data-cap="cancel" title="Stops after the plugin being captured now">Cancel</button>' : ''}</div>
-      <p class="hint" aria-live="polite">${line}</p></div>`;
-  }
-  const failed = s ? (s.results || []).filter(x => !x.ok) : [];
-  const failures = failed.length ? `<details class="pic-cap-failed" ${running ? '' : 'open'}>
-      <summary>${failed.length} couldn't be captured. An AI can look for their pictures online instead.</summary>
-      <ul>${failed.map(x => `<li><span class="pic-cap-name">${escHtml(x.name)}</span><span class="muted">${escHtml(x.reason || 'no reason given')}</span>
-        <button data-cap="find" data-id="${x.id}">Find online</button></li>`).join('')}</ul>
-      ${failed.length > 1 ? `<button data-cap="find-all">Find all ${failed.length} online</button>` : ''}
-    </details>` : '';
-  el.innerHTML = `
-    <div class="pic-cap-head">
-      <div class="pic-cap-text">
-        <h3>Capture automatically</h3>
-        <p class="hint">${off
-          ? 'Automatic capture isn\'t available in this version of VEXT yet. A plugin can still be captured by hand: open it in the Playground, then use Capture › Set as plugin picture in its window.'
-          : 'VEXT opens each plugin to take its picture and closes it. A VST3 plugin that ships a snapshot gets that without opening. Audio and MIDI stay off for FL native plugins. Windows may flash on screen while it works. A plugin that can\'t be captured is listed with the reason, so an AI can look for its picture online instead.'}</p>
-      </div>
-      <div class="pic-cap-actions">${allBtn}${listedBtn}</div>
-    </div>
-    ${progress}${failures}`;
-}
-
-document.getElementById('pic-capture').addEventListener('click', async (e) => {
-  const b = e.target.closest('button[data-cap]');
-  if (!b) return;
-  const what = b.dataset.cap;
-  if (what === 'all') {
-    const n = (reviewData.picture || []).filter(r => !r.host_issue).length;
-    if (!(await confirmDialog(`Capture ${n} plugin${n === 1 ? '' : 's'} automatically?\n\nVEXT opens each plugin to take its picture. Audio and MIDI stay off for FL native plugins. Windows may flash on screen.`))) return;
-    startCapture(null);
-  } else if (what === 'listed') {
-    const ids = reviewVisibleRows('picture').filter(r => !r.host_issue).map(r => r.id);
-    if (!(await confirmDialog(`Capture the ${ids.length} listed plugin${ids.length === 1 ? '' : 's'} automatically?\n\nVEXT opens each plugin to take its picture. Audio and MIDI stay off for FL native plugins. Windows may flash on screen.`))) return;
-    startCapture(ids);
-  } else if (what === 'cancel') {
-    cancelCapture();
-  } else if (what === 'find') {
-    startReviewBatch('image', [parseInt(b.dataset.id, 10)], 'plugin');
-  } else if (what === 'find-all') {
-    const ids = ((capture.status && capture.status.results) || []).filter(x => !x.ok).map(x => x.id);
-    if (!(await confirmDialog(`Look for pictures of ${ids.length} plugins online?\n\nThat is ${ids.length} AI calls. What they find waits here until you apply it.`))) return;
-    startReviewBatch('image', ids, 'plugins');
-  }
-});
-
 // ---------- vendor websites and status (inside Missing vendor) ----------
-let vendorSites = { pending: [], missing: [] };
-
 function vendorSiteFormHtml(v, kind) {
   const name = escHtml(v.vendor);
   const status = v.status || '';
@@ -5333,12 +5426,12 @@ const VENDOR_LINKS = [['url', 'Website', 'no_url'], ['kvr_url', 'KVR', 'no_kvr']
 function vendorChips(v, pending = false) {
   const cur = pending ? (v.current || {}) : v;
   return VENDOR_LINKS.map(([f, label, flag]) => {
-    const url = (pending ? v[f] : v[f]) || (pending ? cur[f] : null);
+    const url = v[f] || (pending ? cur[f] : null);
     if (url) return `<a class="tag link-chip vendor-link" href="${escHtml(url)}" target="_blank" rel="noopener noreferrer" title="${escHtml(url)}">${label}</a>`;
     if (cur[flag]) return `<span class="tag link-none" title="Looked: this site has no page. Settled, not missing.">No ${label}</span>`;
     if (pending) return `<span class="tag link-none" title="The AI looked and found none. Apply marks it as none.">No ${label} (on apply)</span>`;
     return `<span class="tag link-missing" title="Not investigated yet.">${label} ?</span>`;
-  }).join('') + ` <span class="tag">${escHtml(v.status || (pending ? (v.current || {}).status : '') || 'status unknown')}</span>`;
+  }).join('') + ` <span class="tag">${escHtml(v.status || (pending ? v.current?.status : '') || 'status unknown')}</span>`;
 }
 
 function vendorSiteRowHtml(v, kind) {
@@ -5374,166 +5467,8 @@ function vendorSiteRowHtml(v, kind) {
       <button data-site-act="investigate" data-vendor="${name}">${v.investigated_at ? 'Investigate again' : 'Investigate'}</button></div></div>`;
 }
 
-async function loadVendorSites() {
-  try { vendorSites = await api('/api/review/vendor_sites'); } catch (e) { handleActionError(e); return; }
-  const bar = document.getElementById('review-vendor-sites-toolbar');
-  const list = document.getElementById('review-vendor-sites-list');
-  const w = vendorSites.pending.length;
-  bar.innerHTML = `
-    <span class="badge muted">${vendorSites.missing.filter(v => !v.investigated_at).length} to investigate · ${vendorSites.missing.length} incomplete · ${w} waiting</span>
-    <select data-role="chunk" aria-label="How many vendors to investigate at a time">${chunkOptions(chunkPref('vendor-sites'))}</select>
-    <button class="primary" data-role="investigate-chunk">Investigate with AI</button>
-    <button class="primary" data-role="apply-all" ${w ? '' : 'disabled'}>Apply all (${w})</button>
-    ${progressBlock('vendors')}`;
-  const rows = [...vendorSites.pending.map(v => vendorSiteRowHtml(v, 'pending')), ...vendorSites.missing.map(v => vendorSiteRowHtml(v, 'missing'))];
-  list.innerHTML = rows.length ? rows.join('') : '<div class="empty-state">Every vendor has a website, a status and both database pages.</div>';
-  refreshBatch();
-}
-
-document.getElementById('review-vendor-sites-toolbar').addEventListener('change', (e) => {
-  if (e.target.dataset.role === 'chunk') setChunkPref('vendor-sites', parseInt(e.target.value, 10));
-});
-document.getElementById('review-vendor-sites-toolbar').addEventListener('click', async (e) => {
-  const btn = e.target.closest('button[data-role]');
-  if (!btn) return;
-  try {
-    if (btn.dataset.role === 'stop') { await stopInvestigation(); return; }
-    if (btn.dataset.role === 'investigate-chunk') {
-      const todo = vendorSites.missing.filter(v => !v.investigated_at);
-      if (!todo.length) { toast('Nothing new to investigate here. Use a row\'s Investigate again to retry one.'); return; }
-      const chunk = chunkPref('vendor-sites');
-      const names = (chunk ? todo.slice(0, chunk) : todo).map(v => v.vendor);
-      if (!(await confirmDialog(`Investigate ${names.length} vendor${names.length === 1 ? '' : 's'} with AI?\n\nThat is ${names.length} AI call${names.length === 1 ? '' : 's'}. Results wait here for your review.`))) return;
-      startReviewBatch('vendors', names, `vendor${names.length === 1 ? '' : 's'}`);
-    } else if (btn.dataset.role === 'apply-all') {
-      const n = vendorSites.pending.length;
-      if (!n || !(await confirmDialog(`Apply all ${n} vendor website${n === 1 ? '' : 's'}?\n\nEach updates every plugin of that vendor. No AI cost.`))) return;
-      const res = await reviewPost('/api/investigations/apply-all', { target: 'vendors' });
-      toast(`Applied ${res.applied}.`);
-      loadVendorSites(); loadStats();
-    }
-  } catch (err) { handleActionError(err); }
-});
-document.getElementById('review-vendor-sites-list').addEventListener('click', async (e) => {
-  const btn = e.target.closest('button[data-site-act]');
-  if (!btn) return;
-  const vendor = btn.dataset.vendor;
-  try {
-    if (btn.dataset.siteAct === 'investigate') { await startReviewBatch('vendors', [vendor], 'vendor'); return; }
-    if (btn.dataset.siteAct === 'manual') { toggleManualForm(btn.closest('.candidate-card')); return; }
-    if (btn.dataset.siteAct === 'save-manual') {
-      const form = btn.closest('.manual-edit');
-      const val = (f) => form.querySelector(`[data-field="${f}"]`).value.trim();
-      const flag = (f) => form.querySelector(`[data-flag="${f}"]`).checked;
-      const url = val('url'), kvr = val('kvr_url'), eqb = val('equipboard_url');
-      const status = form.querySelector('[data-field="status"]').value;
-      const marks = { no_url: flag('no_url') && !url, no_kvr: flag('no_kvr') && !kvr, no_equipboard: flag('no_equipboard') && !eqb };
-      if (!url && !kvr && !eqb && !status && !Object.values(marks).some(Boolean)) { toast('Enter a link or a status, or tick "No page", first.', true); return; }
-      for (const link of [url, kvr, eqb]) {
-        if (link && !/^https?:\/\//i.test(link)) { toast('Links must start with http:// or https://', true); return; }
-      }
-      const known = [...vendorSites.missing, ...vendorSites.pending].find(v => v.vendor === vendor) || {};
-      await reviewPost('/api/reference/vendors', {
-        name: vendor, url: url || null, status: status || null, status_note: known.status_note || null,
-        kvr_url: kvr, equipboard_url: eqb,   // "" clears, so emptying a field removes the link
-        ...marks,
-      });
-      // Typed by hand, so any researched answer still waiting for this vendor is now moot.
-      await api(`/api/vendor-suggestions/${encodeURIComponent(vendor)}`, { method: 'DELETE' });
-      toast('Vendor saved.');
-      loadVendorSites(); loadStats();
-      return;
-    }
-    if (btn.dataset.siteAct === 'apply') {
-      await api(`/api/vendor-suggestions/${encodeURIComponent(vendor)}/apply`, { method: 'POST' });
-      toast('Vendor updated.');
-    } else {
-      await api(`/api/vendor-suggestions/${encodeURIComponent(vendor)}`, { method: 'DELETE' });
-    }
-    loadVendorSites(); loadStats();
-  } catch (err) { handleActionError(err); }
-});
-
-// ---------- AI batch progress, shown on whichever list started it ----------
-function batchSummaryLine(s) {
-  const c = s.counts || {};
-  const finished = (c.done || 0) + (c.failed || 0) + (c.skipped || 0);
-  return `${finished} of ${s.total} finished · ${c.running || 0} researching · ${c.queued || 0} queued · ${c.failed || 0} failed`;
-}
-
-// Did this finished item actually find anything? (If it did and the row shows no suggestion any more, the
-// owner already applied or discarded it, so there is nothing to explain.)
-function batchFoundSomething(target, sm) {
-  if (!sm) return false;
-  if (target === 'links') return true;   // a links run always leaves a suggestion: found links and/or "none" marks
-  if (target === 'categories') return !!(sm.categories && sm.categories.length);
-  if (target === 'types') return !!sm.plugin_type;
-  if (target === 'vendor' || target === 'confirm_vendor') return !!sm.vendor;
-  if (target === 'image') return !!sm.found;
-  return true;
-}
-
-function paintBatch(s) {
-  document.querySelectorAll('.review-progress').forEach(box => {
-    const mine = s.total > 0 && s.target === box.dataset.progressTarget && (s.running || s.finished_at);
-    box.hidden = !mine;
-    if (!mine) return;
-    const c = s.counts || {};
-    const finished = (c.done || 0) + (c.failed || 0) + (c.skipped || 0);
-    box.querySelector('.batch-progress span').style.width = (s.total ? Math.round(finished / s.total * 100) : 0) + '%';
-    box.querySelector('.hint').textContent = batchSummaryLine(s);
-  });
-  document.querySelectorAll('.review-progress button[data-role="stop"]').forEach(b => { b.hidden = !s.running; b.disabled = !!s.stop_requested; b.textContent = s.stop_requested ? 'Stopping…' : 'Stop investigation'; });
-  document.querySelectorAll('.review-toolbar button[data-role="investigate-chunk"], .section-actions button[data-role="investigate-chunk"]')
-    .forEach(b => { b.disabled = !!s.running; });
-  const byId = new Map((s.items || []).map(it => [String(it.id), it]));
-  document.querySelectorAll(`[data-row-target="${s.target}"]`).forEach(row => {
-    const it = byId.get(row.dataset.rowId);
-    const mark = row.querySelector('.review-row-mark');
-    const err = row.querySelector('.review-row-error');
-    let html = '';
-    if (it) {
-      if (it.state === 'running') html = '<span class="spinner" role="img" aria-label="Researching"></span>';
-      else if (it.state === 'queued') html = '<span class="state-dot queued" aria-label="Queued"></span>';
-      else if (it.state === 'done') html = '<span class="state-mark ok" aria-hidden="true">✓</span>';
-      else if (it.state === 'failed') html = '<span class="state-mark danger" aria-hidden="true">!</span>';
-    }
-    mark.innerHTML = html;
-    // A finished run that left no suggestion on the row found nothing it could stand behind.
-    // Say so, otherwise a green check with no Apply button looks like a bug.
-    const noResult = !!it && it.state === 'done' && !row.querySelector('.review-suggestion') && !batchFoundSomething(s.target, it.summary);
-    err.hidden = !(it && it.state === 'failed') && !noResult;
-    if (it && it.state === 'failed') err.textContent = it.error || 'The AI could not research this item.';
-    else if (noResult && s.target === 'image') {
-      const sm = it.summary || {};
-      err.textContent = `No usable picture found${sm.rejected ? ` (${sm.rejected} proposed, none could be used)` : ''}.${sm.notes ? ' ' + sm.notes : ''}`;
-    } else if (noResult) {
-      const notes = it.summary && it.summary.notes ? ' ' + it.summary.notes : '';
-      err.textContent = 'The AI finished but found nothing reliable to apply.' + notes + ' Try Investigate again, another AI, or Enter manually.';
-    } else err.textContent = '';
-  });
-}
-
-async function refreshBatch() {
-  clearTimeout(batchPollTimer);
-  let s;
-  try { s = await api('/api/ai/batch'); } catch { return; }
-  paintBatch(s);
-  if (s.running) {
-    batchWasRunning = true;
-    batchPollTimer = setTimeout(refreshBatch, 1200);
-  } else if (batchWasRunning) {
-    batchWasRunning = false;
-    const failed = (s.counts || {}).failed || 0;
-    toast(`${s.agent ? 'The AI' : 'VEXT'} finished: ${(s.counts || {}).done || 0} done${failed ? `, ${failed} failed` : ''}. Review the suggestions.`);
-    // Reload the Metadata list on screen, if one is (the run may have started elsewhere).
-    if (activeSection === 'actions' && actionsGroup === 'metadata' && REVIEW[metadataChip]) loadReview(metadataChip);
-    loadStats();
-  }
-}
-
 document.getElementById('ai-concurrency').addEventListener('change', async (e) => {
-  const value = Math.min(8, Math.max(1, parseInt(e.target.value, 10) || 5));
+  const value = Math.min(8, Math.max(1, Number.parseInt(e.target.value, 10) || 5));
   e.target.value = value;
   try {
     await api('/api/settings/ai_concurrency', {
@@ -5562,7 +5497,7 @@ function renderEfOthers() {
     <label>Other vendors involved (up to ${efMax})</label>
     <p class="hint">Main vendor: <strong>${efMain || 'none yet'}</strong>. It sets the vendor folder. Add the other companies involved in this plugin's history.</p>
     <div class="vendor-chips">${efOthers.map((v, i) => `
-      <span class="tag vendor-chip">${v}<button type="button" class="chip-x" data-i="${i}" aria-label="Remove ${v.replace(/"/g, '&quot;')}">×</button></span>`).join('')}</div>
+      <span class="tag vendor-chip">${v}<button type="button" class="chip-x" data-i="${i}" aria-label="Remove ${v.replaceAll('"', '&quot;')}">×</button></span>`).join('')}</div>
     <div class="fast-add-row">
       <input type="text" id="ef-other-add" placeholder="Another vendor…">
       <button type="button" id="ef-other-add-btn" ${efOthers.length >= efMax ? 'disabled' : ''}>Add</button>
@@ -5597,10 +5532,25 @@ async function saveEfOthers(pid) {
 // so the offset stays right when the hint wraps or the window is resized.
 (function pinBrowseHeader() {
   const block = document.getElementById('browse-sticky');
-  if (!block || !window.ResizeObserver) return;
+  if (!block || !globalThis.ResizeObserver) return;
   const update = () => document.documentElement.style.setProperty('--browse-head-top', block.offsetHeight + 'px');
   new ResizeObserver(update).observe(block);
   update();
 })();
 
+globalThis.VEXT.metadata = globalThis.createVextMetadata(globalThis.VEXT, {
+  chunkOptions, chunkPref, setChunkPref, linkChips, reviewSuggestionHtml, manualFormHtml,
+  pictureCandidatesHtml, vendorSiteRowHtml, pluginPictureUrl, rowMenuBtn, storeIcon, shortDate,
+  openPluginEditor, toggleManualForm, pictureChoices, chosenCandidate, loadStats, loadPictureIndex,
+  reviewConfig: k => REVIEW[k],
+  setPictureChoice: (id, sid) => picChoice.set(id, sid),
+  zoomCandidate: (row, sid) => showPictureLightbox(sugUrl(sid), escHtml(row.name)),
+});
+
 } // end __VEXT_APP_LOADED__ guard
+
+if (globalThis.VEXT?.isTauri() && globalThis.__TAURI__.event) {
+  globalThis.__TAURI__.event.listen('library:select', e => {
+    if (Number.isSafeInteger(e.payload) && e.payload > 0) globalThis.VEXT.showPluginModal(e.payload);
+  });
+}

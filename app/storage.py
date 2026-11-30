@@ -2,16 +2,19 @@
 and clearing it (GET /api/storage, POST /api/storage/clear).
 
 Two kinds. **Cache**: files VEXT or the web view make again when needed (the web
-cache, the Playground's temporary audio, picture suggestions). **Backups**: copies
-VEXT made before changing FL Studio's Plugin database (replaced thumbnails, entries
-taken out of FL's browser, browse-tree copies saved before a wipe). Deleting a
-backup is permanent, so the page says so and asks first.
+cache, the Playground's temporary audio, picture suggestions). **Backups**: old
+folders earlier VEXT versions left in FL Studio's Plugin database (replaced
+thumbnails, entries taken out of FL's browser, browse-tree copies). Current
+versions change those files in place inside a private, crash-recoverable
+transaction and do not create new backup folders there; the old ones stay until
+the owner deletes them here. Deleting a backup is permanent, so the page says so
+and asks first.
 
 Never touched here: the catalog, VEXT's own plugin pictures (images\\), the
-Quarantine (its own tab), the file the Playground has open now and
-its recording, logs, and the web view's sign-ins and site settings (only its
-cache folders go). A file in use (the web view runs, a plugin plays) is left and
-counted as not freed.
+private originals of FL thumbnails (data\\originals\\), the Quarantine (its own
+tab), the file the Playground has open now and its recording, logs, and the web
+view's sign-ins and site settings (only its cache folders go). A file in use (the
+web view runs, a plugin plays) is left and counted as not freed.
 """
 
 import os
@@ -21,6 +24,7 @@ from app.config import PROJECT_ROOT
 
 _PLAYGROUND = PROJECT_ROOT / "cache" / "playground"
 _SUGGESTIONS = PROJECT_ROOT / "cache" / "pictures" / "suggestions"
+_PICTURE_BACKUPS = PROJECT_ROOT / "backups" / "pictures"   # app/pictures.py BACKUPS_DIR
 # The desktop shell's WebView2 profile (the app's pages and the Playground's browser share it).
 _WEBVIEW = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "com.vext.app" / "EBWebView"
 # Only cache folders: cookies, logins, local storage and site settings live elsewhere in the profile.
@@ -36,12 +40,18 @@ ITEMS = [
                "uploads. The file open now and its recording stay."},
     {"key": "picture-suggestions", "kind": "cache", "label": "Picture suggestions",
      "detail": "Pictures found online and not picked yet. Find online gets them again."},
-    {"key": "fl-thumbnail-backups", "kind": "backup", "label": "FL Studio thumbnail backups",
-     "detail": "The thumbnails VEXT replaced (Thumbnails.vext-backup-…). Deleting them can't be undone."},
-    {"key": "fl-removed", "kind": "backup", "label": "Entries removed from FL Studio's browser",
-     "detail": "Removed.vext-… (moving them back restores an entry). Deleting them can't be undone."},
-    {"key": "fl-tree-backups", "kind": "backup", "label": "FL Studio browse-tree backups",
-     "detail": "Copies of Effects / Generators saved before a wipe and rebuild. Deleting them can't be undone."},
+    {"key": "picture-backups", "kind": "backup", "label": "Replaced plugin pictures",
+     "detail": "The pictures VEXT replaced or removed (the last 5 per plugin; Undo picture change uses them). "
+               "Deleting them can't be undone."},
+    {"key": "fl-thumbnail-backups", "kind": "backup", "label": "Old VEXT thumbnail backups (from earlier versions)",
+     "detail": "Thumbnails.vext-backup-… folders earlier VEXT versions left in FL Studio's Plugin database. "
+               "Current versions keep no such backup and change thumbnails in place. Deleting these can't be undone."},
+    {"key": "fl-removed", "kind": "backup", "label": "Old VEXT removed-entry backups (from earlier versions)",
+     "detail": "Removed.vext-… folders earlier VEXT versions left in FL Studio's Plugin database. Current "
+               "versions no longer create them. Deleting these can't be undone."},
+    {"key": "fl-tree-backups", "kind": "backup", "label": "Old VEXT browse-tree backups (from earlier versions)",
+     "detail": "Organization.vext-backup-… and similar copies earlier VEXT versions made before changing "
+               "Effects / Generators. Current versions no longer create them. Deleting these can't be undone."},
 ]
 _KEYS = {i["key"] for i in ITEMS}
 
@@ -85,6 +95,8 @@ def _targets(key: str, fl_root: Path | None) -> list[Path]:
         return [_WEBVIEW / sub for sub in _WEB_CACHE]
     if key == "picture-suggestions":
         return [_SUGGESTIONS]
+    if key == "picture-backups":
+        return [_PICTURE_BACKUPS]
     if key == "playground-temp":
         keep = _playground_keep()
         out = []
@@ -112,6 +124,8 @@ def _location(key: str, fl_root: Path | None) -> str:
         return str(_PLAYGROUND)
     if key == "picture-suggestions":
         return str(_SUGGESTIONS)
+    if key == "picture-backups":
+        return str(_PICTURE_BACKUPS)
     return str(fl_root) if fl_root else ""
 
 

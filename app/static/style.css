@@ -63,6 +63,12 @@
   --radius-m: 10px;
   --radius-l: 14px;
 
+  --sidebar-w: 232px;
+  --sidebar-rail-w: 64px;
+  /* main padding is shared by the Scan hero and the Browse bar. */
+  --main-pad-top: 18px;
+  --main-pad-x: 22px;
+
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 }
 
@@ -188,7 +194,6 @@ code {
    workspace must keep column 2 instead of sliding under it. */
 .app > .sidebar { grid-column: 1; grid-row: 1; }
 .app > .workspace { grid-column: 2; grid-row: 1; }
-:root { --sidebar-w: 232px; --sidebar-rail-w: 64px; }
 :root.sidebar-rail { --sidebar-w: var(--sidebar-rail-w); }
 :root[data-fx="on"] .app { transition: grid-template-columns var(--fx-t-base, 200ms) var(--fx-ease-out, ease); }
 
@@ -268,7 +273,14 @@ code {
 /* The version beside the logo (GET /api/about); hidden in the icon rail. */
 .sidebar-version { color: var(--fg-3); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 :root.sidebar-rail:not(.sidebar-overlay) .sidebar-version { display: none; }
-.sidebar-foot { display: flex; flex-direction: column; gap: 2px; }
+.sidebar-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--separator);
+}
 
 /* ---------- About ---------- */
 .modal.about-modal { width: min(380px, calc(100vw - 48px)); text-align: center; padding: 28px 28px 22px; }
@@ -296,11 +308,6 @@ code {
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--fg-3);
-}
-.sidebar-foot {
-  margin-top: auto;
-  padding-top: 10px;
-  border-top: 1px solid var(--separator);
 }
 .sidebar-nav + .sidebar-foot { margin-top: auto; }
 
@@ -391,8 +398,6 @@ main {
   overflow-x: hidden;
   padding: var(--main-pad-top) var(--main-pad-x) 48px;
 }
-/* main's padding, also used by what bleeds to its edges (the Scan hero, the Browse bar). */
-:root { --main-pad-top: 18px; --main-pad-x: 22px; }
 
 .panel { display: none; min-width: 0; }
 .panel.active { display: block; }
@@ -427,6 +432,7 @@ main {
   line-height: 1.55;
 }
 .panel > .hint:first-child { color: var(--fg-2); font-size: 13px; }
+.hint.danger { padding: 10px 12px; border-radius: var(--radius-m); background: var(--danger-soft); color: var(--danger); font-weight: 500; }
 
 .subsection { margin-top: 24px; }
 .subsection-head {
@@ -607,8 +613,8 @@ input.switch:checked::after { transform: translateX(12px); }
   cursor: pointer;
 }
 
-/* Segmented control: the Actions groups, the Configuration panes and the Appearance
-   choice. A narrow window wraps it onto a second row (never a sideways scroll). */
+/* Segmented control: the Configuration panes and toggle choices like Appearance.
+   A narrow window wraps it onto a second row (never a sideways scroll). */
 .segmented {
   display: inline-flex;
   flex-wrap: wrap;
@@ -723,19 +729,23 @@ th[data-key].sorted .sort-arrow { opacity: 1; color: var(--accent-text); }
   z-index: 20;
   min-width: 100%;
   max-height: 300px;
-  overflow-y: auto;
+  flex-direction: column;
   padding: 6px;
   border-radius: var(--radius-m);
   background: var(--bg-popover);
   box-shadow: var(--shadow-2), 0 0 0 0.5px var(--separator-strong);
 }
-.ms-panel.open { display: block; }
+.ms-panel.open { display: flex; }
+/* Search and Clear stay pinned at the top; only the options scroll. */
+.ms-head { display: flex; align-items: center; gap: 6px; flex: none; margin-bottom: 6px; }
 .ms-panel input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   height: 26px;
-  margin-bottom: 6px;
   font-size: 12px;
 }
+.ms-options { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .ms-option {
   display: flex;
   align-items: center;
@@ -775,23 +785,17 @@ th[data-key].sorted .sort-arrow { opacity: 1; color: var(--accent-text); }
   transform: rotate(45deg);
 }
 .ms-empty { padding: 8px; font-size: 12px; color: var(--fg-3); }
-.ms-actions {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 4px;
-  padding: 6px 4px 0;
-  border-top: 1px solid var(--separator);
-}
-.ms-actions button {
+.ms-clear {
+  flex: none;
   height: auto;
-  padding: 2px 4px;
+  padding: 2px 6px;
   border: none;
   background: transparent;
   box-shadow: none;
   color: var(--accent-text);
   font-size: 12px;
 }
-.ms-actions button:hover { background: transparent; text-decoration: underline; }
+.ms-clear:hover { background: transparent; text-decoration: underline; }
 
 /* ---------- lists and cards ---------- */
 
@@ -850,6 +854,17 @@ th[data-key].sorted .sort-arrow { opacity: 1; color: var(--accent-text); }
   color: var(--fg-3);
 }
 .card-list > .empty-state { padding: 28px 20px; }
+
+/* Actions > Organize: multi-select toolbar, row checkboxes and the selected-row highlight. */
+.org-sel-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 0 0 10px; }
+.org-sel-bar .org-sel-count { color: var(--fg-3); font-size: 12px; margin-right: auto; }
+.candidate-card > input.org-pick { flex: 0 0 auto; width: auto; margin: 0; cursor: pointer; }
+.candidate-card > input.org-pick:disabled { cursor: not-allowed; }
+.candidate-card.is-selected { background: var(--accent-soft); box-shadow: 0 0 0 1px var(--separator), inset 3px 0 0 var(--accent); }
+.card-list > .candidate-card.is-selected { box-shadow: inset 3px 0 0 var(--accent); }
+@media (max-width: 640px) {
+  .org-sel-bar .org-sel-count { flex-basis: 100%; margin-right: 0; }
+}
 
 /* ---------- forms ---------- */
 
@@ -945,7 +960,6 @@ th[data-key].sorted .sort-arrow { opacity: 1; color: var(--accent-text); }
 }
 .tag.heuristic { box-shadow: none; outline: 1px dashed var(--fg-3); outline-offset: -1px; }
 .tag.bits { font-size: 10px; color: var(--fg-3); cursor: help; }
-.tag.fl-detected { background: var(--ok-soft); color: var(--ok); font-weight: 600; cursor: help; box-shadow: none; }
 .tag.fl-cloud { background: var(--accent); color: var(--accent-fg); box-shadow: none; }
 
 a.vendor-link { color: var(--accent-text); text-decoration: none; }
@@ -1272,7 +1286,7 @@ a.vendor-link:hover { text-decoration: underline; }
 
 /* Browse: the column header stays pinned while the list scrolls. Sticky needs the page
    (main) to be the scroll container, so the table wrapper must not scroll on its own. */
-#browse .table-wrap { overflow: visible; }
+#browse .table-wrap { overflow: visible; container-type: inline-size; }
 #browse th { top: var(--browse-head-top, 0px); }
 
 /* Browse: filters and the bar under them (count, hint, sort, view) stay pinned at the top;
@@ -1320,6 +1334,8 @@ a.vendor-link:hover { text-decoration: underline; }
 .review-suggestion .why { color: var(--fg-3); margin-top: 2px; }
 .review-suggestion.agree { background: var(--ok-soft); }
 .review-row-mark { display: inline-flex; align-items: center; margin-right: 6px; vertical-align: middle; }
+/* The tick that selects a row for "Investigate selected". */
+.review-pick { margin: 0 8px 0 0; vertical-align: middle; cursor: pointer; }
 .review-row-error { color: var(--warn); font-size: 12px; margin-top: 4px; }
 .review-progress-row { display: flex; align-items: center; gap: 10px; }
 .review-progress-row .batch-progress { flex: 1; }
@@ -1689,6 +1705,13 @@ button.scan-tab.active {
   box-shadow: 0 1px 0 var(--bg-content);
 }
 button.scan-tab:focus-visible { outline-offset: -2px; }
+/* Configuration has far more sections than Scan's two tabs, so its strip wraps onto as
+   many rows as it needs instead of the fixed single-row height .scan-tabs assumes. */
+#config-tabs { height: auto; flex-wrap: wrap; padding-bottom: 6px; }
+/* Scan's own content after .scan-tabs (.scan-hero) carries its own top padding for
+   breathing room; these three reused instances sit directly against plain content
+   with none of their own, so they need the gap .scan-tabs itself doesn't provide. */
+#reference-tabs, #actions-groups, #config-tabs { margin-bottom: 16px; }
 /* How many plug-ins the last scan found that weren't there before. */
 .scan-tab-new {
   padding: 0 6px;
@@ -1882,7 +1905,6 @@ h3 .seg-count { margin-left: 4px; }
 /* ---------- responsive: the catalog table in list view ----------
    The table always fits its width. As it narrows, the columns that matter least give
    way (type and status first, then size); tile view keeps every field. */
-#browse .table-wrap { container-type: inline-size; }
 /* Single words and sizes never break inside ("effec t", "4.4M B"). */
 #browse[data-view="list"] td[data-label="Type"],
 #browse[data-view="list"] td[data-label="Size"] { white-space: nowrap; overflow-wrap: normal; }
@@ -2067,8 +2089,8 @@ h3 .seg-count { margin-left: 4px; }
 .badge.fmt-copy:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
 
 #browse[data-view="grid"] tbody {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 226px), 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+  gap: 9px;
 }
 #browse[data-view="grid"] tbody tr {
   display: grid;
@@ -2081,7 +2103,7 @@ h3 .seg-count { margin-left: 4px; }
     "cats   cats   cats   cats";
   grid-template-rows: auto auto auto auto 1fr;
   align-items: center;
-  padding: 0 0 12px;
+  padding: 0 0 8px;
   overflow: hidden;
   border-radius: var(--radius-m);
   background: var(--bg-control);
@@ -2089,7 +2111,7 @@ h3 .seg-count { margin-left: 4px; }
   cursor: pointer;
   /* Tiles off screen skip layout and paint, like the Small images rows. */
   content-visibility: auto;
-  contain-intrinsic-size: auto 290px;
+  contain-intrinsic-size: auto 225px;
 }
 #browse[data-view="grid"] tbody td {
   display: block;
@@ -2113,8 +2135,8 @@ h3 .seg-count { margin-left: 4px; }
   justify-self: start;
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 8px;
+  gap: 3px;
+  padding: 5px;
 }
 #browse[data-view="grid"] td.b-status:not(:has(.badge:not(.st-ok))) { display: none; }
 #browse[data-view="grid"] td.b-status .st-ok { display: none; }
@@ -2125,52 +2147,52 @@ h3 .seg-count { margin-left: 4px; }
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
-  padding-top: 10px;
-  font-size: 13.5px;
+  padding-top: 6px;
+  font-size: 11.5px;
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.25;
 }
-#browse[data-view="grid"] td.b-name .tag { margin: 0 0 0 4px; font-weight: 500; vertical-align: 1px; }
+#browse[data-view="grid"] td.b-name .tag { margin: 0 0 0 3px; font-weight: 500; vertical-align: 1px; }
 #browse[data-view="grid"] td.row-menu-cell {
   grid-area: menu;
   position: static;
   align-self: start;
   width: auto;
-  padding: 8px 6px 0 0;
+  padding: 5px 4px 0 0;
 }
 #browse[data-view="grid"] td.b-vendor {
   grid-area: vendor;
   overflow: hidden;
-  padding-top: 2px;
+  padding-top: 1px;
   color: var(--fg-2);
-  font-size: 12px;
+  font-size: 10.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#browse[data-view="grid"] td.b-vendor .tag { margin: 0 0 0 4px; }
+#browse[data-view="grid"] td.b-vendor .tag { margin: 0 0 0 3px; }
 #browse[data-view="grid"] td.b-format {
   grid-area: format;
   display: flex;
   align-items: center;
-  padding: 9px 0 0 12px;
+  padding: 6px 0 0 8px;
   white-space: nowrap;
 }
 #browse[data-view="grid"] td.b-type,
 #browse[data-view="grid"] td.b-size {
-  padding-top: 9px;
+  padding-top: 6px;
   color: var(--fg-3);
-  font-size: 12px;
+  font-size: 10.5px;
   white-space: nowrap;
 }
-#browse[data-view="grid"] td.b-type { grid-area: type; padding-left: 8px; padding-right: 0; }
-#browse[data-view="grid"] td.b-size { grid-area: size; padding-left: 8px; text-align: right; }
+#browse[data-view="grid"] td.b-type { grid-area: type; padding-left: 6px; padding-right: 0; }
+#browse[data-view="grid"] td.b-size { grid-area: size; padding-left: 6px; text-align: right; }
 #browse[data-view="grid"] td.b-cats {
   grid-area: cats;
   align-self: start;
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  padding-top: 8px;
+  gap: 3px;
+  padding-top: 5px;
 }
 #browse[data-view="grid"] td.b-cats .tag { margin: 0; }
 #browse[data-view="grid"] td.b-cats .tag:not(.more):nth-child(n+4) { display: none; }
@@ -2664,3 +2686,30 @@ button.pic-cand-zoom:hover { background: var(--bg-hover); color: var(--fg); }
 #confirm-root .crop-modal .actions-row { margin-top: 12px; align-items: center; justify-content: flex-start; }
 #confirm-root .crop-modal .actions-row .grow { flex: 1 1 auto; }
 .crop-size { color: var(--fg-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.metadata-search, .metadata-actions, .metadata-wide-verbs { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.metadata-search, .metadata-actions { width: 100%; }
+.metadata-search input { flex: 1; min-width: 180px; }
+.metadata-master { display: inline-flex; gap: 6px; align-items: center; }
+.metadata-master input, .metadata-row .review-pick { accent-color: var(--accent); }
+.metadata-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.metadata-repair { padding: 16px; border: 1px solid var(--warn); border-radius: 10px; margin-block: 12px; background: var(--warn-soft); }
+.metadata-repair p { margin-block: 8px; }
+.metadata-picture { display: flex; gap: 12px; align-items: center; margin-block: 10px; }
+.metadata-picture img { width: 144px; height: 90px; object-fit: contain; border-radius: 6px; background: var(--bg-subtle); }
+.metadata-activity { display: grid; gap: 8px; margin-block: 10px; }
+.metadata-job { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px; border: 1px solid var(--separator); border-radius: 8px; }
+.metadata-job progress { width: 110px; accent-color: var(--accent); }
+.metadata-job details { width: 100%; font-size: 12px; }
+.metadata-job details p { margin: 6px 0; overflow-wrap: anywhere; }
+.metadata-confirm .check { display: flex; gap: 8px; align-items: flex-start; margin-block: 12px; }
+.metadata-menu { position: fixed; z-index: 1100; }
+.metadata-narrow-verbs { display: none; }
+#metadata-sections, #metadata-filters { margin-block: 12px; }
+#metadata-vendor-view[hidden] { display: none; }
+@media (max-width: 720px) {
+  #metadata-sections, #metadata-filters { display: flex; flex-wrap: nowrap; overflow-x: auto; }
+  #metadata-sections button, #metadata-filters button { flex-shrink: 0; }
+  .metadata-wide-verbs { display: none; }
+  .metadata-narrow-verbs { display: inline-flex; }
+  .metadata-row { flex-wrap: wrap; }
+}

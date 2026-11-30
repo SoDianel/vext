@@ -1,0 +1,8 @@
+﻿Format logo sources
+
+CLAP: https://github.com/free-audio/clap/blob/main/artwork/clap-simple-logo-white.png
+VST: https://github.com/steinbergmedia/vst3_doc/blob/master/artwork/VST_Compatible_Logo_Steinberg_negative.svg
+FL Studio: existing ../daws/fl.png asset.
+
+VST is a trademark of Steinberg Media Technologies GmbH.
+CLAP artwork is supplied by the CLAP project. Original artwork is preserved.

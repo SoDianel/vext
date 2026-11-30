@@ -9,14 +9,22 @@
   const memEl = document.getElementById('tb-mem');
   const midiBtn = document.getElementById('tb-midi');
   const pop = document.getElementById('tb-midi-pop');
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!memEl || !midiBtn || !pop || !V) return;
   const memVal = memEl.querySelector('.tb-value');
   const midiLast = midiBtn.querySelector('.tb-value');
 
   const fmtBytes = (b) => {
     const mb = b / 1048576;
-    return mb >= 1024 ? (mb / 1024).toFixed(mb >= 10240 ? 0 : 1) + ' GB' : Math.round(mb) + ' MB';
+    let memoryLabel;
+
+    if (mb >= 1024) {
+      memoryLabel = (mb / 1024).toFixed(mb >= 10240 ? 0 : 1) + ' GB';
+    } else {
+      memoryLabel = Math.round(mb) + ' MB';
+    }
+
+    return memoryLabel;
   };
   const PART_LABELS = { app: 'App & browser views', backend: 'Backend', plugins: 'Plugin hosts' };
 
@@ -33,7 +41,7 @@
         `${PART_LABELS[p.key] || p.key}: ${fmtBytes(p.bytes)} (${p.processes} process${p.processes === 1 ? '' : 'es'})`);
       memEl.title = `VEXT memory: ${fmtBytes(m.total)} (private bytes, all ${m.processes} processes)\n` + lines.join('\n');
       memEl.classList.remove('is-off');
-    } catch (e) {
+    } catch (e) { // Hide unavailable metrics until the next poll.
       memEl.classList.add('is-off');
     }
     memBusy = false;
@@ -47,21 +55,21 @@
   let fadeTimer = null;
   let first = true;
 
-  const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const esc = (s) => String(s).replaceAll(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const shortText = (e) => e.text.replace(/^Note (On|Off) · /, '').replace(/ · ch \d+$/, '');
   const selectedNone = () => !state || !(state.selected === '*' || (Array.isArray(state.selected) && state.selected.length));
 
   function blink() {
     midiBtn.classList.remove('is-hit');
-    void midiBtn.offsetWidth; // restart the animation
+    midiBtn.getBoundingClientRect(); // Force layout so the animation restarts.
     midiBtn.classList.add('is-hit');
   }
 
   function render() {
     const none = selectedNone();
     midiBtn.classList.toggle('is-off', none);
-    const failed = (state && state.failed) || [];
-    const open = (state && state.open) || [];
+    const failed = (state?.failed) || [];
+    const open = (state?.open) || [];
     if (none) {
       midiBtn.title = 'No MIDI input selected (Configuration › MIDI)';
     } else if (!open.length && failed.length) {
@@ -71,12 +79,23 @@
     }
     midiBtn.classList.toggle('is-warn', !none && !open.length && failed.length > 0);
     if (pop.hidden) return;
-    const owner = state && state.owner === 'plugin' ? 'through the open plugin' : 'monitoring';
-    const head = none
-      ? '<div class="tb-pop-empty">No MIDI input selected. Choose one in Configuration › MIDI.</div>'
-      : `<div class="tb-pop-head"><strong>${esc(open.join(', ') || 'No input open')}</strong>` +
-        `<span>${open.length ? owner : ''}</span></div>` +
-        failed.map(f => `<div class="tb-pop-fail">${esc(f.id)}: ${esc(f.error)}</div>`).join('');
+    const owner = state?.owner === 'plugin' ? 'through the open plugin' : 'monitoring';
+    let midiHeadingHtml;
+
+    if (none) {
+      midiHeadingHtml = '<div class="tb-pop-empty">No MIDI input selected. Choose one in Configuration › MIDI.</div>';
+    } else {
+      midiHeadingHtml = `<div class="tb-pop-head"><strong>${esc(open.join(', ') || 'No input open')}</strong>` +
+          `<span>${open.length ? owner : ''}</span></div>` +
+          failed.map(f => `<div class="tb-pop-fail">${esc(f.id)}: ${esc(f.error)}</div>`).join('');
+    }
+
+    const head = midiHeadingHtml;
+    const body = midiEventBody(none, latest, esc);
+    pop.innerHTML = head + body;
+  }
+
+  function midiEventBody(none, latest, esc) {
     let body = '';
     if (!none) {
       if (latest) {
@@ -88,7 +107,7 @@
         body = '<div class="tb-pop-empty">Play your MIDI device: messages show here.</div>';
       }
     }
-    pop.innerHTML = head + body;
+    return body;
   }
 
   async function pollMidi() {
@@ -132,7 +151,7 @@
   let pinned = false;
   let hoverTimer = null;
   const show = () => { pop.hidden = false; midiBtn.setAttribute('aria-expanded', 'true'); render(); };
-  const hide = () => { if (pinned) return; pop.hidden = true; midiBtn.setAttribute('aria-expanded', 'false'); };
+  const hide = () => { if (pinned) { return; } pop.hidden = true; midiBtn.setAttribute('aria-expanded', 'false'); };
   const wrap = midiBtn.parentElement;
   wrap.addEventListener('mouseenter', () => { clearTimeout(hoverTimer); if (!selectedNone()) show(); });
   wrap.addEventListener('mouseleave', () => { clearTimeout(hoverTimer); hoverTimer = setTimeout(hide, 200); });

@@ -26,6 +26,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+FL_STUDIO_NAME = "FL Studio"
+FORMAT_FOLDERS_GROUP = "Format folders"
+
+
 try:
     import winreg
 except ImportError:  # not Windows: detection falls back to folders/defaults
@@ -146,7 +150,7 @@ def detect_fl_studio_root(override: str = "") -> tuple[str, str]:
     candidates = _fl_studio_candidates()
     if candidates:
         return candidates[0]
-    return str(Path(PROGRAM_FILES) / "Image-Line" / "FL Studio"), "default"
+    return str(Path(PROGRAM_FILES) / "Image-Line" / FL_STUDIO_NAME), "default"
 
 
 _PRO_TOOLS_NAME_RE = re.compile(r"^Pro Tools\b", re.IGNORECASE)
@@ -182,39 +186,37 @@ def detect_locations(fl_studio_override: str = "") -> list[Location]:
     fl_root, fl_source = detect_fl_studio_root(fl_studio_override)
     fl_plugins = Path(fl_root) / "Plugins" / "Fruity"
 
-    vst_x64 = _registry_read(r"SOFTWARE\VST", "VSTPluginsPath", winreg.KEY_WOW64_64KEY) if winreg else ""
-    vst_x32 = _registry_read(r"SOFTWARE\VST", "VSTPluginsPath", winreg.KEY_WOW64_32KEY) if winreg else ""
-    common_vst2_x64 = os.path.join(COMMON_FILES, "VST2")
-    common_vst2_x32 = os.path.join(COMMON_FILES_X86, "VST2")
+    # The classic Steinberg VstPlugins folder, in the Program Files that matches each
+    # architecture. The VST and VST2 rows share it (the scanner reads each folder once).
+    vst_x64 = os.path.join(PROGRAM_FILES, "Steinberg", "VstPlugins")
+    vst_x32 = os.path.join(PROGRAM_FILES_X86, "Steinberg", "VstPlugins")
 
     locations = [
-        Location("fl_effects", "FL Studio · Effects", "FL Studio",
+        Location("fl_effects", "FL Studio · Effects", FL_STUDIO_NAME,
                  str(fl_plugins / "Effects"), fl_source, "FL-NATIVE", "effect", (), False),
-        Location("fl_generators", "FL Studio · Generators", "FL Studio",
+        Location("fl_generators", "FL Studio · Generators", FL_STUDIO_NAME,
                  str(fl_plugins / "Generators"), fl_source, "FL-NATIVE", "synth", (), False),
         # Fixed format folders: the user can change their paths, but they can't be removed.
-        Location("vst_x64", "VST · 64-bit", "Format folders",
-                 vst_x64 or os.path.join(PROGRAM_FILES, "VstPlugins"),
-                 "registry" if vst_x64 else "default", "VST2", "unknown", (".dll",)),
-        Location("vst_x32", "VST · 32-bit", "Format folders",
-                 vst_x32 or os.path.join(PROGRAM_FILES_X86, "VstPlugins"),
-                 "registry" if vst_x32 else "default", "VST2", "unknown", (".dll",)),
-        Location("vst2_x64", "VST2 · 64-bit", "Format folders",
-                 common_vst2_x64, "default", "VST2", "unknown", (".dll",)),
-        Location("vst2_x32", "VST2 · 32-bit", "Format folders",
-                 common_vst2_x32, "default", "VST2", "unknown", (".dll",)),
-        Location("vst3_x64", "VST3 · 64-bit", "Format folders",
+        Location("vst_x64", "VST · 64-bit", FORMAT_FOLDERS_GROUP,
+                 vst_x64, "default", "VST2", "unknown", (".dll",)),
+        Location("vst_x32", "VST · 32-bit", FORMAT_FOLDERS_GROUP,
+                 vst_x32, "default", "VST2", "unknown", (".dll",)),
+        Location("vst2_x64", "VST2 · 64-bit", FORMAT_FOLDERS_GROUP,
+                 vst_x64, "default", "VST2", "unknown", (".dll",)),
+        Location("vst2_x32", "VST2 · 32-bit", FORMAT_FOLDERS_GROUP,
+                 vst_x32, "default", "VST2", "unknown", (".dll",)),
+        Location("vst3_x64", "VST3 · 64-bit", FORMAT_FOLDERS_GROUP,
                  os.path.join(COMMON_FILES, "VST3"), "default", "VST3", "unknown", (".vst3",)),
-        Location("vst3_x32", "VST3 · 32-bit", "Format folders",
+        Location("vst3_x32", "VST3 · 32-bit", FORMAT_FOLDERS_GROUP,
                  os.path.join(COMMON_FILES_X86, "VST3"), "default", "VST3", "unknown", (".vst3",)),
         # CLAP has no 32-bit folder convention and 64-bit hosts (FL Studio 2026
         # included) don't load 32-bit CLAP, so only the 64-bit folder is standard.
-        Location("clap_x64", "CLAP · 64-bit", "Format folders",
+        Location("clap_x64", "CLAP · 64-bit", FORMAT_FOLDERS_GROUP,
                  os.path.join(COMMON_FILES, "CLAP"), "default", "CLAP", "unknown", (".clap",)),
-        Location("aax_x64", "AAX · 64-bit", "Format folders",
+        Location("aax_x64", "AAX · 64-bit", FORMAT_FOLDERS_GROUP,
                  os.path.join(COMMON_FILES, "Avid", "Audio", "Plug-Ins"), "default", "AAX", "unknown",
                  (".aaxplugin",), False),
-        Location("aax_x32", "AAX · 32-bit", "Format folders",
+        Location("aax_x32", "AAX · 32-bit", FORMAT_FOLDERS_GROUP,
                  os.path.join(COMMON_FILES_X86, "Avid", "Audio", "Plug-Ins"), "default", "AAX", "unknown",
                  (".aaxplugin",), False),
     ]
@@ -270,7 +272,7 @@ IMAGES_DIR = PROJECT_ROOT / "images"
 # shared white-label engines — see AGENTS.md). Lives under the user's Documents
 # folder; the Configuration tab can override it if Documents is redirected.
 FL_PLUGIN_DB_ROOT = os.path.join(
-    USER_HOME, "Documents", "Image-Line", "FL Studio", "Presets", "Plugin database", "Installed"
+    USER_HOME, "Documents", "Image-Line", FL_STUDIO_NAME, "Presets", "Plugin database", "Installed"
 )
 
 # Whole system drive — only ever walked when the user explicitly opts into a

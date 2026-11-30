@@ -33,7 +33,19 @@ const MAX_DPR = 1.5;
 const MAX_PIXELS = 1.3e6; // backing store cap: each frame clears it, the compositor blends it
 const WALL_MAX = 44;      // px the wall behind the hero may shift (style.css gives it 48 px of bleed)
 
-const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+const clamp01 = v => {
+  let clampedValue;
+
+  if (v < 0) {
+    clampedValue = 0;
+  } else if (v > 1) {
+    clampedValue = 1;
+  } else {
+    clampedValue = v;
+  }
+
+  return clampedValue;
+};
 const approach = (v, target, rate, dt) => v + (target - v) * (1 - Math.exp(-rate * dt));
 const outCubic = (t) => { t = clamp01(t); const u = 1 - t; return 1 - u * u * u; };
 
@@ -116,8 +128,8 @@ function buildPoints() {
   };
   // Track points spaced for a big stage (the orbits grow with it; the shell doesn't).
   ring(1, RING_A_R, 120, [[0.2, 2.3, 80], [3.4, 1.4, 50]], 2.3);
-  ring(2, RING_B_R, 100, [[1.0, 1.1, 36], [2.9, 0.9, 30], [4.6, 1.0, 34]], 2.0);
-  ring(3, RING_C_R, 120, [[0.7, 1.5, 46], [4.0, 1.1, 32]], 1.9);
+  ring(2, RING_B_R, 100, [[1, 1.1, 36], [2.9, 0.9, 30], [4.6, 1, 34]], 2);
+  ring(3, RING_C_R, 120, [[0.7, 1.5, 46], [4, 1.1, 32]], 1.9);
 
   const N = pts.length;
   const P = {
@@ -185,7 +197,7 @@ export function mount(stage, opts = {}) {
     colors = readColors(stage);
     sprites = { a: dotSprite(colors.a), b: dotSprite(colors.b), hi: dotSprite(colors.hi), err: dotSprite(colors.err) };
     groupAlpha[0] = colors.dark ? 0.8 : 0.9;
-    groupAlpha[1] = colors.dark ? 0.85 : 0.85;
+    groupAlpha[1] = 0.85;
     groupAlpha[2] = colors.dark ? 0.75 : 0.78;
     groupAlpha[3] = colors.dark ? 0.62 : 0.66;
     // Dark dots on a light surface read smaller than light ones glowing on dark.
@@ -204,7 +216,7 @@ export function mount(stage, opts = {}) {
     spinShell: 0, spinA: 0, spinB: 0, spinC: 0,
     drift: 0,
   };
-  if (opts.scan && opts.scan.running) {
+  if (opts.scan?.running) {
     st.scanTarget = 1;
     st.scanStart = opts.scan.startedAt || Date.now();
     st.expected = opts.scan.expectedMs || 0;
@@ -249,7 +261,7 @@ export function mount(stage, opts = {}) {
 
     let ringScale = 1;
     if (st.pulse >= 0) {
-      st.pulse += dt / (st.pulseKind > 0 ? 1.35 : 1.0);
+      st.pulse += dt / (st.pulseKind > 0 ? 1.35 : 1);
       const bump = Math.sin(Math.PI * Math.min(1, st.pulse));
       ringScale = st.pulseKind > 0 ? 1 + 0.1 * bump : 1 - 0.05 * bump;
       if (st.pulse >= 1) st.pulse = -1;
@@ -274,90 +286,100 @@ export function mount(stage, opts = {}) {
       || st.press !== st.pressTarget || st.tiltX !== st.tiltTX || st.tiltY !== st.tiltTY;
   }
 
+  const pt = new Float64Array(4); // [x, y, z, wave] scratch, zero per-frame allocations
+  const drawBox = { px: 0, py: 0, size: 0 };
+  const frameState = { cx: 0, cy: 0, sweepY: 0, shrink: 0, breatheAmt: 0 };
+
+  function applyPointPulse(i, m, dx, dy, dz) {
+    const pulse = st.pulse;
+    if (pulse < 0) { pt[3] = 0; return; }
+    const vz = Math.max(-1, Math.min(1, m[6] * dx + m[7] * dy + m[8] * dz));
+    const ang = Math.acos(vz) / Math.PI;
+    const d = (ang - (pulse * 1.4 - 0.1)) * 6;
+    const wave = Math.exp(-d * d) * (1 - pulse);
+    pt[3] = wave;
+    if (st.pulseKind > 0) {
+      pt[0] += dx * wave * 0.3; pt[1] += dy * wave * 0.3; pt[2] += dz * wave * 0.3;
+    } else {
+      pt[0] -= dx * wave * 0.12; pt[1] -= dy * wave * 0.12; pt[2] -= dz * wave * 0.12;
+      const j = 0.08 * (1 - pulse) * Math.sin(st.clock * 55 + P.seed[i] * 40);
+      pt[0] += P.jx[i] * j; pt[1] += P.jy[i] * j; pt[2] += P.jz[i] * j;
+    }
+  }
+
+  function blitPointSprites(tone, alpha, hi, err) {
+    const hiMix = hi * 0.85;
+    const base = (1 - hiMix) * (1 - err);
+    if (base > 0.02) {
+      ctx.globalAlpha = alpha * base;
+      ctx.drawImage(tone ? sprites.b : sprites.a, drawBox.px, drawBox.py, drawBox.size, drawBox.size);
+    }
+    if (hiMix > 0.02) {
+      ctx.globalAlpha = alpha * hiMix * (1 - err);
+      ctx.drawImage(sprites.hi, drawBox.px, drawBox.py, drawBox.size, drawBox.size);
+    }
+    if (err > 0.02) {
+      ctx.globalAlpha = alpha * err;
+      ctx.drawImage(sprites.err, drawBox.px, drawBox.py, drawBox.size, drawBox.size);
+    }
+  }
+
+  function drawPoint(i) {
+    const g = P.group[i];
+    const seed = P.seed[i];
+    const k = outCubic((groupIntro[g] - seed * 0.4) / 0.6);
+    if (k <= 0) return;
+    const m = mAll[g];
+    const gs = groupScale[g];
+    let x = P.hx[i] * gs, y = P.hy[i] * gs, z = P.hz[i] * gs;
+    const len = P.len[i] * gs;
+    const dx = x / len, dy = y / len, dz = z / len;
+    // Entrance: from scattered to home.
+    if (k < 1) {
+      const far = len * (1.7 + seed * 1.3);
+      const u = 1 - k;
+      x += (dx * far - x) * u;
+      y += (dy * far + (seed - 0.5) - y) * u;
+      z += (dz * far - z) * u;
+    }
+    const s = frameState.shrink + frameState.breatheAmt * Math.sin(st.clock * 2.6 + seed * 6.2831);
+    pt[0] = x * s; pt[1] = y * s; pt[2] = z * s;
+    // Finish: a wave over the side facing the viewer (a ripple out, or a tinted shiver in).
+    applyPointPulse(i, m, dx, dy, dz);
+    const wave = pt[3];
+    const wx = m[0] * pt[0] + m[1] * pt[1] + m[2] * pt[2];
+    const wy = m[3] * pt[0] + m[4] * pt[1] + m[5] * pt[2];
+    const wz = m[6] * pt[0] + m[7] * pt[1] + m[8] * pt[2];
+    const zc = CAM_Z - wz;
+    const persp = focal / zc;
+    const sw = (wy - frameState.sweepY) * 7;
+    const sweep = st.scan > 0 ? Math.exp(-sw * sw) * st.scan : 0;
+    const depth = clamp01((wz / depthR[g] + 1) / 2);
+    const pulseOk = st.pulseKind > 0;
+    const hi = clamp01(sweep + (pulseOk ? wave : 0));
+    const err = !pulseOk && st.pulse >= 0 ? clamp01(wave * 1.5 + 0.4 * (1 - st.pulse)) : 0;
+    const alpha = Math.min(1, groupAlpha[g] * P.dim[i] * k * (0.25 + 0.75 * depth) * (1 + hi * 0.6));
+    if (alpha < 0.01) return;
+    const size = P.size[i] * (0.7 + seed * 0.6) * (1 + sweep * 1.3 + wave * 1.4) * (CAM_Z / zc) * dpr * sizeK * dotK;
+    const half = size / 2;
+    drawBox.px = frameState.cx + wx * persp - half;
+    drawBox.py = frameState.cy - wy * persp - half;
+    drawBox.size = size;
+    blitPointSprites(P.tone[i], alpha, hi, err);
+  }
+
   function draw() {
     const t0 = performance.now();
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.globalCompositeOperation = colors.dark ? 'lighter' : 'source-over';
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    const sweepY = 1.75 * Math.max(0.68, shellK) * Math.cos(st.sweepPhase * Math.PI);
-    const sweepAmt = st.scan;
-    const pulse = st.pulse;
-    const pulseOk = st.pulseKind > 0;
-    const shrink = 1 - 0.06 * st.press - 0.07 * st.scan;
-    const breatheAmt = 0.02 * st.scan;
-    const clock = st.clock;
-    const sa = sprites.a, sb = sprites.b, shi = sprites.hi, serr = sprites.err;
-    const n = P.n;
-    for (let i = 0; i < n; i++) {
-      const g = P.group[i];
-      const seed = P.seed[i];
-      const k = outCubic((groupIntro[g] - seed * 0.4) / 0.6);
-      if (k <= 0) continue;
-      const m = mAll[g];
-      const gs = groupScale[g];
-      let x = P.hx[i] * gs, y = P.hy[i] * gs, z = P.hz[i] * gs;
-      const len = P.len[i] * gs;
-      const dx = x / len, dy = y / len, dz = z / len;
-      // Entrance: from scattered to home.
-      if (k < 1) {
-        const far = len * (1.7 + seed * 1.3);
-        const u = 1 - k;
-        x += (dx * far - x) * u;
-        y += (dy * far + (seed - 0.5) - y) * u;
-        z += (dz * far - z) * u;
-      }
-      const s = shrink + breatheAmt * Math.sin(clock * 2.6 + seed * 6.2831);
-      x *= s; y *= s; z *= s;
-      // Finish: a wave over the side facing the viewer (a ripple out, or a tinted shiver in).
-      let wave = 0;
-      if (pulse >= 0) {
-        const vz = m[6] * dx + m[7] * dy + m[8] * dz;
-        const ang = Math.acos(vz < -1 ? -1 : vz > 1 ? 1 : vz) / Math.PI;
-        const d = (ang - (pulse * 1.4 - 0.1)) * 6;
-        wave = Math.exp(-d * d) * (1 - pulse);
-        if (pulseOk) {
-          x += dx * wave * 0.3; y += dy * wave * 0.3; z += dz * wave * 0.3;
-        } else {
-          x -= dx * wave * 0.12; y -= dy * wave * 0.12; z -= dz * wave * 0.12;
-          const j = 0.08 * (1 - pulse) * Math.sin(clock * 55 + seed * 40);
-          x += P.jx[i] * j; y += P.jy[i] * j; z += P.jz[i] * j;
-        }
-      }
-      const wx = m[0] * x + m[1] * y + m[2] * z;
-      const wy = m[3] * x + m[4] * y + m[5] * z;
-      const wz = m[6] * x + m[7] * y + m[8] * z;
-      const zc = CAM_Z - wz;
-      const persp = focal / zc;
-      const sw = (wy - sweepY) * 7;
-      const sweep = sweepAmt > 0 ? Math.exp(-sw * sw) * sweepAmt : 0;
-      const depth = clamp01((wz / depthR[g] + 1) / 2);
-      const hi = clamp01(sweep + (pulseOk ? wave : 0));
-      const err = !pulseOk && pulse >= 0 ? clamp01(wave * 1.5 + 0.4 * (1 - pulse)) : 0;
-      let alpha = groupAlpha[g] * P.dim[i] * k * (0.25 + 0.75 * depth) * (1 + hi * 0.6);
-      if (alpha > 1) alpha = 1;
-      if (alpha < 0.01) continue;
-      const size = P.size[i] * (0.7 + seed * 0.6) * (1 + sweep * 1.3 + wave * 1.4) * (CAM_Z / zc) * dpr * sizeK * dotK;
-      const half = size / 2;
-      const px = cx + wx * persp - half;
-      const py = cy - wy * persp - half;
-      const hiMix = hi * 0.85;
-      const base = (1 - hiMix) * (1 - err);
-      if (base > 0.02) {
-        ctx.globalAlpha = alpha * base;
-        ctx.drawImage(P.tone[i] ? sb : sa, px, py, size, size);
-      }
-      if (hiMix > 0.02) {
-        ctx.globalAlpha = alpha * hiMix * (1 - err);
-        ctx.drawImage(shi, px, py, size, size);
-      }
-      if (err > 0.02) {
-        ctx.globalAlpha = alpha * err;
-        ctx.drawImage(serr, px, py, size, size);
-      }
-    }
+    frameState.cx = canvas.width / 2;
+    frameState.cy = canvas.height / 2;
+    frameState.sweepY = 1.75 * Math.max(0.68, shellK) * Math.cos(st.sweepPhase * Math.PI);
+    frameState.shrink = 1 - 0.06 * st.press - 0.07 * st.scan;
+    frameState.breatheAmt = 0.02 * st.scan;
+    for (let i = 0; i < P.n; i++) drawPoint(i);
     frames++;
     drawMsTotal += performance.now() - t0;
     if (!canvas.classList.contains('is-ready')) canvas.classList.add('is-ready');
@@ -423,7 +445,7 @@ export function mount(stage, opts = {}) {
     focal = (H / 2) / Math.tan((FOV * Math.PI) / 360);
     // CSS px per world unit at the scene's centre.
     const unit = (h / 2) / Math.tan((FOV * Math.PI) / 360) / CAM_Z;
-    const btnR = button && button.offsetWidth ? button.offsetWidth / 2 : 64;
+    const btnR = button?.offsetWidth ? button.offsetWidth / 2 : 64;
     shellK = Math.max(0.42, Math.min(1.1, (btnR * 1.3) / (SHELL_R * unit)));
     depthR[0] = 1.6 * shellK;
     dotK = Math.pow(Math.max(1, h / 220), 0.55);
@@ -432,8 +454,8 @@ export function mount(stage, opts = {}) {
 
   // ---------- events ----------
   const io = new IntersectionObserver((entries) => {
-    const e = entries[entries.length - 1];
-    visible = !!(e && e.isIntersecting);
+    const e = entries.at(-1);
+    visible = !!(e?.isIntersecting);
     if (visible) redraw(); else stop();
   });
   io.observe(stage);
@@ -456,7 +478,7 @@ export function mount(stage, opts = {}) {
     schedule();
   };
   const onPointerLeave = () => { st.tiltTX = 0; st.tiltTY = 0; st.pressTarget = 0; schedule(); };
-  const pressOn = () => { if (!button || !button.disabled) { st.pressTarget = 1; schedule(); } };
+  const pressOn = () => { if (!button?.disabled) { st.pressTarget = 1; schedule(); } };
   const pressOff = () => { st.pressTarget = 0; schedule(); };
   const onKey = (e) => { if (e.key === ' ' || e.key === 'Enter') { pressOn(); setTimeout(pressOff, 140); } };
   stage.addEventListener('pointermove', onPointerMove);
@@ -471,7 +493,7 @@ export function mount(stage, opts = {}) {
   const onTheme = () => { applyColors(); redraw(); };
   document.addEventListener('vext:themechange', onTheme);
   const darkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-  if (darkQuery && darkQuery.addEventListener) darkQuery.addEventListener('change', onTheme);
+  darkQuery?.addEventListener?.('change', onTheme);
   // A GPU reset can drop a 2D canvas too: draw again once it's back.
   canvas.addEventListener('contextrestored', onTheme);
 
@@ -496,6 +518,18 @@ export function mount(stage, opts = {}) {
     },
     // For checks: frames drawn, average draw time (ms), whether a frame is scheduled.
     stats() {
+      let scanPhase;
+
+      if (st.pulse >= 0) {
+        scanPhase = 'finish';
+      } else if (st.scanTarget) {
+        scanPhase = 'scanning';
+      } else if (st.intro < 1) {
+        scanPhase = 'entrance';
+      } else {
+        scanPhase = 'idle';
+      }
+
       return {
         frames,
         drawMs: frames ? Math.round((drawMsTotal / frames) * 100) / 100 : 0,
@@ -505,7 +539,7 @@ export function mount(stage, opts = {}) {
         size: `${canvas.width}x${canvas.height}`,
         shellK: Math.round(shellK * 100) / 100,
         wall: wall ? `${wallX},${wallY}` : null,
-        phase: st.pulse >= 0 ? 'finish' : st.scanTarget ? 'scanning' : st.intro < 1 ? 'entrance' : 'idle',
+        phase: scanPhase,
       };
     },
     destroy() {
@@ -516,7 +550,7 @@ export function mount(stage, opts = {}) {
       ro.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
       document.removeEventListener('vext:themechange', onTheme);
-      if (darkQuery && darkQuery.removeEventListener) darkQuery.removeEventListener('change', onTheme);
+      darkQuery?.removeEventListener?.('change', onTheme);
       stage.removeEventListener('pointermove', onPointerMove);
       stage.removeEventListener('pointerleave', onPointerLeave);
       if (button) {
