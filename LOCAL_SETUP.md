@@ -67,7 +67,8 @@ from `app/static/` on each Tauri dev/build invocation.
 
 The sidecar build also prepares the 32-bit VST2 host. To prepare its interpreter
 separately, run `.\tools\build\setup_x86_host.ps1`; it lives in ignored `.python-x86/`.
-32-bit FL native engines, VST3 and CLAP are unsupported.
+32-bit VST3 and CLAP are unsupported. FL-NATIVE and AAX are catalog-only;
+the official FL Studio VSTi remains supported through VST2/VST3 hosting.
 
 ## Tests
 
@@ -77,14 +78,11 @@ Run one Python test file per process:
 
 ```powershell
 .\.venv-native\Scripts\python.exe -m pytest tools/tests/test_storage.py -q
-.\.venv-native\Scripts\python.exe tools/tests/test_fl_native.py
-node tools/tests/test_fl_native_warnings.js
+.\.venv-native\Scripts\python.exe -m pytest tools/tests/test_plugin_watch.py -q
 ```
 
-Some checks are standalone scripts rather than collected pytest tests. Native
-installed-binary tests require an explicit `--installed-root`; they are opt-in
-and must not be added to unattended runs. See [tools/README.md](tools/README.md)
-for each helper and its test boundary.
+Some checks are standalone scripts rather than collected pytest tests. See
+[tools/README.md](tools/README.md) for each helper and its test boundary.
 
 ## Installer and portable build
 
@@ -93,7 +91,7 @@ for each helper and its test boundary.
 ```
 
 The pipeline checks manifest/lockfile versions, refreshes branding, verifies
-Microsoft runtime signatures, builds the native adapter, backend and 32-bit
+Microsoft runtime signatures, builds the backend and 32-bit
 host, and builds the Tauri shell and NSIS installer. Bundle checks reject private
 Microsoft C++ runtime DLLs. Image-Line plugins and factory assets are not bundled.
 
@@ -103,7 +101,7 @@ Outputs are under ignored `release/`:
 - `VEXT-<version>-portable/` and its ZIP;
 - `SHA256SUMS.txt`, `BUILD_PROVENANCE.json`, licenses and notices.
 
-The portable folder must keep `VEXT.exe`, `vext-backend.exe`, `host32/` and
+The portable folder must keep `VEXT.exe`, `vext-backend.exe`, `_internal/` (the backend's files), `host32/` and
 `redist/` together. Local test builds may record dirty source; published assets
 require a clean recorded source commit and verified checksums.
 

@@ -32,6 +32,25 @@ These rules produce suggestions, not automatic removal. Suggestions to remove
 older formats are off by default because a DAW may still need them. AAX is not
 superseded by these formats and is suggested for removal only when Pro Tools is absent.
 
+## Metadata and pictures
+
+Re-scan and Re-analyze keep manual metadata edits. AI re-investigation produces
+suggestions; applying an answer over a manual value asks first. Scope previews
+state the eligible count, skipped items and AI calls before a job starts.
+
+Pictures VEXT replaces or removes are backed up before changing the current file.
+The newest five versions per plugin are kept outside the active images folder;
+Undo is available in Metadata and the plugin details. A failed capture keeps the
+current picture. Configuration > Storage can permanently clear these backups.
+
+Waves layout sharing applies only to the Mono/Stereo versions of the same plugin.
+Different plugins in one bundle never share a capture automatically. Old pictures
+copied from a bundle remain marked until reviewed, re-captured or explicitly removed.
+FL Studio thumbnails are updated only on an explicit action, with backups.
+
+Interrupted jobs never resume automatically. Resuming AI research asks again;
+resuming capture can open plugin windows.
+
 ## Local API and plugin hosting
 
 The backend listens only on `127.0.0.1`. The desktop supplies a per-launch token
@@ -40,5 +59,10 @@ requests happen only for user-requested links, pictures or optional AI research.
 
 Plugin previews run in separate worker processes to contain crashes. These
 workers are not security sandboxes: installed third-party plugins execute as
-programs on the user's computer. FL native support is limited to the capabilities
-listed in [compatibility](FL_NATIVE_COMPATIBILITY.md) and [scope](FL_NATIVE_SCOPE.md).
+programs on the user's computer. FL-NATIVE and AAX entries are catalog-only and
+unavailable for hosting or capture. The official FL Studio VSTi remains supported
+through ordinary VST2/VST3 hosting; see [compatibility](FL_NATIVE_COMPATIBILITY.md).
+
+FL Studio native catalog scanning, database indexing and reviewed reorganization
+remain available. Removing the experimental native runtime and FLEX pack cache
+feature does not delete user cache files, downloaded packs or FL Studio data.
