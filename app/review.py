@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from app import ai_batch, db, pictures, plugin_host
+from app import ai_batch, db, metadata_sections, pictures, plugin_host
 from app.config import DB_PATH
 
 router = APIRouter()
@@ -51,31 +51,51 @@ def _check(kind: str) -> None:
 
 
 def _is_member(kind: str, r, cat_ids: set, pics: dict | None = None) -> bool:
-    """`pics`: pictures.picture_index(), read once when checking many rows for "picture"."""
+    """`pics`: pictures.picture_index(), read once when checking many rows for "picture". The text
+    lists share their definitions with Actions > Metadata (app/metadata_sections.py), so the
+    Dashboard's health counts and the Metadata filter chips always agree."""
     if kind == "picture":
         return r["status"] == "ok" and not pictures.has_picture(r["host_path"], pics)
     if kind == "vendor":
-        return not r["vendor"]
+        return metadata_sections.vendor_missing(r)
     if kind == "inferred_vendor":
-        return r["vendor_source"] == "inferred" and bool(r["vendor"])
+        return metadata_sections.vendor_inferred(r)
     if kind == "type":
-        return not r["plugin_type"] or r["plugin_type"] == "unknown"
+        return metadata_sections.type_missing(r)
     if kind == "categories":
         return r["id"] not in cat_ids
     # A link marked "none" is settled, so it isn't missing. Only never-investigated links are.
-    return any(not r[f] and not r[NONE_FLAG[f]] for f in LINK_FIELDS)
+    return metadata_sections.links_missing(r)
+
+
+def _new_link_values(sug, row) -> dict:
+    return {f: sug[f] for f in LINK_FIELDS if sug[f] and
+            (row is None or (not row[f] and not row[NONE_FLAG[f]]))}
+
+
+def _missing_link_values(sug, row) -> list[str]:
+    return [f for f in LINK_FIELDS if sug["links_checked"] and not sug[f]
+            and (row is None or (not row[f] and not row[NONE_FLAG[f]]))]
+
+
+def _changed_link_values(sug, row) -> dict:
+    return {} if row is None else {
+        f: sug[f] for f in LINK_FIELDS
+        if sug[f] and (row[f] or row[NONE_FLAG[f]]) and pictures._norm_url(sug[f]) != pictures._norm_url(row[f])}
+
+
+def _link_suggestion(sug, row) -> dict | None:
+    found = _new_link_values(sug, row)
+    none = _missing_link_values(sug, row)
+    changed = _changed_link_values(sug, row)
+    return {"found": found, "none": none, "changed": changed} if (found or none or changed) else None
 
 
 def _suggestion(kind: str, sug, r=None):
     if sug is None:
         return None
     if kind == "links":
-        # Only links the plugin doesn't have yet: an existing link is never replaced from here.
-        found = {f: sug[f] for f in LINK_FIELDS if sug[f] and (r is None or not r[f])}
-        # A links run that left a link empty looked and found none. That becomes a "none" mark on Apply.
-        none = [f for f in LINK_FIELDS if sug["links_checked"] and not sug[f]
-                and (r is None or (not r[f] and not r[NONE_FLAG[f]]))]
-        return {"found": found, "none": none} if (found or none) else None
+        return _link_suggestion(sug, r)
     value = sug[_COLUMN[kind]]
     if kind == "categories":
         return [x for x in (value or "").split(",") if x] or None
@@ -95,7 +115,7 @@ def _drop_if_empty(conn, plugin_id: int) -> None:
 
 def _load(conn):
     conn.row_factory = sqlite3.Row
-    rows = db.all_plugins(conn)
+    rows = db.catalog_plugins(conn)
     cat_ids = set(db.category_tags_by_plugin(conn))
     sugs = {r["plugin_id"]: r for r in conn.execute("SELECT * FROM enrichment_suggestions")}
     return rows, cat_ids, sugs
@@ -171,7 +191,7 @@ def _picture_list() -> list:
     index = pictures.picture_index()
     with db.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
-        rows = [r for r in db.all_plugins(conn) if _is_member("picture", r, set(), index)]
+        rows = [r for r in db.catalog_plugins(conn) if _is_member("picture", r, set(), index)]
         quarantined = db.quarantined_host_paths(conn)
         tried = db.attempts_for(conn, "image")
         ids = {r["id"] for r in rows}
@@ -202,7 +222,8 @@ def picture_candidates(plugin_id: int):
             raise HTTPException(404, "not found")
         sugs = pictures.list_suggestions(conn, {plugin_id}).get(plugin_id, [])
         search = pictures.last_search(conn, {plugin_id}).get(plugin_id)
-    return {"id": row[0], "name": row[1], "vendor": row[2], "format": row[3],
+        picture = pictures.picture_info(conn, row[4])
+    return {"picture": picture, "id": row[0], "name": row[1], "vendor": row[2], "format": row[3],
             "has_picture": pictures.has_picture(row[4]),
             "suggestion": [{k: v for k, v in s.items() if k != "file"} for s in sugs], "search": search}
 
@@ -286,11 +307,56 @@ def _apply_pictures(body: ReviewIds) -> dict:
             try:
                 # The owner's own link may replace an existing picture; other candidates never do.
                 pictures.apply_suggestion(conn, sug["id"], replace=sug.get("origin") == "link")
-            except (ValueError, FileExistsError, OSError) as exc:
+            except (ValueError, OSError) as exc:
                 skipped.append({"id": pid, "reason": str(exc)})
                 continue
             applied += 1
     return {"ok": True, "applied": applied, "skipped": skipped}
+
+
+def _apply_review_vendor(conn, pid: int, sug, value: str) -> None:
+    db.update_plugin_manual(conn, pid, {"vendor": value})
+    if sug["vendor_url"] and not db.get_vendor_info(conn, value):
+        db.upsert_vendor_reference(conn, value, sug["vendor_url"], sug["vendor_status"],
+                                   sug["vendor_status_note"], source="manual")
+    conn.execute("UPDATE enrichment_suggestions SET vendor=NULL WHERE plugin_id=?", (pid,))
+
+
+def _apply_review_links(conn, pid: int, value: dict) -> bool:
+    if not (value["found"] or value["none"]):
+        return False
+    changes = dict(value["found"])
+    changes.update({NONE_FLAG[f]: True for f in value["none"]})
+    db.update_plugin_manual(conn, pid, changes)
+    for field in value["found"]:
+        conn.execute(f"UPDATE enrichment_suggestions SET {field}=NULL WHERE plugin_id=?", (pid,))
+    conn.execute("UPDATE enrichment_suggestions SET links_checked=0 WHERE plugin_id=?", (pid,))
+    return True
+
+
+def _apply_review_type(conn, pid: int, value: str) -> bool:
+    if not db.is_plugin_type(conn, value):
+        return False
+    db.update_plugin_manual(conn, pid, {"plugin_type": value})
+    conn.execute("UPDATE enrichment_suggestions SET plugin_type=NULL WHERE plugin_id=?", (pid,))
+    return True
+
+
+def _apply_review_categories(conn, pid: int, value: list) -> None:
+    db.set_plugin_categories_manual(conn, pid, value)
+    conn.execute("UPDATE enrichment_suggestions SET categories='' WHERE plugin_id=?", (pid,))
+
+
+def _apply_review_row(conn, kind: str, pid: int, sug, value) -> bool:
+    if kind in ("vendor", "inferred_vendor"):
+        _apply_review_vendor(conn, pid, sug, value)
+    elif kind == "links":
+        return _apply_review_links(conn, pid, value)
+    elif kind == "type":
+        return _apply_review_type(conn, pid, value)
+    elif kind == "categories":
+        _apply_review_categories(conn, pid, value)
+    return True
 
 
 @router.post("/api/review/{kind}/apply")
@@ -302,29 +368,8 @@ def review_apply(kind: str, body: ReviewIds):
     with db.connect(DB_PATH) as conn:
         for r, sug, value in _targets(conn, kind, body.ids):
             pid = r["id"]
-            if kind in ("vendor", "inferred_vendor"):
-                db.update_plugin_manual(conn, pid, {"vendor": value})
-                # A vendor new to the reference list gets its website from the same answer;
-                # an existing vendor's record is left alone.
-                if sug["vendor_url"] and not db.get_vendor_info(conn, value):
-                    db.upsert_vendor_reference(conn, value, sug["vendor_url"], sug["vendor_status"],
-                                               sug["vendor_status_note"], source="manual")
-                conn.execute("UPDATE enrichment_suggestions SET vendor=NULL WHERE plugin_id=?", (pid,))
-            elif kind == "links":
-                changes = dict(value["found"])
-                changes.update({NONE_FLAG[f]: True for f in value["none"]})
-                db.update_plugin_manual(conn, pid, changes)
-                for field in LINK_FIELDS:
-                    conn.execute(f"UPDATE enrichment_suggestions SET {field}=NULL WHERE plugin_id=?", (pid,))
-                conn.execute("UPDATE enrichment_suggestions SET links_checked=0 WHERE plugin_id=?", (pid,))
-            elif kind == "type":
-                if not db.is_plugin_type(conn, value):  # types are fixed: effect, synth
-                    continue
-                db.update_plugin_manual(conn, pid, {"plugin_type": value})
-                conn.execute("UPDATE enrichment_suggestions SET plugin_type=NULL WHERE plugin_id=?", (pid,))
-            elif kind == "categories":
-                db.set_plugin_categories_manual(conn, pid, value)
-                conn.execute("UPDATE enrichment_suggestions SET categories='' WHERE plugin_id=?", (pid,))
+            if not _apply_review_row(conn, kind, pid, sug, value):
+                continue
             _drop_if_empty(conn, pid)
             applied += 1
         db.sync_plugin_vendor_info(conn)

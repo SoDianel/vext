@@ -1,6 +1,6 @@
 """Generates the human-readable DATABASE.md export from the SQLite catalog."""
 
-from app import dedup
+from app import db, dedup
 
 
 def _fmt_size(n: int | None) -> str:
@@ -13,8 +13,47 @@ def _fmt_size(n: int | None) -> str:
     return f"{n:.1f}TB"
 
 
+def _append_database_row(r, by_name, cat_map, shared, lines):
+    siblings = dedup.siblings_of(r, by_name)
+    format_cell = r["format"]
+    if len(siblings) > 1:
+        best = max(siblings, key=dedup.priority)
+        if dedup.priority(best) > dedup.priority(r):
+            format_cell += f" (superseded — {dedup.reason(r, best)})"
+
+    status_cell = r["status"]
+    if r["status_reason"]:
+        status_cell += f" — {r['status_reason']}"
+
+    vendor_cell = r["vendor"] or "-"
+    if r["vendor"] and r["vendor_source"] == "inferred":
+        vendor_cell += " *(inferred)*"
+
+    tags = cat_map.get(r["id"], [])
+    if tags:
+        cat_cell = ", ".join(f"{name}*" if source == "heuristic" else name for name, slug, source in tags)
+    else:
+        cat_cell = "-"
+
+    lines.append(
+        "| {name} | {vendor} | {version} | {format} | {type} | {cats} | `{path}` | {size} | {status} |".format(
+            name=r["name"] or "-",
+            vendor=vendor_cell,
+            version=r["version"] or "-",
+            format=format_cell,
+            type=r["plugin_type"] or "-",
+            cats=cat_cell,
+            path=r["host_path"],
+            size=_fmt_size(r["size_bytes"]) + (" (shared)" if shared.get(db.disk_key(r), 1) > 1 else ""),
+            status=status_cell,
+        )
+    )
+
+
+
 def write_database_md(rows: list, cat_map: dict, out_path: str) -> None:
     by_name = dedup.group_by_name(rows)
+    shared = db.size_shared_counts(rows)   # Waves plugins show their bundle's size, shared
 
     lines = [
         "# Plugin Database",
@@ -34,40 +73,9 @@ def write_database_md(rows: list, cat_map: dict, out_path: str) -> None:
     ]
 
     for r in rows:
-        siblings = dedup.siblings_of(r, by_name)
-        format_cell = r["format"]
-        if len(siblings) > 1:
-            best = max(siblings, key=dedup.priority)
-            if dedup.priority(best) > dedup.priority(r):
-                format_cell += f" (superseded — {dedup.reason(r, best)})"
+        _append_database_row(r, by_name, cat_map, shared, lines)
 
-        status_cell = r["status"]
-        if r["status_reason"]:
-            status_cell += f" — {r['status_reason']}"
-
-        vendor_cell = r["vendor"] or "-"
-        if r["vendor"] and r["vendor_source"] == "inferred":
-            vendor_cell += " *(inferred)*"
-
-        tags = cat_map.get(r["id"], [])
-        if tags:
-            cat_cell = ", ".join(f"{name}*" if source == "heuristic" else name for name, slug, source in tags)
-        else:
-            cat_cell = "-"
-
-        lines.append(
-            "| {name} | {vendor} | {version} | {format} | {type} | {cats} | `{path}` | {size} | {status} |".format(
-                name=r["name"] or "-",
-                vendor=vendor_cell,
-                version=r["version"] or "-",
-                format=format_cell,
-                type=r["plugin_type"] or "-",
-                cats=cat_cell,
-                path=r["host_path"],
-                size=_fmt_size(r["size_bytes"]),
-                status=status_cell,
-            )
-        )
+    lines += ["", f"Total disk space: {_fmt_size(db.unique_size(rows))}. Shared Waves bundles are counted once."]
 
     flagged = [r for r in rows if r["status"] != "ok"]
     if flagged:

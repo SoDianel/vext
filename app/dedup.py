@@ -15,16 +15,23 @@ two rows are even considered candidates for the same plugin.
 """
 
 import re
+import unicodedata
 from collections import defaultdict
 
 from app import scanner
 from app.config import FORMAT_PRIORITY
+from app.hosting import waves
 
 _WAVES_VERSION_RE = re.compile(r"Plug-Ins V(\d+)", re.IGNORECASE)
 
 
 def _norm_vendor(v: str | None) -> str:
-    return re.sub(r"[^a-z0-9]", "", (v or "").lower())
+    return ''.join(c for c in unicodedata.normalize('NFKC', v or '').casefold()
+                   if c.isalnum() or unicodedata.category(c).startswith('M') or c in '+#')
+
+
+_VENDOR_QUALIFIERS = re.compile(r"(?:(?:audio|software|instruments|music|plugins|records|labs|laboratories|dsp|"
+                                r"ltd|limited|llc|inc|incorporated|gmbh|corp|corporation|company|co|ab|sarl|sas))+\Z")
 
 
 def vendor_match(v1: str | None, v2: str | None) -> bool:
@@ -33,7 +40,10 @@ def vendor_match(v1: str | None, v2: str | None) -> bool:
         return True
     if not a or not b:
         return False
-    return a in b or b in a
+    if a == b:
+        return True
+    short, long = sorted((a, b), key=len)
+    return long.startswith(short) and bool(_VENDOR_QUALIFIERS.fullmatch(long[len(short):]))
 
 
 def _get(row, key):
@@ -51,7 +61,9 @@ def _strip_vendor(key: str, vendor: str | None) -> str:
     """key without the vendor's name in front, trying the whole vendor name first and then
     fewer of its words: "FabFilter Software Instruments" strips "fabfilter" from
     "fabfilterproq3", "Acme Ltd" strips "acme"."""
-    words = re.findall(r"[a-z0-9]+", (vendor or "").lower())
+    text = unicodedata.normalize('NFKC', vendor or '').casefold()
+    words = ''.join(c if c.isalnum() or unicodedata.category(c).startswith('M') or c in '+#' else ' '
+                    for c in text).split()
     for k in range(len(words), 0, -1):
         prefix = "".join(words[:k])
         if (len(prefix) >= _MIN_VENDOR_PREFIX and key.startswith(prefix)
@@ -64,7 +76,9 @@ def group_key(row) -> str:
     """The name two copies of one plugin share. Normalized again from the name (so an
     older row's stored normalized_name can't keep it apart), without the vendor's name
     in front: a VST2 .dll often reports "FabFilter Pro-Q 3" where the VST3 says "Pro-Q 3"."""
-    key = scanner.normalize_name(row["name"] or "") or row["normalized_name"] or ""
+    key = scanner.normalize_name(row["name"] or "")
+    if not any(c.isalnum() or c in '+#' for c in key):
+        return f"#unnamed:{row['id']}"  # never merge punctuation-only names or reuse a stale key
     return _strip_vendor(key, row["vendor"])
 
 
@@ -147,6 +161,8 @@ def superseded_candidates(rows: list) -> list[dict]:
     by_name = group_by_name(rows)
     out = []
     for r in rows:
+        if r["format"] == "WAVES" and waves.is_variant(r["host_path"]):
+            continue   # a Waves plugin has no file of its own to quarantine: its bundle holds many
         siblings = siblings_of(r, by_name)
         # AAX is Pro Tools' format and nothing else loads it, so a VST3 or CLAP copy
         # doesn't replace it; only another AAX copy can (64-bit over 32-bit). Whether
@@ -178,6 +194,38 @@ def label_order(label: str) -> int:
     return _LABEL_ORDER.index(label) if label in _LABEL_ORDER else len(_LABEL_ORDER)
 
 
+def _unify_bucket(members, find, union):
+    vendored = [r for r in members if r["vendor"]]
+    for i, a in enumerate(vendored):
+        for b in vendored[i + 1:]:
+            if vendor_match(a["vendor"], b["vendor"]):
+                union(a["id"], b["id"])
+    bare = [r for r in members if not r["vendor"]]
+    for b in bare[1:]:
+        union(bare[0]["id"], b["id"])
+    if bare and vendored and len({find(r["id"]) for r in vendored}) == 1:
+        union(bare[0]["id"], vendored[0]["id"])
+
+
+def _group_rows(rows, vendors):
+    buckets = defaultdict(list)
+    links = defaultdict(list)
+    for r in rows:
+        key = group_key(r)
+        if not r["vendor"]:
+            # A copy without a vendor may still carry one in its name ("FabFilter Pro-Q 3").
+            for v in vendors:
+                stripped = _strip_vendor(key, v)
+                if stripped != key:
+                    key = stripped
+                    break
+        buckets[key].append(r)
+        if _get(r, "link_group"):
+            links[r["link_group"]].append(r["id"])
+
+    return buckets, links
+
+
 def unify_groups(rows: list) -> dict[int, int]:
     """plugin id -> group id (the smallest id in the group): every copy of one plugin,
     whatever its format, bitness or folder, for Browse's one row per plugin. Same rule
@@ -200,32 +248,10 @@ def unify_groups(rows: list) -> dict[int, int]:
 
     # Longest first, so "Native Instruments GmbH" is tried before "Native Instruments".
     vendors = sorted({r["vendor"] for r in rows if r["vendor"]}, key=lambda v: (-len(v), v))
-    buckets = defaultdict(list)
-    links = defaultdict(list)
-    for r in rows:
-        key = group_key(r)
-        if not r["vendor"]:
-            # A copy without a vendor may still carry one in its name ("FabFilter Pro-Q 3").
-            for v in vendors:
-                stripped = _strip_vendor(key, v)
-                if stripped != key:
-                    key = stripped
-                    break
-        buckets[key].append(r)
-        if _get(r, "link_group"):
-            links[r["link_group"]].append(r["id"])
+    buckets, links = _group_rows(rows, vendors)
 
     for members in buckets.values():
-        vendored = [r for r in members if r["vendor"]]
-        for i, a in enumerate(vendored):
-            for b in vendored[i + 1:]:
-                if vendor_match(a["vendor"], b["vendor"]):
-                    union(a["id"], b["id"])
-        bare = [r for r in members if not r["vendor"]]
-        for b in bare[1:]:
-            union(bare[0]["id"], b["id"])
-        if bare and vendored and len({find(r["id"]) for r in vendored}) == 1:
-            union(bare[0]["id"], vendored[0]["id"])
+        _unify_bucket(members, find, union)
     for ids in links.values():
         for i in ids[1:]:
             union(ids[0], i)
