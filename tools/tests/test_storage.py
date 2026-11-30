@@ -64,7 +64,7 @@ def sizes(result):
 def test_measure_counts_only_what_can_go(tree):
     got = sizes(storage.measure(tree))
     assert got == {"web-cache": 1000, "playground-temp": 900, "picture-suggestions": 500,
-                   "fl-thumbnail-backups": 20, "fl-removed": 30, "fl-tree-backups": 40}
+                   "picture-backups": 0, "fl-thumbnail-backups": 20, "fl-removed": 30, "fl-tree-backups": 40}
     assert storage.measure(tree)["total"] == 2490
 
 
@@ -84,6 +84,15 @@ def test_clear_frees_the_picked_items_and_nothing_else(tree):
 def test_clear_rejects_an_unknown_item(tree):
     with pytest.raises(ValueError):
         storage.clear(["everything"], tree)
+
+
+def test_fl_backup_items_are_only_the_legacy_folders_and_say_so(tree):
+    labels = {i["key"]: i["label"] for i in storage.measure(tree)["items"]}
+    assert labels["fl-thumbnail-backups"] == "Old VEXT thumbnail backups (from earlier versions)"
+    assert all("from earlier versions" in labels[k] for k in ("fl-thumbnail-backups", "fl-removed", "fl-tree-backups"))
+    # Only the names earlier versions wrote are listed; nothing else in the browse tree is offered.
+    assert [p.name for p in storage._targets("fl-thumbnail-backups", tree)] == ["Thumbnails.vext-backup-20261020"]
+    assert [p.name for p in storage._targets("fl-tree-backups", tree)] == ["Effects.vext-backup-20261020T1Z"]
 
 
 def test_no_fl_folder_means_no_fl_items(tree):
