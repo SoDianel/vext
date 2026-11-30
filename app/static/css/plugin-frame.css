@@ -112,6 +112,38 @@ button.pf-btn {
 button.pf-btn:hover { background: var(--bg-hover); color: var(--fg); }
 button.pf-close:hover { background: var(--danger); color: var(--vext-smoke); }
 button.pf-btn:disabled { background: transparent; }
+button.pf-info.is-over { color: var(--warn); }
+
+/* The info button's popover (Buffer, CPU, dropouts): it opens on hover or focus, to the left of the button,
+   and stays inside the title bar (34 px): the editor is a native window below the bar, which covers HTML.
+   Narrow frames get two lines (the overload warning on its own line). */
+.pf-info-wrap { position: relative; display: inline-flex; }
+.pf-info-pop {
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 4px);
+  z-index: 10;
+  transform: translateY(-50%);
+  width: max-content;
+  max-width: 240px;
+  padding: 3px 8px;
+  border: 1px solid var(--separator-strong);
+  border-radius: 6px;
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-2);
+  color: var(--fg);
+  font-size: 11px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity .12s, visibility .12s;
+}
+.pf-info-wrap:hover .pf-info-pop,
+.pf-info-wrap:focus-within .pf-info-pop { opacity: 1; visibility: visible; }
+.pf-info-warn { display: block; color: var(--warn); }
 
 @container pf (max-width: 359px) {
   .pf-bar { --pf-gap: 6px; padding-left: 10px; }
@@ -168,6 +200,7 @@ button.pf-btn:disabled { background: transparent; }
 /* ---------- control bar: IN / OUT knobs, Auto-Balance, Bypass ---------- */
 
 .pf-controls {
+  position: relative; /* the tempo panel's overlay in a narrow frame */
   flex: none;
   display: flex;
   align-items: center;
@@ -260,11 +293,99 @@ button.pf-toggle:focus-visible { outline: 2px solid var(--accent); outline-offse
   button.pf-toggle { width: 26px; padding: 0; font-size: 12px; }
 }
 
+/* ---------- host tempo (BPM): a chip, and a panel that opens from it ---------- */
+/* The chip is collapsed for a plugin that doesn't say it follows the host tempo;
+   a plugin that does (data-level declared / likely) opens the panel and marks the
+   chip. In a frame narrower than 420 px the open panel covers the control bar
+   (the knobs wait under it) instead of taking room beside the others. */
+
+.pf-tempo[hidden] { display: none; }
+.pf-tempo {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+button.pf-tempo-chip {
+  min-width: 0;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+button.pf-tempo-chip[aria-expanded="true"] { background: var(--bg-control-hover); }
+.pf-tempo[data-level="declared"] button.pf-tempo-chip,
+.pf-tempo[data-level="likely"] button.pf-tempo-chip { border-color: var(--accent); color: var(--fg); }
+.pf-tempo-value { font-weight: 400; }
+.pf-tempo.is-open .pf-tempo-value { display: none; }
+
+.pf-tempo-panel {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+.pf-tempo-panel[hidden] { display: none; }
+button.pf-tempo-step {
+  flex: none;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  font-size: 14px;
+  line-height: 1;
+  box-shadow: none;
+}
+input.pf-tempo-input {
+  flex: none;
+  width: 52px;
+  height: 24px;
+  padding: 0 4px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  box-shadow: none;
+}
+button.pf-tempo-tap { height: 24px; padding: 0 8px; box-shadow: none; }
+button.pf-tempo-close {
+  display: none;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--fg-2);
+  font-size: 15px;
+  line-height: 1;
+}
+button.pf-tempo-close:hover { background: var(--bg-hover); color: var(--fg); }
+.pf-tempo button:disabled, .pf-tempo input:disabled { opacity: 0.45; }
+
+@container pf (max-width: 419px) {
+  .pf-tempo { position: static; }
+  .pf-tempo-panel:not([hidden]) {
+    position: absolute;
+    z-index: 1;
+    left: 6px;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    justify-content: center;
+    background: var(--pf-bar-bg);
+  }
+  button.pf-tempo-close { display: inline-flex; }
+}
+@container pf (max-width: 319px) {
+  button.pf-tempo-chip { padding: 0 6px; }
+  .pf-tempo-value { display: none; }
+  input.pf-tempo-input { width: 44px; }
+}
+
 /* ---------- minimized: the bars only ---------- */
 
 body[data-mode="minimize"] .pf-body { display: none; }
 body[data-mode="minimize"] .pf-controls { border-top: 0; }
 
 /* The editor monitor needs a readable label in compact frames too. */
-#pf-monitor { width: auto; padding: 0 6px; }
-#pf-monitor[hidden] { display: none; }

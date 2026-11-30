@@ -7,9 +7,10 @@
 //    VEXT's window
 //  - title bar: Capture ▾, a native menu, so the editor can't cover it: set as
 //    the plugin's picture, save a PNG to Pictures\VEXT, copy the image
-//  - title bar: minimize / full screen (plugin_frame_toggle); a double-click on
-//    the title bar also toggles full screen, Escape leaves it
+//  - title bar: minimize (plugin_frame_toggle)
 //  - title bar: close: closes the plugin on the backend, then the frame
+//  - control bar: the host tempo (BPM chip and panel; POST /host/tempo, see
+//    plugin-tempo.js and the BPM section below)
 //  - control bar: IN / OUT knobs and Auto-Balance (POST
 //    /api/plugins/{id}/host/gain), and Bypass (POST /host/bypass; the only
 //    bypass control in VEXT; plugin_frame_bypass lays the dark overlay over
@@ -24,8 +25,8 @@
 (function () {
   'use strict';
 
-  const T = window.__TAURI__ || null;
-  const CFG = window.__VEXT__ || {};
+  const T = globalThis.__TAURI__ || null;
+  const CFG = globalThis.__VEXT__ || {};
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
 
@@ -33,40 +34,64 @@
     `stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
   const ICON = {
     minimize: svg('<path d="M4 8.5h8"/>'),
-    expand: svg('<path d="M4.5 6.5L8 10l3.5-3.5"/>'),
-    fullscreen: svg('<path d="M3 6.5V3h3.5M9.5 3H13v3.5M13 9.5V13H9.5M6.5 13H3V9.5"/>'),
-    exitFullscreen: svg('<path d="M6.5 3v3.5H3M13 6.5H9.5V3M9.5 13V9.5H13M3 9.5h3.5V13"/>'),
   };
   const CAPTURE = {
     picture: { busy: 'Taking the picture…', done: 'Set as the plugin picture' },
-    file: { busy: 'Saving…', done: 'Saved to Pictures\\VEXT' },
+    file: { busy: 'Saving…', done: String.raw`Saved to Pictures\VEXT` },
     clipboard: { busy: 'Copying…', done: 'Copied to the clipboard' },
   };
 
   let pluginId = Number(params.get('id')) || null;
+  let pluginName = params.get('name') || 'Plugin';
+  const patcher = params.get('patcher') === 'true';
   let mode = 'normal';
+  let frameStatus = 'loading';
   let closing = false;
 
   // ---------- title, mode, notes ----------
 
+  function renderPlaceholder() {
+    const box = $('pf-placeholder');
+    const hint = $('pf-hint');
+    const spinner = $('pf-spinner');
+    if (!box || !hint) return;
+    if (typeof T?.core?.invoke !== 'function') {
+      box.hidden = false;
+      box.classList.add('is-hung');
+      if (spinner) spinner.hidden = true;
+      hint.textContent = 'This page is part of the VEXT desktop app.';
+      return;
+    }
+    if (frameStatus === 'ready') {
+      box.hidden = true;
+      box.classList.remove('is-hung');
+      return;
+    }
+    box.hidden = false;
+    const hung = frameStatus === 'hung';
+    box.classList.toggle('is-hung', hung);
+    if (spinner) spinner.hidden = hung;
+    hint.textContent = hung ? 'Not responding…' : `Loading ${pluginName}…`;
+  }
+
   function setName(name) {
     const text = name || 'Plugin';
+    pluginName = text;
     $('pf-name').textContent = text;
     $('pf-name').title = text;
     document.title = `${text} - VEXT`;
+    renderPlaceholder();
   }
 
+  // A minimized frame is hidden, so this page can't be seen then: the main window's header chip
+  // restores it (js/plugin-chip.js). The button here therefore always minimizes.
   function setMode(next) {
     mode = next || 'normal';
     document.body.dataset.mode = mode;
     const min = $('pf-min');
-    const full = $('pf-full');
-    min.innerHTML = mode === 'minimize' ? ICON.expand : ICON.minimize;
-    min.title = mode === 'minimize' ? 'Show the plugin' : 'Minimize';
+    min.innerHTML = ICON.minimize;
+    min.title = 'Minimize';
     min.setAttribute('aria-label', min.title);
-    full.innerHTML = mode === 'fullscreen' ? ICON.exitFullscreen : ICON.fullscreen;
-    full.title = mode === 'fullscreen' ? 'Exit full screen' : 'Full screen';
-    full.setAttribute('aria-label', full.title);
     // A hidden editor can't be captured (the backend answers 409).
     const cap = $('pf-capture');
     cap.disabled = closing || mode === 'minimize';
@@ -88,6 +113,9 @@
   function applyInfo(info) {
     if (!info) return;
     if (info.pluginId != null) pluginId = Number(info.pluginId);
+    if (info.status === 'loading' || info.status === 'ready' || info.status === 'hung') {
+      frameStatus = info.status;
+    }
     setName(info.name);
     setMode(info.mode);
     const root = document.documentElement.style;
@@ -111,8 +139,8 @@
     view = v;
     const box = $('pf-scroll');
     const inner = $('pf-scroll-content');
-    box.classList.toggle('has-x', !!(v && v.barX));
-    box.classList.toggle('has-y', !!(v && v.barY));
+    box.classList.toggle('has-x', !!(v?.barX));
+    box.classList.toggle('has-y', !!(v?.barY));
     if (!v) { inner.style.width = inner.style.height = '1px'; scrollSent = null; return; }
     const dpr = window.devicePixelRatio || 1;
     inner.style.width = v.barX ? `${v.contentW / dpr}px` : '1px';
@@ -137,13 +165,13 @@
   // No browser context menu (Reload, Inspect…) on a title bar.
   document.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  if (!T || !T.core || typeof T.core.invoke !== 'function') {
-    $('pf-hint').textContent = 'This page is part of the VEXT desktop app.';
+  if (typeof T?.core?.invoke !== 'function') {
+    renderPlaceholder();
     document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
     return;
   }
   const invoke = T.core.invoke;
-  $('pf-hint').textContent = '';
+  renderPlaceholder();
 
   invoke('plugin_frame_info').then(applyInfo).catch(() => { /* the frame is closing */ });
   if (T.event && typeof T.event.listen === 'function') {
@@ -174,7 +202,7 @@
     const res = await fetch(`${CFG.apiBase || ''}${path}`, {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
     let data = null;
     try { data = await res.json(); } catch { /* no body */ }
@@ -186,6 +214,9 @@
   }
 
   const errText = (err) => (err && err.message) || String(err);
+  const hostPath = (id, suffix = '') => patcher
+    ? `/api/playground/patcher/instances/${id}/host${suffix}`
+    : `/api/plugins/${id}/host${suffix}`;
 
   // ---------- Capture ▾ ----------
 
@@ -194,11 +225,11 @@
     const words = CAPTURE[target];
     note(words.busy);
     try {
-      const res = await api(`/api/plugins/${pluginId}/host/capture`, 'POST', { target });
-      note(words.done, 'ok', res && res.path ? res.path : '');
+      const res = await api(hostPath(pluginId, '/capture'), 'POST', { target });
+      note(words.done, 'ok', res?.path ? res.path : '');
       if (target === 'picture' && T.event && typeof T.event.emitTo === 'function') {
         // The main window shows the new picture.
-        T.event.emitTo('main', 'plugin-frame://captured', { pluginId }).catch(() => { /* not listening */ });
+        T.event.emitTo('main', 'plugin-frame://captured', { pluginId: patcher ? res.catalogPluginId : pluginId, instanceId: patcher ? pluginId : null, patcher }).catch(() => { /* not listening */ });
       }
     } catch (err) {
       note(`Capture failed: ${errText(err)}`, 'err');
@@ -218,7 +249,7 @@
     const { Menu, MenuItem } = T.menu;
     menuItems = await Promise.all([
       MenuItem.new({ text: 'Set as plugin picture', action: () => capture('picture') }),
-      MenuItem.new({ text: 'Save PNG to Pictures\\VEXT', action: () => capture('file') }),
+      MenuItem.new({ text: String.raw`Save PNG to Pictures\VEXT`, action: () => capture('file') }),
       MenuItem.new({ text: 'Copy image', action: () => capture('clipboard') }),
     ]);
     menu = await Menu.new({ items: menuItems });
@@ -240,24 +271,21 @@
   }
   $('pf-capture').addEventListener('click', showCaptureMenu);
 
-  // ---------- minimize / full screen / close ----------
+  // ---------- minimize / close ----------
 
   async function toggle(which) {
     try {
       const res = await invoke('plugin_frame_toggle', { mode: which });
-      setMode(res && res.mode);
+      setMode(res?.mode);
     } catch (err) {
       note(errText(err), 'err');
     }
   }
   $('pf-min').addEventListener('click', () => toggle('minimize'));
-  $('pf-full').addEventListener('click', () => toggle('fullscreen'));
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && mode === 'fullscreen') toggle('fullscreen');
-  });
   // Space is VEXT's Play / Stop here too (it would press the focused button): the main page plays.
   document.addEventListener('keydown', (e) => {
-    if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey) return;
+    // A space typed in the BPM field is a space, not Play / Stop.
+    if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey || e.target instanceof HTMLInputElement) return;
     e.preventDefault();
     if (e.repeat || !T.event || typeof T.event.emitTo !== 'function') return;
     T.event.emitTo('main', 'plugin-frame://space', {}).catch(() => { /* not listening */ });
@@ -266,6 +294,10 @@
 
   $('pf-close').addEventListener('click', async () => {
     if (closing) return;
+    if (patcher) {
+      try { await invoke('plugin_frame_close'); } catch { /* already gone */ }
+      return;
+    }
     closing = true;
     document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
     drawControls();
@@ -297,14 +329,33 @@
   let gain = null; // {in_db, out_db, auto_balance, balance_db}
   let hostOpen = false;
   let instrument = false;
-  let nativeAudition = false;
   let bypass = false;
   let bypassShown = null; // what the shell's overlay was last told
   let bypassHold = 0; // performance.now() until which polls don't overrule `bypass`
   const sending = { busy: false, pending: null };
 
   const clampDb = (v) => Math.max(GAIN_MIN, Math.min(GAIN_MAX, Math.round(v * 10) / 10));
-  const dbText = (v) => (v <= GAIN_MIN ? '−∞' : `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(1)}`);
+  const dbText = v => {
+    let gainLabel;
+
+    if (v <= GAIN_MIN) {
+      gainLabel = '−∞';
+    } else {
+      let gainSign;
+
+      if (v > 0) {
+        gainSign = '+';
+      } else if (v < 0) {
+        gainSign = '−';
+      } else {
+        gainSign = '';
+      }
+
+      gainLabel = `${gainSign}${Math.abs(v).toFixed(1)}`;
+    }
+
+    return gainLabel;
+  };
 
   function arc(fromDeg, toDeg) {
     const r = 9;
@@ -328,6 +379,28 @@
 
   const AUTO_TITLE = 'Auto-Balance: keeps what comes out of the plugin about as loud as what goes in, and peaks under -1 dBFS';
 
+  function drawAutoBalance(live) {
+    const auto = $('pf-auto');
+    auto.disabled = !live || patcher;
+    auto.setAttribute('aria-pressed', String(!!(gain?.auto_balance)));
+    const b = gain ? Number(gain.balance_db) || 0 : 0;
+    const applied = gain?.auto_balance && Math.abs(b) >= 0.5 ? `${dbText(b)} dB` : '';
+    $('pf-auto-db').textContent = applied ? dbText(b) : '';
+    if (patcher) {
+      auto.title = 'Auto-Balance is not available in the patcher';
+    } else {
+      auto.title = applied ? `${AUTO_TITLE}. Applying ${applied} now.` : AUTO_TITLE;
+    }
+  }
+
+  function bypassButtonTitle() {
+    if (patcher && instrument) return bypass ? 'Unmute instrument' : 'Mute instrument';
+    if (instrument) return 'An instrument has no input to compare with: it has no bypass';
+    return bypass
+      ? 'Bypassed: you hear the sound without the plugin. Click to hear the plugin again'
+      : 'Bypass: hear the sound without the plugin, to compare';
+  }
+
   // The whole bar from `gain`, `hostOpen`, `instrument` and `bypass`. Shown
   // from the first paint (no jump when the state arrives), inert until then.
   function drawControls() {
@@ -336,34 +409,23 @@
     for (const el of [$('pf-in'), $('pf-out')]) {
       el.tabIndex = live ? 0 : -1;
       el.setAttribute('aria-disabled', String(!live));
-      if (gain && (!knobDrag || knobDrag.el !== el)) drawKnob(el, gain[el.dataset.key]);
+      if (gain && (knobDrag?.el !== el)) drawKnob(el, gain[el.dataset.key]);
     }
-    const auto = $('pf-auto');
-    auto.disabled = !live;
-    auto.setAttribute('aria-pressed', String(!!(gain && gain.auto_balance)));
-    const b = gain ? Number(gain.balance_db) || 0 : 0;
-    const applied = gain && gain.auto_balance && Math.abs(b) >= 0.5 ? `${dbText(b)} dB` : '';
-    $('pf-auto-db').textContent = applied ? dbText(b) : '';
-    // The compact [A] has no room for the readout: the tooltip carries it.
-    auto.title = applied ? `${AUTO_TITLE}. Applying ${applied} now.` : AUTO_TITLE;
-
+    drawAutoBalance(live);
     const by = $('pf-bypass');
-    const canBypass = hostOpen && !instrument && !closing;
+    const canBypass = hostOpen && (!instrument || patcher) && !closing;
     by.disabled = !canBypass;
     by.setAttribute('aria-pressed', String(hostOpen && bypass));
-    by.title = nativeAudition ? 'Mute or unmute the editor?s monitored output' : instrument
-      ? 'An instrument has no input to compare with: it has no bypass'
-      : bypass ? 'Bypassed: you hear the sound without the plugin. Click to hear the plugin again'
-        : 'Bypass: hear the sound without the plugin, to compare';
+    by.title = bypassButtonTitle();
   }
 
   async function sendGain(fields) {
     if (!pluginId) return;
-    if (sending.busy) { sending.pending = { ...(sending.pending || {}), ...fields }; return; }
+    if (sending.busy) { sending.pending = { ...sending.pending, ...fields }; return; }
     sending.busy = true;
     try {
-      const st = await api(`/api/plugins/${pluginId}/host/gain`, 'POST', fields);
-      if (st && st.gain && !knobDrag) { gain = st.gain; drawControls(); }
+      const st = await api(hostPath(pluginId, '/gain'), 'POST', fields);
+      if (st?.gain && !knobDrag) { gain = st.gain; drawControls(); }
     } catch (err) {
       note(`Couldn't change the level: ${errText(err)}`, 'err');
     } finally {
@@ -433,12 +495,12 @@
 
   async function setBypass(on) {
     const id = pluginId;
-    if (!id || !hostOpen || instrument || closing) return;
+    if (!id || !hostOpen || (instrument && !patcher) || closing) return;
     bypass = on;
     bypassHold = performance.now() + BYPASS_HOLD_MS;
     drawControls();
     try {
-      await api(`/api/plugins/${id}/host/bypass`, 'POST', { on });
+      await api(hostPath(id, '/bypass'), 'POST', { on });
       // After the host has it: the overlay never shows a state the host doesn't have.
       if (id === pluginId) showBypass(on);
     } catch (err) {
@@ -451,46 +513,239 @@
   }
   $('pf-bypass').addEventListener('click', () => setBypass(!bypass));
 
-  let monitorOn = false;
-  $('pf-monitor').addEventListener('click', async () => {
+  // ---------- the host tempo (BPM): chip, panel, POST /host/tempo ----------
+  // Some plugins animate or process in the host's tempo; the host runs at 100 BPM
+  // until one is set here (the backend clamps it to 20..300). The snapshot carries
+  // tempo_bpm and tempo_hint ({level, reason}; plugin-tempo.js): a plugin that says
+  // it follows the tempo opens the panel, the reason as the tooltip; otherwise the
+  // chip alone shows until it is clicked. The value is kept per plugin in this
+  // browser's localStorage (the app's per-plugin settings, as the Analyzer keeps
+  // its own) and sent again when the plugin opens and the host has another one.
+  // Patcher instances have none. Without the helper script, the control stays hidden.
+  const TEMPO = globalThis.VEXT_PLUGIN_TEMPO || null;
+  const TEMPO_KEY = 'pa-host-tempo'; // {"<plugin id>": bpm}
+  const TEMPO_DEBOUNCE_MS = 250;
+  const TEMPO_UNKNOWN_TIP = 'This plugin does not say whether it uses the host tempo; set it here if its animation or effects follow the beat';
+  const TEMPO_FOLLOWS_TIP = 'This plugin uses the host tempo';
+  const tempoEl = {
+    root: $('pf-tempo'), chip: $('pf-tempo-chip'), value: $('pf-tempo-value'), panel: $('pf-tempo-panel'),
+    input: $('pf-tempo-input'), dec: $('pf-tempo-dec'), inc: $('pf-tempo-inc'), tap: $('pf-tempo-tap'), close: $('pf-tempo-close'),
+  };
+  const tempo = { bpm: 100, host: 100, level: 'unknown', reason: '', supported: false, live: false };
+  let tempoPref = null;     // the panel: null = as the plugin's level says, else the user's last click
+  let tempoTaps = [];       // tap times of the current count
+  let tempoTimer = 0;       // the debounced send
+  let tempoBusy = false;    // a POST in flight
+  let tempoQueued = false;  // a change came while one was in flight
+  let tempoTyping = false;  // the field holds text the user has not applied yet
+  let tempoOpenFor = null;  // the plugin whose opening has been handled
+
+  const tempoExpanded = () => tempoPref ?? tempo.level !== 'unknown';
+
+  function storedTempo(id) {
+    try {
+      const all = JSON.parse(localStorage.getItem(TEMPO_KEY) || 'null');
+      return all && typeof all === 'object' && TEMPO ? TEMPO.clampBpm(all[id]) : null;
+    } catch { return null; }
+  }
+
+  function saveTempo(id, bpm) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(TEMPO_KEY) || 'null');
+      const all = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+      all[id] = bpm;
+      localStorage.setItem(TEMPO_KEY, JSON.stringify(all));
+    } catch { /* storage unavailable: the value lasts this session */ }
+  }
+
+  // Everything the panel shows, from `tempo` (text only: plugin-provided text never becomes HTML).
+  function drawTempo() {
+    const e = tempoEl;
+    const open = tempoExpanded();
+    e.root.dataset.level = tempo.level;
+    e.root.classList.toggle('is-open', open);
+    e.panel.hidden = !open;
+    e.chip.setAttribute('aria-expanded', String(open));
+    e.value.textContent = String(tempo.bpm);
+    e.chip.title = tempo.level === 'unknown' ? TEMPO_UNKNOWN_TIP : (tempo.reason || TEMPO_FOLLOWS_TIP);
+    if (!tempoTyping) e.input.value = String(tempo.bpm);
+    for (const el of [e.input, e.dec, e.inc, e.tap]) el.disabled = !tempo.live;
+  }
+
+  // A tempo from the user (the field, the steps, the arrows, the wheel, a tap): shown now,
+  // kept for this plugin, and sent once the changes settle.
+  function setTempo(value) {
+    if (!TEMPO) return;
+    const v = TEMPO.clampBpm(value);
+    if (v === null) { drawTempo(); return; }
+    tempo.bpm = v;
+    tempoTyping = false;
+    drawTempo();
+    if (pluginId && !patcher) saveTempo(pluginId, v);
+    clearTimeout(tempoTimer);
+    tempoTimer = setTimeout(sendTempo, TEMPO_DEBOUNCE_MS);
+  }
+
+  async function sendTempo() {
+    tempoTimer = 0;
     const id = pluginId;
-    if (!id || closing) return;
-    $('pf-monitor').disabled = true;
-    try { await api(`/api/plugins/${id}/host/audition`, 'POST', { on: !monitorOn }); }
-    catch (err) { note(errText(err), 'err'); }
-  });
+    if (!TEMPO || !id || patcher || !tempo.supported || closing) return;
+    if (tempoBusy) { tempoQueued = true; return; }
+    tempoQueued = false;
+    tempoBusy = true;
+    const sent = tempo.bpm;
+    try {
+      const res = await api(`/api/plugins/${id}/host/tempo`, 'POST', { bpm: sent });
+      const confirmed = TEMPO.clampBpm(res?.bpm) ?? sent;
+      tempo.host = confirmed;
+      if (id === pluginId && !tempoTimer && tempo.bpm === sent) { tempo.bpm = confirmed; saveTempo(id, confirmed); }
+    } catch (err) {
+      // Back to what the host has, unless the user has changed it since.
+      if (id === pluginId && !tempoTimer && tempo.bpm === sent) {
+        tempo.bpm = tempo.host;
+        saveTempo(id, tempo.host);
+        note(`Couldn't set the tempo: ${errText(err)}`, 'err');
+      }
+    } finally {
+      tempoBusy = false;
+      if (id === pluginId) drawTempo();
+      if (tempoQueued && !tempoTimer) sendTempo();
+    }
+  }
+
+  // Every poll: the host's tempo and hint, and the plugin's opening (its stored tempo
+  // goes out once when the host has another one).
+  function syncTempo(id, st) {
+    if (!TEMPO) return;
+    const snap = TEMPO.normalizeTempo(st);
+    const open = st?.state === 'open';
+    tempo.level = snap.level;
+    tempo.reason = snap.reason;
+    tempo.supported = snap.supported;
+    tempo.live = open && snap.supported && !closing && !patcher;
+    if (!open) {
+      tempoOpenFor = null;
+    } else if (tempoOpenFor !== id) {
+      tempoOpenFor = id;
+      tempo.host = snap.bpm;
+      const stored = snap.supported ? storedTempo(id) : null;
+      if (stored !== null && stored !== snap.bpm) {
+        tempo.bpm = snap.bpm;
+        setTempo(stored);
+      } else {
+        tempo.bpm = snap.bpm;
+      }
+    } else if (!tempoBusy && !tempoTimer) {
+      tempo.bpm = snap.bpm;
+      tempo.host = snap.bpm;
+    }
+    drawTempo();
+  }
+
+  function applyField() {
+    if (!TEMPO) return;
+    tempoTyping = false;
+    const v = TEMPO.parseBpmText(tempoEl.input.value);
+    if (v === null) {
+      note('Type a tempo from 20 to 300 BPM', 'err');
+      drawTempo();
+      return;
+    }
+    setTempo(v);
+    tempoEl.input.value = String(tempo.bpm);
+  }
+
+  if (TEMPO) {
+    tempoEl.root.hidden = !!patcher;
+    tempoEl.chip.addEventListener('click', () => {
+      tempoPref = !tempoExpanded();
+      drawTempo();
+    });
+    tempoEl.close.addEventListener('click', () => {
+      tempoPref = false;
+      drawTempo();
+      tempoEl.chip.focus({ preventScroll: true });
+    });
+    tempoEl.dec.addEventListener('click', () => setTempo(tempo.bpm - 1));
+    tempoEl.inc.addEventListener('click', () => setTempo(tempo.bpm + 1));
+    tempoEl.tap.addEventListener('click', () => {
+      const r = TEMPO.tapTempo(tempoTaps, performance.now());
+      tempoTaps = r.taps;
+      if (r.bpm !== null) setTempo(r.bpm);
+    });
+    tempoEl.input.addEventListener('input', () => { tempoTyping = true; });
+    tempoEl.input.addEventListener('change', applyField);
+    tempoEl.input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        applyField();
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setTempo(tempo.bpm + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1));
+      }
+    });
+    tempoEl.input.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      setTempo(tempo.bpm + (e.deltaY < 0 ? 1 : -1));
+    }, { passive: false });
+    drawTempo();
+  } else {
+    tempoEl.root.hidden = true;
+  }
 
   let polledFor = null;
+  function syncPolledBypass(open, st) {
+    const by = open && !!st.bypass;
+    if (by !== bypass && performance.now() < bypassHold) return;
+    bypass = by;
+    bypassHold = 0;
+    if (by !== bypassShown) showBypass(by);
+  }
+
+  // ---------- the info button: buffer, CPU, dropouts (host.audio of the same poll) ----------
+  // The overload warning: above 100 % CPU in two reports in a row (a report = a change of host.audio).
+  let infoKey = '';
+  let overloads = 0;
+  function drawInfo(st) {
+    const a = st?.state === 'open' ? st.audio || null : null; // paused or unavailable: dashes
+    const key = a ? JSON.stringify(a) : '';
+    if (key !== infoKey) {
+      infoKey = key;
+      overloads = a && Number(a.load_pct) > 100 ? overloads + 1 : 0;
+    }
+    const pb = globalThis.VEXT?.pluginBuffer;
+    $('pf-info-text').textContent = (a && pb?.text(a)) || 'Buffer — · CPU —';
+    const warn = overloads >= 2 && pb ? 'Overloaded: raise the Buffer size' : '';
+    const w = $('pf-info-warn');
+    w.textContent = warn;
+    w.hidden = !warn;
+    $('pf-info').classList.toggle('is-over', !!warn);
+  }
+
+  function applyPollState(id, st) {
+    if (polledFor !== id) { polledFor = id; gain = null; bypassShown = null; bypassHold = 0; }
+    drawInfo(st);
+    const open = st?.state === 'open';
+    hostOpen = open;
+    instrument = open && !!st.is_instrument;
+    if (!knobDrag && !sending.busy) gain = hostOpen ? st.gain || null : null;
+    const keep = (open && st.no_output_note) || '';
+    if (keep !== standing) {
+      standing = keep;
+      if ($('pf-note').className === 'pf-note') note('');
+    }
+    syncPolledBypass(open, st);
+    syncTempo(id, st);
+    drawControls();
+  }
+
   async function poll() {
     const id = pluginId;
     if (id && !closing && !document.hidden) {
       try {
-        const st = await api(`/api/plugins/${id}/host`, 'GET');
-        if (id === pluginId && !closing) {
-          if (polledFor !== id) { polledFor = id; gain = null; bypassShown = null; bypassHold = 0; }
-          const open = !!(st && st.state === 'open');
-          $('pf-monitor').hidden = !open || !st.native_audition;
-          $('pf-monitor').disabled = !open;
-          monitorOn = open && st.source_kind === 'editor';
-          $('pf-monitor').setAttribute('aria-pressed', String(monitorOn));
-          hostOpen = open && !st.editor_only;
-          instrument = open && !!st.is_instrument;
-          nativeAudition = open && !!st.native_audition;
-          if (!knobDrag && !sending.busy) gain = hostOpen ? st.gain || null : null;
-          const limits = open && Array.isArray(st.native_limitations)
-            ? st.native_limitations.filter(item => item && item.message).map(item => item.message) : [];
-          const baseNote = (open && (st.editor_only ? st.message : st.native_hint || st.no_output_note)) || '';
-          const keep = [baseNote, ...limits].filter(Boolean).join(' ');
-          if (keep !== standing) { standing = keep; if ($('pf-note').className === 'pf-note') note(''); }
-          const by = open && !!st.bypass;
-          if (by === bypass || performance.now() >= bypassHold) {
-            bypass = by;
-            bypassHold = 0;
-            if (by !== bypassShown) showBypass(by);
-          }
-          drawControls();
-        }
-      } catch { /* the backend restarts or the plugin closes: next time */ }
+        const st = await api(hostPath(id), 'GET');
+        if (id === pluginId && !closing) applyPollState(id, st);
+      } catch { drawInfo(null); /* the backend restarts or the plugin closes: next time */ }
     }
     setTimeout(poll, 1000);
   }
@@ -537,7 +792,7 @@
 
   for (const handle of [bar, $('pf-controls')]) {
     handle.addEventListener('pointerdown', async (e) => {
-      if (e.button !== 0 || e.target.closest('button, .pf-knob') || mode === 'fullscreen' || closing) return;
+      if (e.button !== 0 || e.target.closest('button, input, .pf-knob') || closing) return;
       try { handle.setPointerCapture(e.pointerId); } catch { /* released already */ }
       const d = drag = {
         id: e.pointerId, sx: e.screenX, sy: e.screenY, dpr: window.devicePixelRatio || 1,
@@ -559,8 +814,4 @@
     handle.addEventListener('pointercancel', endDrag);
     handle.addEventListener('lostpointercapture', endDrag);
   }
-
-  bar.addEventListener('dblclick', (e) => {
-    if (!e.target.closest('button, .pf-knob') && !closing) toggle('fullscreen');
-  });
 })();

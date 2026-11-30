@@ -11,7 +11,7 @@
 // window region shows only its client area, which is what gets placed on the
 // frame (see Editor::adopt for why the caption isn't stripped). The frame's page
 // (app/static/plugin-frame.html) draws the title bar (name, Capture menu,
-// minimize, full screen, close) at the top, the dark body the editor sits on,
+// minimize, close) at the top, the dark body the editor sits on,
 // and the control bar at the bottom (IN / OUT knobs, Auto-Balance, Bypass);
 // this file keeps the editor on that body, between the two bars, and the frame
 // inside the main window.
@@ -52,46 +52,52 @@
 // moves the editor window behind the viewport and its window region shows only
 // the part inside it (clip); the bypass overlay covers that visible part.
 // PrintWindow still renders the whole editor (captures are the full editor).
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::webview::{NewWindowResponse, PageLoadEvent};
+use tauri::webview::PageLoadEvent;
 use tauri::{
-    AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
-    WindowEvent,
+    AppHandle, Emitter, Manager, Url, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    Window, WindowEvent,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
-    DWMWA_NCRENDERING_POLICY,
+    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMNCRENDERINGPOLICY,
+    DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_CLOAKED, DWMWA_NCRENDERING_POLICY,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateRectRgn, CreateSolidBrush, DeleteObject,
-    DrawTextW, EndPaint, FillRect, GetWindowRgnBox, InvalidateRect, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SIMPLEREGION, TRANSPARENT,
+    DrawTextW, EndPaint, FillRect, GetWindowRgnBox, InvalidateRect, RedrawWindow, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RDW_ALLCHILDREN,
+    RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, SIMPLEREGION, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
-    EndDeferWindowPos, GetAncestor, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, LoadCursorW, PostMessageW,
-    RegisterClassW, RegisterWindowMessageW, SetCursor, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GA_ROOT, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE,
-    GW_HWNDPREV, HWND_TOP, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATEANDEAT, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
-    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SIZING, WNDCLASSW,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    AllowSetForegroundWindow, BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
+    EndDeferWindowPos, GetAncestor, GetClientRect, GetParent, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    LoadCursorW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
+    SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GA_ROOT,
+    GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HWND_TOP, IDC_ARROW, LWA_ALPHA,
+    MA_NOACTIVATEANDEAT, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SIZING, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 pub const LABEL: &str = "plugin-frame";
 const PAGE: &str = "static/plugin-frame.html";
+// Default container body size when no editor dimensions are known yet (never bars-only).
+const DEFAULT_WIDTH: i32 = 640;
+const DEFAULT_HEIGHT: i32 = 400;
 // The page's title bar (top) and control bar (bottom) heights, in logical px.
 // The page takes them from plugin_frame_info (titleHeight, controlsHeight), so
 // this is the only place they're set.
@@ -108,9 +114,14 @@ const SCROLLBAR: f64 = 12.0;
 // so a plugin's own resize corner drags the frame along: reading another
 // process's window rect costs next to nothing.
 const POLL: Duration = Duration::from_millis(50);
-// Polls after which the frame is shown even if its page never reported loading (3 s).
-const SHOW_ANYWAY_AFTER: u32 = 60;
+// Polls after which the 3 s watchdog logs if the frame is still waiting (never force-shows or reveals).
+const WATCHDOG_AFTER: u32 = 60;
+// To the main page: no frame of the plugin is on screen any more (closed, or hidden by the app).
 const CLOSED_EVENT: &str = "plugin-frame://closed";
+// To the main page: a frame is open (opened, or shown again): the header chip is for it, minimized or not.
+const OPENED_EVENT: &str = "plugin-frame://opened";
+// A frame minimized (its window hidden; the header chip shows it again) or restored.
+const MINIMIZED_EVENT: &str = "plugin-frame://minimized";
 const INFO_EVENT: &str = "plugin-frame://info";
 // To the frame's page: the editor's viewport changed (View, or null: no scroll bars).
 const VIEW_EVENT: &str = "plugin-frame://view";
@@ -122,14 +133,49 @@ const SUBCLASS_ID: usize = 0x7645_7874; // "vExt"
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static WINDOW_GEN: AtomicU64 = AtomicU64::new(0);
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static REVEAL: OnceLock<u32> = OnceLock::new();
+static HOLD: OnceLock<u32> = OnceLock::new();
 static HOTKEY: OnceLock<u32> = OnceLock::new();
+static TRACE_EPOCH: OnceLock<Instant> = OnceLock::new();
+static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn parse_trace_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let s = v.trim();
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("0")
+            && !s.eq_ignore_ascii_case("false")
+            && !s.eq_ignore_ascii_case("off")
+            && !s.eq_ignore_ascii_case("no")
+    })
+}
+
+fn trace_enabled() -> bool {
+    *TRACE_ENABLED.get_or_init(|| parse_trace_flag(std::env::var("VEXT_FRAME_TRACE").ok().as_deref()))
+}
+
+fn trace(event: &str, frame: isize, editor: isize, detail: &str) {
+    if !trace_enabled() {
+        return;
+    }
+    let ms = TRACE_EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[plugin-frame] t={ms:.3}ms event={event} frame=0x{frame:x} editor=0x{editor:x} {detail}"
+    );
+}
 
 // The message the worker uncloaks a held editor on (host_worker.REVEAL_MESSAGE:
 // same name, so the same id system-wide).
 fn reveal_message() -> u32 {
     *REVEAL.get_or_init(|| unsafe { RegisterWindowMessageW(w!("VEXT.RevealEditor")) })
+}
+
+// The message the worker re-cloaks an existing editor on before Patcher re-open
+// (host_worker.HOLD_MESSAGE: same name, so the same id system-wide).
+fn hold_message() -> u32 {
+    *HOLD.get_or_init(|| unsafe { RegisterWindowMessageW(w!("VEXT.HoldEditor")) })
 }
 
 // What the worker posts to the frame for a key VEXT keeps from the plugin
@@ -139,17 +185,95 @@ fn hotkey_message() -> u32 {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Space {
     seq: u64,
+    instance_id: Option<i64>,
+}
+
+// Frames whose last relayout hid them as minimized (the Minimize half of the transition).
+static MINIMIZED_FRAMES: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+// True once when a frame that was minimized is shown again (its Minimize -> Normal transition).
+// Called by relayout with each applied plan, so the toggle and open commands stay as they are.
+fn left_minimize(frame: isize, minimized: bool) -> bool {
+    let mut set = MINIMIZED_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if minimized {
+        if !set.contains(&frame) {
+            set.push(frame);
+        }
+        false
+    } else {
+        let before = set.len();
+        set.retain(|&h| h != frame);
+        set.len() != before
+    }
+}
+
+// After a minimized frame is shown again. Its editor was hidden with SW_HIDE and a plugin's GUI does
+// not always repaint on show (a black editor until something invalidates it), so its tree is
+// invalidated and repainted now. Only on that transition, not on every relayout. The worker's
+// restart_child_presenters kick is not re-posted here: after a minimize the worker's reveal is
+// already done, so VEXT.RevealEditor would do nothing (reveal() returns early when not active).
+fn repaint_restored(frame: isize, editor: isize, overlay: isize) {
+    if is_window(editor) {
+        unsafe {
+            let _ = RedrawWindow(
+                Some(hwnd(editor)),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+            );
+        }
+        trace("restore", frame, editor, "repaint=editor");
+    }
+    if is_window(overlay) {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd(overlay)), None, true);
+        }
+    }
 }
 
 // Asks the editor's worker to show it (no-op for an editor that isn't held).
-fn post_reveal(editor: isize) {
+fn post_reveal(frame: isize, editor: isize) {
     if is_window(editor) {
         unsafe {
             let _ = PostMessageW(Some(hwnd(editor)), reveal_message(), WPARAM(0), LPARAM(0));
         }
+        trace("reveal", frame, editor, "posted=VEXT.RevealEditor");
     }
+}
+
+// Asks the editor's worker to re-cloak and re-arm holding before re-adopting.
+fn post_hold(frame: isize, editor: isize) -> bool {
+    if !is_window(editor) {
+        return false;
+    }
+    let h = hwnd(editor);
+    let ok = unsafe {
+        if IsHungAppWindow(h).as_bool() {
+            false
+        } else {
+            let mut result = 0usize;
+            SendMessageTimeoutW(
+                h,
+                hold_message(),
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                200,
+                Some(&mut result),
+            )
+            .0 != 0
+        }
+    };
+    if !ok {
+        unsafe {
+            let _ = PostMessageW(Some(h), hold_message(), WPARAM(0), LPARAM(0));
+        }
+    }
+    trace("hold", frame, editor, &format!("sync_ok={ok}"));
+    ok
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -157,7 +281,14 @@ fn post_reveal(editor: isize) {
 pub enum Mode {
     Normal,
     Minimize,
-    Fullscreen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameStatus {
+    Loading,
+    Ready,
+    Hung,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -176,32 +307,38 @@ struct Editor {
     owner: isize,
     // Its client area's size in the normal mode (the part that shows).
     size: (i32, i32),
-    // Had a sizing border: full screen gives it the whole body.
+    // Had a sizing border: it can be resized in the normal mode.
     resizable: bool,
 }
 
 struct Frame {
     gen: u64,
+    win_gen: u64,
     plugin_id: i64,
+    patcher: bool,
+    hidden: bool,
     name: String,
     window: WebviewWindow,
     hwnd: isize,
-    editor: Editor,
+    editor: Option<Editor>,
+    pending_size: (i32, i32),
+    status: FrameStatus,
     mode: Mode,
     // The frame content's top-left relative to the main client area's (normal and
     // minimized), so it follows the main window when that moves.
     offset: (i32, i32),
-    // Full screen: the size the editor settled on (None: not asked yet).
-    fit: Option<(i32, i32)>,
-    // The page has loaded, so the frame is on screen.
+    // The page has loaded, so the frame container is on screen.
     shown: bool,
+    // When the frame container became visible on screen (WebView2 needs a moment to
+    // composite its chrome before the native plugin HWND is uncloaked inside it).
+    shown_at: Option<Instant>,
     // The editor was put on top of the frame once it showed.
     raised: bool,
     // The editor's style change was applied (SWP_FRAMECHANGED).
     framed: bool,
     // Where the editor's client area was last put, to notice the plugin resizing it.
     placed: Option<Rect>,
-    // The editor was told to show (it may have been held off the screen until placed).
+    // The editor was adopted, verified inside the frame, and told to show.
     revealed: bool,
     // The plugin is bypassed: a dark, click-blocking overlay covers the editor
     // (overlay: its window, made the first time; 0 = none yet).
@@ -232,8 +369,14 @@ pub struct View {
 }
 
 #[derive(Default)]
+struct FrameStore {
+    frames: HashMap<String, Frame>,
+    ready_pages: HashMap<String, u64>,
+}
+
+#[derive(Default)]
 pub struct Frames {
-    frame: Mutex<Option<Frame>>,
+    store: Mutex<FrameStore>,
     // Serializes plugin_frame_open: two creations would collide on the label.
     open: tauri::async_runtime::Mutex<()>,
 }
@@ -242,8 +385,10 @@ pub struct Frames {
 #[serde(rename_all = "camelCase")]
 pub struct FrameInfo {
     plugin_id: i64,
+    instance_id: Option<i64>,
     name: String,
     mode: Mode,
+    status: FrameStatus,
     title_height: f64,
     controls_height: f64,
     scrollbar: f64,
@@ -259,11 +404,59 @@ pub struct FrameInfo {
 #[serde(rename_all = "camelCase")]
 struct Closed {
     plugin_id: i64,
+    instance_id: Option<i64>,
+    patcher: bool,
 }
 
 #[derive(Clone, Serialize)]
 pub struct Toggled {
     mode: Mode,
+}
+
+// The minimized state for the main window's header chip (plugin-frame://minimized,
+// and plugin_frame_minimized). `minimized: false`: the chip goes.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Minimized {
+    minimized: bool,
+    name: String,
+    plugin_id: i64,
+    instance_id: Option<i64>,
+    patcher: bool,
+}
+
+fn minimized_of(f: &Frame) -> Minimized {
+    Minimized {
+        minimized: f.mode == Mode::Minimize,
+        name: f.name.clone(),
+        plugin_id: f.plugin_id,
+        instance_id: f.patcher.then_some(f.plugin_id),
+        patcher: f.patcher,
+    }
+}
+
+// The label of the frame most recently opened that is on screen or minimized (not hidden by the app).
+fn newest_label(app: &AppHandle) -> Option<String> {
+    app.state::<Frames>()
+        .store
+        .lock()
+        .unwrap()
+        .frames
+        .iter()
+        .filter(|(_, f)| !f.hidden)
+        .max_by_key(|(_, f)| f.gen)
+        .map(|(label, _)| label.clone())
+}
+
+// The label of the frame that is minimized, if one is.
+fn minimized_label(app: &AppHandle) -> Option<String> {
+    app.state::<Frames>()
+        .store
+        .lock()
+        .unwrap()
+        .frames
+        .iter()
+        .find_map(|(label, f)| (f.mode == Mode::Minimize).then(|| label.clone()))
 }
 
 // ---------- Win32 helpers ----------
@@ -370,6 +563,132 @@ fn check_editor(raw: isize) -> Result<(), String> {
     Ok(())
 }
 
+// Lets the plugin's process bring its own windows (login dialogs, alerts) to the
+// front: its SetForegroundWindow / toFront is otherwise denied while VEXT is
+// the foreground process. The permission is one-shot, so the frame renews it
+// on every activation.
+fn allow_worker_foreground(raw: isize) {
+    if !is_window(raw) {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd(raw), Some(&mut pid));
+        if pid != 0 && pid != std::process::id() {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+}
+
+fn is_cloaked(raw: isize) -> bool {
+    if !is_window(raw) {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd(raw),
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+fn expected_size_or_default(
+    width: Option<f64>,
+    height: Option<f64>,
+    client_size: Option<(i32, i32)>,
+) -> (i32, i32) {
+    let w = width.unwrap_or(0.0).round() as i32;
+    let h = height.unwrap_or(0.0).round() as i32;
+    if w > 0 && h > 0 {
+        return (w, h);
+    }
+    if let Some((cw, ch)) = client_size {
+        if cw > 0 && ch > 0 {
+            return (cw, ch);
+        }
+    }
+    (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+}
+
+fn expected_editor_size(width: Option<f64>, height: Option<f64>, editor: Option<isize>) -> (i32, i32) {
+    let client_size = editor
+        .filter(|&raw| is_window(raw))
+        .and_then(client_rect)
+        .map(|r| (r.w, r.h));
+    expected_size_or_default(width, height, client_size)
+}
+
+fn rect_inside(inner: Rect, outer: Rect) -> bool {
+    inner.w > 0
+        && inner.h > 0
+        && outer.w > 0
+        && outer.h > 0
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.w <= outer.x + outer.w
+        && inner.y + inner.h <= outer.y + outer.h
+}
+
+fn rect_verified(frame_client: Rect, editor_client: Rect, viewport: Rect, clipped: bool) -> bool {
+    let Some(vis) = intersect(editor_client, viewport) else {
+        return false;
+    };
+    if !rect_inside(vis, frame_client) {
+        return false;
+    }
+    if editor_client.w <= viewport.w && editor_client.h <= viewport.h {
+        rect_inside(editor_client, frame_client)
+    } else {
+        clipped
+    }
+}
+
+fn verify_adopted(frame_hwnd: isize, editor_hwnd: isize, viewport: Rect) -> bool {
+    if !is_window(frame_hwnd) || !is_window(editor_hwnd) {
+        trace("verify", frame_hwnd, editor_hwnd, "ok=false reason=invalid_window");
+        return false;
+    }
+    let f = hwnd(frame_hwnd);
+    let e = hwnd(editor_hwnd);
+    let vis_frame = unsafe { IsWindowVisible(f).as_bool() };
+    let hung = unsafe { IsHungAppWindow(e).as_bool() };
+    if !vis_frame || hung {
+        trace(
+            "verify",
+            frame_hwnd,
+            editor_hwnd,
+            &format!("ok=false vis_frame={vis_frame} hung={hung}"),
+        );
+        return false;
+    }
+    let owner = unsafe { GetWindow(e, GW_OWNER).ok().map_or(0, |h| h.0 as isize) };
+    let parent = unsafe { GetParent(e).ok().map_or(0, |h| h.0 as isize) };
+    let hwnd_parent = unsafe { GetWindowLongPtrW(e, GWLP_HWNDPARENT) };
+    let owned = owner == frame_hwnd || parent == frame_hwnd || hwnd_parent == frame_hwnd;
+    let (Some(fc), Some(ec)) = (client_rect(frame_hwnd), client_rect(editor_hwnd)) else {
+        trace("verify", frame_hwnd, editor_hwnd, "ok=false reason=no_client_rect");
+        return false;
+    };
+    let mut rgn = RECT::default();
+    let clipped = unsafe { GetWindowRgnBox(e, &mut rgn) == SIMPLEREGION };
+    let in_frame = rect_verified(fc, ec, viewport, clipped);
+    let ok = owned && in_frame;
+    trace(
+        "verify",
+        frame_hwnd,
+        editor_hwnd,
+        &format!(
+            "ok={ok} owned={owned} owner=0x{owner:x} parent=0x{parent:x} fc={fc:?} ec={ec:?} vp={viewport:?}"
+        ),
+    );
+    ok
+}
+
 impl Editor {
     // Takes the editor into the frame: owned by it, out of the taskbar, no
     // minimize/maximize boxes. Nothing that changes its geometry: its caption
@@ -378,7 +697,12 @@ impl Editor {
     // window's border only when it resizes the window itself, so it went on
     // subtracting the old caption and borders from every size it was given
     // (iZotope Insight 2: 886x611 of plugin in a 902x650 window).
-    unsafe fn adopt(raw: isize, frame: isize, fallback: (i32, i32)) -> Result<Editor, String> {
+    unsafe fn adopt(
+        raw: isize,
+        frame: isize,
+        fallback: (i32, i32),
+        original: Option<(u32, u32, isize)>,
+    ) -> Result<Editor, String> {
         let h = hwnd(raw);
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
@@ -391,20 +715,31 @@ impl Editor {
         if size.0 <= 0 || size.1 <= 0 {
             return Err("the plugin's window has no size yet".into());
         }
-        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
-        let ex_style = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-        let owner = GetWindowLongPtrW(h, GWLP_HWNDPARENT);
+        let cur_style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let cur_ex_style = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let cur_owner = GetWindowLongPtrW(h, GWLP_HWNDPARENT);
+        let (style, ex_style, owner) = original.unwrap_or((cur_style, cur_ex_style, cur_owner));
         SetWindowLongPtrW(h, GWLP_HWNDPARENT, frame);
+        allow_worker_foreground(raw);
+        let new_style = cur_style & !(WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0;
+        let new_ex_style = cur_ex_style & !(WS_EX_APPWINDOW | WS_EX_TOOLWINDOW).0;
         // Applied by the first layout (SWP_FRAMECHANGED); neither changes the client area.
-        SetWindowLongPtrW(
-            h,
-            GWL_STYLE,
-            (style & !(WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0) as isize,
-        );
-        SetWindowLongPtrW(h, GWL_EXSTYLE, (ex_style & !WS_EX_APPWINDOW.0) as isize);
+        SetWindowLongPtrW(h, GWL_STYLE, new_style as isize);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex_style as isize);
         // A region only clips the caption once DWM no longer draws it (with
         // DWM's frame the region was dropped or ignored); clip() sets it next.
         set_nc_rendering(h, DWMNCRP_DISABLED);
+        let set_owner = GetWindow(h, GW_OWNER).ok().map_or(0, |w| w.0 as isize);
+        let set_parent = GetParent(h).ok().map_or(0, |w| w.0 as isize);
+        trace(
+            "adopt",
+            frame,
+            raw,
+            &format!(
+                "owner=0x{set_owner:x} parent=0x{set_parent:x} style=0x{new_style:x} exstyle=0x{new_ex_style:x} size={}x{}",
+                size.0, size.1
+            ),
+        );
         Ok(Editor {
             hwnd: raw,
             style,
@@ -416,22 +751,22 @@ impl Editor {
     }
 
     // Gives a still-open editor its own window back (owner, region, boxes),
-    // where it is. Nothing to do once it's gone.
+    // kept hidden so it is never shown outside a VEXT frame at an unplaced spot.
     unsafe fn release(&self) {
         if !is_window(self.hwnd) {
             return;
         }
-        post_reveal(self.hwnd); // never left held off the screen
         let h = hwnd(self.hwnd);
+        let _ = ShowWindow(h, SW_HIDE);
         let _ = SetWindowRgn(h, None, true);
         set_nc_rendering(h, DWMNCRP_USEWINDOWSTYLE);
-        let visible = GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_VISIBLE.0;
-        SetWindowLongPtrW(
-            h,
-            GWL_STYLE,
-            ((self.style & !WS_VISIBLE.0) | visible) as isize,
-        );
-        SetWindowLongPtrW(h, GWL_EXSTYLE, self.ex_style as isize);
+        let rel_ex = if self.owner == 0 {
+            (self.ex_style | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0
+        } else {
+            self.ex_style
+        };
+        SetWindowLongPtrW(h, GWL_STYLE, (self.style & !WS_VISIBLE.0) as isize);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, rel_ex as isize);
         SetWindowLongPtrW(h, GWLP_HWNDPARENT, self.owner);
         let _ = SetWindowPos(
             h,
@@ -440,12 +775,7 @@ impl Editor {
             0,
             0,
             0,
-            SWP_FRAMECHANGED
-                | SWP_NOMOVE
-                | SWP_NOSIZE
-                | SWP_NOZORDER
-                | SWP_NOACTIVATE
-                | SWP_SHOWWINDOW,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }
@@ -535,6 +865,8 @@ struct Plan {
     // The bypass overlay (0 = none) and whether it shows (over the editor's visible part).
     overlay: isize,
     overlay_on: bool,
+    // Minimized: the frame, its overlay and its editor are hidden (the plugin keeps running).
+    minimized: bool,
 }
 
 // The frame's fixed parts, physical px at the frame's DPI.
@@ -618,7 +950,7 @@ fn body(ew: i32, eh: i32, max_w: i32, max_h: i32, min_w: i32, sb: i32) -> Body {
 // and drops the body.
 fn frame_size(f: &Frame, client: Rect) -> (i32, i32) {
     let c = chrome(f);
-    let (ew, eh) = f.editor.size;
+    let (ew, eh) = f.editor.as_ref().map_or(f.pending_size, |e| e.size);
     let b = body(ew, eh, client.w, client.h - c.bars(), c.min_w, c.sb);
     (
         b.w,
@@ -636,43 +968,21 @@ fn plan(f: &Frame, client: Rect) -> Plan {
     let c = chrome(f);
     let title = c.title;
     let max_h = (client.h - c.bars()).max(1);
+    let ed_size = f.editor.as_ref().map_or(f.pending_size, |e| e.size);
+    let ed_hwnd = f.editor.as_ref().map_or(0, |e| e.hwnd);
     // The frame's content rect, the editor's size and the body it goes on.
-    let (content, (ew, eh), b) = match f.mode {
-        Mode::Fullscreen => {
-            // The whole client area; the editor centered on the body (between
-            // the two bars), as big as the body if it can be resized; scroll
-            // bars if it still doesn't fit.
-            let size = f.fit.unwrap_or(if f.editor.resizable {
-                (client.w, max_h)
-            } else {
-                f.editor.size
-            });
-            let b = body(size.0, size.1, client.w, max_h, client.w, c.sb);
-            (
-                client,
-                size,
-                Body {
-                    w: client.w,
-                    h: max_h,
-                    ..b
-                },
-            )
-        }
-        _ => {
-            let (ew, eh) = f.editor.size;
-            let b = body(ew, eh, client.w, max_h, c.min_w, c.sb);
-            let (w, h) = (
-                b.w,
-                if f.mode == Mode::Minimize {
-                    c.bars()
-                } else {
-                    c.bars() + b.h
-                },
-            );
-            let (x, y) = clamp(client, client.x + f.offset.0, client.y + f.offset.1, w, h);
-            (Rect { x, y, w, h }, (ew, eh), b)
-        }
-    };
+    let (ew, eh) = ed_size;
+    let b = body(ew, eh, client.w, max_h, c.min_w, c.sb);
+    let (w, h) = (
+        b.w,
+        if f.mode == Mode::Minimize {
+            c.bars()
+        } else {
+            c.bars() + b.h
+        },
+    );
+    let (x, y) = clamp(client, client.x + f.offset.0, client.y + f.offset.1, w, h);
+    let content = Rect { x, y, w, h };
     let (view_w, view_h) = b.view(c.sb);
     let viewport = Rect {
         x: content.x,
@@ -686,7 +996,7 @@ fn plan(f: &Frame, client: Rect) -> Plan {
     );
     let shows = f.mode != Mode::Minimize;
     // Centered where it's smaller than the viewport.
-    let editor_rect = shows.then_some(Rect {
+    let editor_rect = (shows && ed_hwnd != 0).then_some(Rect {
         x: viewport.x + ((view_w - ew) / 2).max(0) - scroll.0,
         y: viewport.y + ((view_h - eh) / 2).max(0) - scroll.1,
         w: ew,
@@ -706,7 +1016,7 @@ fn plan(f: &Frame, client: Rect) -> Plan {
     Plan {
         gen: f.gen,
         frame: f.hwnd,
-        editor: f.editor.hwnd,
+        editor: ed_hwnd,
         frame_rect: Rect {
             x: content.x - l,
             y: content.y - t,
@@ -719,24 +1029,83 @@ fn plan(f: &Frame, client: Rect) -> Plan {
         view,
         show: f.shown,
         raise: f.shown && !f.raised,
-        frame_changed: !f.framed,
-        reveal: f.shown && !f.revealed && editor_rect.is_some(),
+        frame_changed: ed_hwnd != 0 && !f.framed,
+        reveal: f.shown && !f.revealed && ed_hwnd != 0 && editor_rect.is_some(),
         overlay: f.overlay,
-        overlay_on: f.bypassed && f.shown && editor_rect.is_some(),
+        overlay_on: f.bypassed && f.shown && ed_hwnd != 0 && editor_rect.is_some(),
+        minimized: f.mode == Mode::Minimize,
     }
 }
 
-// Moves frame and editor together. Returns where the editor's client area
-// ended up.
-fn apply(p: &Plan) -> Option<Rect> {
+fn update_overlay(p: &Plan, editor: HWND, placed: Option<Rect>) {
+    if !is_window(p.overlay) {
+        return;
+    }
+    unsafe {
+        match placed
+            .and_then(|r| intersect(r, p.viewport))
+            .filter(|_| p.overlay_on)
+        {
+            Some(r) => {
+                // Right above the editor: inserted after the window above it
+                // (HWND_TOP left it under its owner, the editor of another process).
+                let above = GetWindow(editor, GW_HWNDPREV)
+                    .ok()
+                    .filter(|h| !h.is_invalid());
+                let (after, z) = match above {
+                    Some(h) if h.0 as isize == p.overlay => (None, SWP_NOZORDER),
+                    Some(h) => (Some(h), SWP_NOACTIVATE),
+                    None => (Some(HWND_TOP), SWP_NOACTIVATE),
+                };
+                let _ = SetWindowPos(
+                    hwnd(p.overlay),
+                    after,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | z,
+                );
+            }
+            None => {
+                let _ = ShowWindow(hwnd(p.overlay), SW_HIDE);
+            }
+        }
+    }
+}
+
+// Moves frame and editor together. Returns (placed_rect, editor_hung).
+// Never reveals the editor here; `relayout` verifies placement first.
+fn apply(p: &Plan) -> (Option<Rect>, bool) {
     unsafe {
         let frame = hwnd(p.frame);
-        let editor = hwnd(p.editor);
-        // Moving a window of another process waits for that process: a
-        // plugin that stopped answering is left where it is.
-        let editor_ok = is_window(p.editor) && !IsHungAppWindow(editor).as_bool();
         let base = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
         let frame_flags = if p.show { base | SWP_SHOWWINDOW } else { base };
+        let f = p.frame_rect;
+        if p.minimized {
+            // Hidden, editor included: the plugin keeps running, and the main window's
+            // header chip restores it. Nothing here may show it again (relayout, watch).
+            if is_window(p.overlay) {
+                let _ = ShowWindow(hwnd(p.overlay), SW_HIDE);
+            }
+            if is_window(p.editor) {
+                let _ = ShowWindow(hwnd(p.editor), SW_HIDE);
+            }
+            let _ = ShowWindow(frame, SW_HIDE);
+            return (None, false);
+        }
+        // While `!p.show`, the container WebView2 page has not finished loading yet:
+        // keep the editor untouched off-screen so it can never appear before its frame.
+        if p.editor == 0 || !p.show {
+            let _ = SetWindowPos(frame, None, f.x, f.y, f.w, f.h, frame_flags);
+            return (None, false);
+        }
+        let editor = hwnd(p.editor);
+        let valid = is_window(p.editor);
+        // Moving a window of another process waits for that process: a
+        // plugin that stopped answering is left where it is (placeholder stays).
+        let hung = valid && IsHungAppWindow(editor).as_bool();
+        let editor_ok = valid && !hung;
         let mut editor_flags = base | SWP_SHOWWINDOW;
         if p.frame_changed {
             editor_flags |= SWP_FRAMECHANGED;
@@ -745,7 +1114,6 @@ fn apply(p: &Plan) -> Option<Rect> {
             .editor_rect
             .filter(|_| editor_ok)
             .map(|c| window_for_client(p.editor, c));
-        let f = p.frame_rect;
         let deferred = (|| -> windows::core::Result<()> {
             let mut dwp = BeginDeferWindowPos(2)?;
             dwp = DeferWindowPos(dwp, frame, None, f.x, f.y, f.w, f.h, frame_flags)?;
@@ -761,7 +1129,16 @@ fn apply(p: &Plan) -> Option<Rect> {
             }
         }
         if !editor_ok {
-            return None;
+            if is_window(p.overlay) {
+                let _ = ShowWindow(hwnd(p.overlay), SW_HIDE);
+            }
+            trace(
+                "place",
+                p.frame,
+                p.editor,
+                &format!("valid={valid} hung={hung} show={} placed=None", p.show),
+            );
+            return (None, hung);
         }
         if p.editor_rect.is_none() {
             let _ = ShowWindow(editor, SW_HIDE);
@@ -787,93 +1164,220 @@ fn apply(p: &Plan) -> Option<Rect> {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
-            if p.reveal {
-                // In place, clipped, above the frame that is now on screen: the worker uncloaks it.
-                post_reveal(p.editor);
-            }
         }
         let placed = client_rect(p.editor);
-        if is_window(p.overlay) {
-            match placed
-                .and_then(|r| intersect(r, p.viewport))
-                .filter(|_| p.overlay_on)
-            {
-                Some(r) => {
-                    // Right above the editor: inserted after the window above it
-                    // (HWND_TOP left it under its owner, the editor of another process).
-                    let above = GetWindow(editor, GW_HWNDPREV)
-                        .ok()
-                        .filter(|h| !h.is_invalid());
-                    let (after, z) = match above {
-                        Some(h) if h.0 as isize == p.overlay => (None, SWP_NOZORDER),
-                        Some(h) => (Some(h), SWP_NOACTIVATE),
-                        None => (Some(HWND_TOP), SWP_NOACTIVATE),
-                    };
-                    let _ = SetWindowPos(
-                        hwnd(p.overlay),
-                        after,
-                        r.x,
-                        r.y,
-                        r.w,
-                        r.h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW | z,
-                    );
-                }
-                None => {
-                    let _ = ShowWindow(hwnd(p.overlay), SW_HIDE);
-                }
-            }
-        }
-        placed
+        trace(
+            "place",
+            p.frame,
+            p.editor,
+            &format!("show={} placed={placed:?} frame_rect={:?}", p.show, p.frame_rect),
+        );
+        update_overlay(p, editor, placed);
+        (placed, false)
     }
 }
 
-fn with_frame<T>(app: &AppHandle, f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
+fn with_frame<T>(app: &AppHandle, label: &str, f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
     let frames = app.state::<Frames>();
-    let mut guard = frames.frame.lock().unwrap();
-    guard.as_mut().map(f)
+    let mut guard = frames.store.lock().unwrap();
+    guard.frames.get_mut(label).map(f)
+}
+
+fn frame_label(instance_id: i64, patcher: bool) -> String {
+    if patcher { format!("plugin-frame-instance-{instance_id}") } else { LABEL.to_string() }
+}
+
+// Whether a webview label belongs to a plugin frame. Any other caller of a command (the
+// main page, whatever its label is) counts as main.
+fn is_frame_label(label: &str) -> bool {
+    label == LABEL || label.starts_with("plugin-frame-instance-")
+}
+
+fn label_for_hwnd(app: &AppHandle, raw: isize) -> Option<String> {
+    app.state::<Frames>().store.lock().unwrap().frames.iter()
+        .find_map(|(label, frame)| (frame.hwnd == raw).then(|| label.clone()))
+}
+
+fn relayout_all(app: &AppHandle) {
+    let labels: Vec<String> = {
+        let frames = app.state::<Frames>();
+        let guard = frames.store.lock().unwrap();
+        guard.frames.keys().cloned().collect()
+    };
+    for label in labels { relayout(app, &label); }
+}
+
+fn hide_or_close(app: &AppHandle, label: &str) {
+    let patcher = with_frame(app, label, |f| {
+        if !f.patcher { return None; }
+        f.hidden = true;
+        f.shown_at = None;
+        f.revealed = false;
+        f.placed = None;
+        f.status = FrameStatus::Loading;
+        f.mode = Mode::Normal; // closed to the app: a minimized one is not minimized any more
+        Some((f.hwnd, f.editor.as_ref().map_or(0, |e| e.hwnd), f.overlay, f.plugin_id))
+    }).flatten();
+    if let Some((frame, editor, overlay, id)) = patcher {
+        announce(app, label);
+        unsafe {
+            let _ = ShowWindow(hwnd(overlay), SW_HIDE);
+            if editor != 0 {
+                let _ = ShowWindow(hwnd(editor), SW_HIDE);
+            }
+            let _ = ShowWindow(hwnd(frame), SW_HIDE);
+        }
+        let _ = app.emit_to("main", CLOSED_EVENT, Closed { plugin_id: id, instance_id: Some(id), patcher: true });
+    } else { close(app, label, None); }
+}
+
+// Mode switches can temporarily hide the Single editor without closing it.
+fn hide_frame(app: &AppHandle, label: &str) {
+    if let Some((frame, editor, overlay, was_min, closed)) = with_frame(app, label, |f| {
+        f.hidden = true;
+        f.shown_at = None;
+        f.revealed = false;
+        f.placed = None;
+        f.status = FrameStatus::Loading;
+        let was_min = f.mode == Mode::Minimize;
+        f.mode = Mode::Normal;
+        let closed = Closed {
+            plugin_id: f.plugin_id,
+            instance_id: f.patcher.then_some(f.plugin_id),
+            patcher: f.patcher,
+        };
+        (f.hwnd, f.editor.as_ref().map_or(0, |e| e.hwnd), f.overlay, was_min, closed)
+    }) {
+        announce(app, label);
+        if was_min {
+            announce_minimized(app, label);
+        }
+        // Hidden by the app: the header chip goes until plugin_frame_open shows it again.
+        let _ = app.emit_to("main", CLOSED_EVENT, closed);
+        unsafe {
+            let _ = ShowWindow(hwnd(overlay), SW_HIDE);
+            if editor != 0 {
+                let _ = ShowWindow(hwnd(editor), SW_HIDE);
+            }
+            let _ = ShowWindow(hwnd(frame), SW_HIDE);
+        }
+    }
+}
+
+fn maybe_verify_and_reveal(app: &AppHandle, label: &str, p: &Plan) {
+    // Wait until the container window itself has been visible long enough for
+    // WebView2 to composite its chrome + "Loading…" placeholder (`watch` retries every 50 ms).
+    let frame_settled = with_frame(app, label, |f| {
+        f.shown_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(120))
+    })
+    .unwrap_or(false);
+    if !frame_settled {
+        return;
+    }
+    unsafe {
+        let _ = DwmFlush();
+    }
+    if !verify_adopted(p.frame, p.editor, p.viewport) {
+        return;
+    }
+    let revealed_now = with_frame(app, label, |f| {
+        if f.gen != p.gen || f.hidden || f.revealed || !f.shown {
+            return false;
+        }
+        f.revealed = true;
+        f.status = FrameStatus::Ready;
+        true
+    });
+    if revealed_now == Some(true) {
+        // The placeholder stays until the editor is uncloaked and has had a
+        // moment to paint; hiding it first showed the frame's black page.
+        post_reveal(p.frame, p.editor);
+        let (app, label, editor) = (app.clone(), label.to_string(), p.editor);
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            while is_window(editor)
+                && is_cloaked(editor)
+                && start.elapsed() < Duration::from_millis(800)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            announce(&app, &label);
+        });
+    }
 }
 
 // Puts frame and editor where the current mode wants them (main thread).
 // A plugin that keeps a size of its own gets the frame fitted around it.
-fn relayout(app: &AppHandle) {
+fn relayout(app: &AppHandle, label: &str) {
+    let mut last_plan: Option<Plan> = None;
+    let mut last_placed: Option<Rect> = None;
+    let mut last_hung = false;
     for _ in 0..3 {
         let Some(client) = main_client() else { return };
-        let Some(p) = with_frame(app, |f| plan(f, client)) else {
+        let Some(p) = with_frame(app, label, |f| (!f.hidden).then(|| plan(f, client))).flatten() else {
             return;
         };
-        let placed = apply(&p);
-        let mut told = None;
-        let again = with_frame(app, |f| {
+        let (placed, hung) = apply(&p);
+        if left_minimize(p.frame, p.minimized) {
+            repaint_restored(p.frame, p.editor, p.overlay);
+        }
+        let mut told_view = None;
+        let mut told_status = false;
+        let again = with_frame(app, label, |f| {
             if f.gen != p.gen {
                 return false;
             }
-            f.framed = true;
+            if p.show && f.shown_at.is_none() {
+                f.shown_at = Some(Instant::now());
+            }
+            if p.editor != 0 && p.show {
+                f.framed = true;
+            }
             f.raised |= p.raise;
-            f.revealed |= p.reveal && placed.is_some();
             f.placed = placed;
             f.scroll = p.scroll;
+            let next_status = if hung {
+                FrameStatus::Hung
+            } else if f.revealed {
+                FrameStatus::Ready
+            } else {
+                FrameStatus::Loading
+            };
+            if f.status != next_status {
+                f.status = next_status;
+                told_status = true;
+            }
             if f.view != p.view {
                 f.view = p.view;
-                told = Some(p.view);
+                told_view = Some(p.view);
             }
             match (p.editor_rect, placed) {
                 (Some(want), Some(got)) if (got.w, got.h) != (want.w, want.h) => {
-                    if f.mode == Mode::Fullscreen {
-                        f.fit = Some((got.w, got.h));
-                    } else {
-                        f.editor.size = (got.w, got.h);
+                    if let Some(ed) = f.editor.as_mut() {
+                        ed.size = (got.w, got.h);
                     }
                     true
                 }
                 _ => false,
             }
         });
-        if let Some(view) = told {
-            let _ = app.emit_to(LABEL, VIEW_EVENT, view);
+        if let Some(view) = told_view {
+            let _ = app.emit_to(label, VIEW_EVENT, view);
         }
+        if told_status {
+            announce(app, label);
+        }
+        last_plan = Some(p);
+        last_placed = placed;
+        last_hung = hung;
         if again != Some(true) {
-            return;
+            break;
+        }
+    }
+    if let Some(p) = last_plan {
+        if p.reveal && !last_hung && last_placed.is_some() {
+            maybe_verify_and_reveal(app, label, &p);
         }
     }
 }
@@ -1002,21 +1506,23 @@ fn destroy_overlay(overlay: isize) {
 // The frame is resizable (its invisible borders) only for a resizable editor in
 // the normal mode (main thread).
 fn sync_resizable(f: &Frame) {
+    let resizable = f.editor.as_ref().is_some_and(|e| e.resizable);
     let _ = f
         .window
-        .set_resizable(f.editor.resizable && f.mode == Mode::Normal);
+        .set_resizable(resizable && f.mode == Mode::Normal);
 }
 
 // WM_SIZING on the frame (main thread): `r` is the window rect the user's drag
 // proposes. The editor is resized to fit it (within the main window), and `r`
 // is changed to fit what the plugin accepted, anchored on the dragged edge.
 // Returns whether `r` was handled.
-fn on_sizing(app: &AppHandle, edge: u32, r: &mut RECT) -> bool {
+fn on_sizing(app: &AppHandle, label: &str, edge: u32, r: &mut RECT) -> bool {
     let Some(client) = main_client() else {
         return false;
     };
-    let Some((frame, editor, c)) = with_frame(app, |f| {
-        (f.mode == Mode::Normal && f.editor.resizable).then(|| (f.hwnd, f.editor.hwnd, chrome(f)))
+    let Some((frame, editor, c)) = with_frame(app, label, |f| {
+        let ed = f.editor.as_ref().filter(|e| e.resizable)?;
+        (f.mode == Mode::Normal).then(|| (f.hwnd, ed.hwnd, chrome(f)))
     })
     .flatten() else {
         return false;
@@ -1073,11 +1579,33 @@ fn on_sizing(app: &AppHandle, edge: u32, r: &mut RECT) -> bool {
     } else {
         r.bottom = r.top + new_h;
     }
-    let _ = with_frame(app, |f| {
-        f.editor.size = (got.w, got.h);
+    let _ = with_frame(app, label, |f| {
+        if let Some(ed) = f.editor.as_mut() {
+            ed.size = (got.w, got.h);
+        }
         f.offset = (r.left + l - client.x, r.top + t - client.y);
     });
     true
+}
+
+// Renews the worker's foreground permission when the frame is activated. The
+// activation can arrive while a command holds the frames lock (a ShowWindow
+// inside it), so the lock is only tried: a missed renewal is retried on the
+// next activation.
+fn renew_foreground_permission(h: HWND) {
+    let Some(app) = APP.get() else { return };
+    let frames = app.state::<Frames>();
+    let editor = match frames.store.try_lock() {
+        Ok(guard) => guard
+            .frames
+            .values()
+            .find(|f| f.hwnd == h.0 as isize)
+            .and_then(|f| f.editor.as_ref().map(|e| e.hwnd)),
+        Err(_) => None,
+    };
+    if let Some(ed) = editor {
+        allow_worker_foreground(ed);
+    }
 }
 
 // The frame window's procedure in front of tao's (SetWindowSubclass; main thread).
@@ -1096,15 +1624,21 @@ unsafe extern "system" fn frame_subclass(
                 SPACE_EVENT,
                 Space {
                     seq: wparam.0 as u64,
+                    instance_id: label_for_hwnd(app, h.0 as isize).and_then(|label| with_frame(app, &label, |f| f.patcher.then_some(f.plugin_id)).flatten()),
                 },
             );
         }
         return LRESULT(0);
     }
+    if msg == WM_ACTIVATE && wparam.0 & 0xFFFF != 0 {
+        renew_foreground_permission(h);
+    }
     if msg == WM_SIZING && lparam.0 != 0 {
         if let Some(app) = APP.get() {
-            if on_sizing(app, wparam.0 as u32, &mut *(lparam.0 as *mut RECT)) {
-                return LRESULT(1);
+            if let Some(label) = label_for_hwnd(app, h.0 as isize) {
+                if on_sizing(app, &label, wparam.0 as u32, &mut *(lparam.0 as *mut RECT)) {
+                    return LRESULT(1);
+                }
             }
         }
     }
@@ -1129,93 +1663,164 @@ fn info(f: &Frame) -> FrameInfo {
     let at = client_rect(f.hwnd).unwrap_or_default();
     FrameInfo {
         plugin_id: f.plugin_id,
+        instance_id: f.patcher.then_some(f.plugin_id),
         name: f.name.clone(),
         mode: f.mode,
+        status: f.status,
         title_height: TITLE_HEIGHT,
         controls_height: CONTROLS_HEIGHT,
         scrollbar: SCROLLBAR,
         view: f.view,
-        resizable: f.editor.resizable,
+        resizable: f.editor.as_ref().is_some_and(|e| e.resizable),
         x: at.x,
         y: at.y,
     }
 }
 
-fn announce(app: &AppHandle) {
-    if let Some(info) = with_frame(app, |f| info(f)) {
-        let _ = app.emit_to(LABEL, INFO_EVENT, info);
+fn announce(app: &AppHandle, label: &str) {
+    if let Some(info) = with_frame(app, label, |f| info(f)) {
+        let _ = app.emit_to(label, INFO_EVENT, info);
+    }
+}
+
+// Tells the main window's header chip the frame's minimized state (call after it changed).
+fn announce_minimized(app: &AppHandle, label: &str) {
+    if let Some(p) = with_frame(app, label, |f| minimized_of(f)) {
+        let _ = app.emit_to("main", MINIMIZED_EVENT, p);
     }
 }
 
 // Closes the frame (with `gen`: only if it's still that one), giving a
-// still-open editor its own window back, and tells the main page.
-fn close(app: &AppHandle, gen: Option<u64>) {
+// still-open editor its own window back (kept hidden), and tells the main page.
+fn close(app: &AppHandle, label: &str, gen: Option<u64>) {
     let frame = {
         let frames = app.state::<Frames>();
-        let mut guard = frames.frame.lock().unwrap();
-        if gen.is_some_and(|g| guard.as_ref().map(|f| f.gen) != Some(g)) {
+        let mut guard = frames.store.lock().unwrap();
+        if gen.is_some_and(|g| guard.frames.get(label).map(|f| f.gen) != Some(g)) {
             return;
         }
-        guard.take()
+        guard.ready_pages.remove(label);
+        guard.frames.remove(label)
     };
     let Some(f) = frame else { return };
     destroy_overlay(f.overlay);
-    unsafe { f.editor.release() };
+    if let Some(ed) = f.editor {
+        unsafe { ed.release() };
+    }
     let _ = f.window.destroy();
     let _ = app.emit_to(
         "main",
         CLOSED_EVENT,
         Closed {
             plugin_id: f.plugin_id,
+            instance_id: f.patcher.then_some(f.plugin_id),
+            patcher: f.patcher,
         },
     );
 }
 
+fn handle_watch_hung(app: &AppHandle, label: &str, gen: u64, hung: bool, status: FrameStatus) {
+    if (hung && status == FrameStatus::Hung) || (!hung && status != FrameStatus::Hung) {
+        return;
+    }
+    let a = app.clone();
+    let key = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        let changed = with_frame(&a, &key, |f| {
+            if f.gen != gen {
+                return false;
+            }
+            f.status = if hung {
+                FrameStatus::Hung
+            } else if f.revealed {
+                FrameStatus::Ready
+            } else {
+                FrameStatus::Loading
+            };
+            true
+        });
+        if changed == Some(true) {
+            announce(&a, &key);
+            if !hung {
+                relayout(&a, &key);
+            }
+        }
+    });
+}
+
 // Watches one editor (one frame generation): closes the frame when the editor
-// window disappears, and refits it when the plugin resizes its editor.
-fn watch(app: AppHandle, gen: u64, editor: isize) {
+// window disappears, tracks hung/recovery state, and refits when resized.
+// The 3 s watchdog logs if still waiting, but never reveals or force-shows.
+fn watch(app: AppHandle, label: String, gen: u64, editor: isize) {
     std::thread::spawn(move || {
         let mut ticks = 0u32;
         loop {
             std::thread::sleep(POLL);
             ticks = ticks.saturating_add(1);
-            let Some((placed, shown, mode)) = with_frame(&app, |f| {
-                (f.gen == gen).then_some((f.placed, f.shown, f.mode))
-            })
-            .flatten() else {
+            let Some((frame_hwnd, placed, shown, revealed, hidden, mode, status)) =
+                with_frame(&app, &label, |f| {
+                    (f.gen == gen).then_some((
+                        f.hwnd,
+                        f.placed,
+                        f.shown,
+                        f.revealed,
+                        f.hidden,
+                        f.mode,
+                        f.status,
+                    ))
+                })
+                .flatten()
+            else {
                 return; // closed, or another editor took the frame
             };
             if !is_window(editor) {
                 let a = app.clone();
-                let _ = app.run_on_main_thread(move || close(&a, Some(gen)));
+                let key = label.clone();
+                let _ = app.run_on_main_thread(move || close(&a, &key, Some(gen)));
                 return;
             }
-            // Its client area: `placed` is where that was put.
+            if hidden {
+                continue;
+            }
+            let hung = unsafe { IsHungAppWindow(hwnd(editor)).as_bool() };
+            handle_watch_hung(&app, &label, gen, hung, status);
+            if ticks == WATCHDOG_AFTER && (!shown || !revealed) {
+                eprintln!(
+                    "[plugin-frame] 3s watchdog: label={label} frame=0x{frame_hwnd:x} editor=0x{editor:x} shown={shown} revealed={revealed} hung={hung} placed={placed:?}"
+                );
+                trace(
+                    "watchdog-3s",
+                    frame_hwnd,
+                    editor,
+                    &format!("label={label} shown={shown} revealed={revealed} hung={hung}"),
+                );
+            }
+            if hung || mode == Mode::Minimize || main_client().is_none() {
+                continue;
+            }
             let now = client_rect(editor);
-            let changed = mode != Mode::Minimize
-                && placed.is_some()
-                && now != placed
-                && main_client().is_some();
-            let late = !shown && ticks == SHOW_ANYWAY_AFTER;
-            if changed || late {
+            let retry_place = placed.is_none();
+            let resized = placed.is_some() && now != placed;
+            let retry_reveal = shown && !revealed && placed.is_some();
+            if retry_place || resized || retry_reveal {
                 let a = app.clone();
+                let key = label.clone();
                 let _ = app.run_on_main_thread(move || {
-                    let ok = with_frame(&a, |f| {
+                    let ok = with_frame(&a, &key, |f| {
                         if f.gen != gen {
                             return false;
                         }
-                        f.shown |= late;
-                        if let Some(r) = client_rect(editor).filter(|_| changed) {
-                            if f.mode == Mode::Fullscreen {
-                                f.fit = Some((r.w, r.h));
-                            } else if f.mode == Mode::Normal {
-                                f.editor.size = (r.w, r.h);
+                        if let Some(r) = client_rect(editor).filter(|_| resized) {
+                            if f.mode == Mode::Normal {
+                                if let Some(ed) = f.editor.as_mut() {
+                                    ed.size = (r.w, r.h);
+                                }
                             }
                         }
                         true
                     });
                     if ok == Some(true) {
-                        relayout(&a);
+                        relayout(&a, &key);
                     }
                 });
             }
@@ -1223,17 +1828,67 @@ fn watch(app: AppHandle, gen: u64, editor: isize) {
     });
 }
 
-fn page_loaded(app: &AppHandle) {
+fn mark_page_ready(store: &mut FrameStore, label: String, win_gen: u64) -> bool {
+    store.ready_pages.insert(label.clone(), win_gen);
+    match store.frames.get_mut(&label) {
+        Some(f) if f.win_gen == win_gen => !std::mem::replace(&mut f.shown, true),
+        _ => false,
+    }
+}
+
+fn page_loaded(app: &AppHandle, label: String, win_gen: u64) {
     let a = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let first = with_frame(&a, |f| !std::mem::replace(&mut f.shown, true));
-        if first == Some(true) {
-            relayout(&a);
+        let (first, frame_hwnd) = {
+            let frames = a.state::<Frames>();
+            let mut guard = frames.store.lock().unwrap();
+            let first = mark_page_ready(&mut guard, label.clone(), win_gen);
+            let hwnd_val = guard.frames.get(&label).map_or(0, |f| f.hwnd);
+            (first, hwnd_val)
+        };
+        trace(
+            "page-load",
+            frame_hwnd,
+            0,
+            &format!("label={label} win_gen={win_gen} first={first}"),
+        );
+        if first {
+            relayout(&a, &label);
         }
     });
 }
 
-fn create_window(app: &AppHandle, plugin_id: i64, name: &str) -> Result<WebviewWindow, String> {
+fn initial_window_geometry(expected: (i32, i32)) -> (f64, f64, Option<(f64, f64)>) {
+    let main = MAIN.load(Ordering::Relaxed);
+    let s = if is_window(main) { scale(main) } else { 1.0 };
+    let bars_phys = ((TITLE_HEIGHT + CONTROLS_HEIGHT) * s).round() as i32;
+    let min_w_phys = (MIN_WIDTH * s).round() as i32;
+    if let Some(c) = main_client() {
+        let max_body_h = (c.h - bars_phys).max(1);
+        let body_w = expected.0.max(min_w_phys).min(c.w);
+        let body_h = expected.1.min(max_body_h).max(1);
+        let win_w = body_w as f64 / s;
+        let win_h = (body_h + bars_phys) as f64 / s;
+        let pos_x = (c.x + ((c.w - body_w) / 2).max(0)) as f64 / s;
+        let pos_y = (c.y + ((c.h - (body_h + bars_phys)) / 2).max(0)) as f64 / s;
+        (win_w, win_h, Some((pos_x, pos_y)))
+    } else {
+        (
+            (expected.0 as f64).max(MIN_WIDTH),
+            (expected.1 as f64).max(100.0) + TITLE_HEIGHT + CONTROLS_HEIGHT,
+            None,
+        )
+    }
+}
+
+fn create_window(
+    app: &AppHandle,
+    label: &str,
+    plugin_id: i64,
+    name: &str,
+    patcher: bool,
+    expected: (i32, i32),
+) -> Result<(WebviewWindow, u64), String> {
     // The main window by its handle: once it holds the browser webview too it
     // is no longer a single-webview window, so get_webview_window("main")
     // finds nothing (and owner() needs one).
@@ -1241,19 +1896,24 @@ fn create_window(app: &AppHandle, plugin_id: i64, name: &str) -> Result<WebviewW
     if !is_window(main) {
         return Err("the main window is gone".into());
     }
-    // id and name in the address too, so the title bar has them on its first paint.
+    let win_gen = WINDOW_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    {
+        app.state::<Frames>().store.lock().unwrap().ready_pages.remove(label);
+    }
+    // id and name in the address too, so the title bar and placeholder have them on first paint.
     let query = Url::parse_with_params(
         "http://x/",
-        &[("id", plugin_id.to_string()), ("name", name.to_string())],
+        &[("id", plugin_id.to_string()), ("name", name.to_string()), ("patcher", patcher.to_string())],
     )
     .ok()
     .and_then(|u| u.query().map(str::to_string))
     .unwrap_or_default();
-    WebviewWindowBuilder::new(
+    let (init_w, init_h, pos) = initial_window_geometry(expected);
+    let mut builder = crate::harden_app_page(WebviewWindowBuilder::new(
         app,
-        LABEL,
+        label,
         WebviewUrl::App(format!("{PAGE}?{query}").into()),
-    )
+    ))
     .title(format!("{name} - VEXT"))
     .decorations(false)
     .shadow(true)
@@ -1263,119 +1923,213 @@ fn create_window(app: &AppHandle, plugin_id: i64, name: &str) -> Result<WebviewW
     .skip_taskbar(true)
     .visible(false)
     .focused(false)
-    .inner_size(MIN_WIDTH, TITLE_HEIGHT + CONTROLS_HEIGHT)
+    .inner_size(init_w, init_h)
     .owner_raw(hwnd(main))
-    .initialization_script(crate::config().init_script())
-    // Identical to every other webview's (see crate::WEBVIEW_ARGS): one WebView2 environment.
-    .additional_browser_args(crate::WEBVIEW_ARGS)
-    // Only its own page: no navigating away, no new windows.
-    .on_navigation(|url| url.host_str() == Some("tauri.localhost"))
-    .on_new_window(|_, _| NewWindowResponse::Deny)
-    .on_page_load(|w, payload| {
+    .on_page_load(move |w, payload| {
         if payload.event() == PageLoadEvent::Finished {
-            page_loaded(w.app_handle());
+            page_loaded(w.app_handle(), w.label().to_string(), win_gen);
         }
-    })
-    .build()
-    .map_err(|e| e.to_string())
+    });
+    if let Some((px, py)) = pos {
+        builder = builder.position(px, py);
+    }
+    let window = builder.build().map_err(|e| e.to_string())?;
+    let frame_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    trace(
+        "create",
+        frame_hwnd,
+        0,
+        &format!("label={label} win_gen={win_gen} size={}x{}", expected.0, expected.1),
+    );
+    Ok((window, win_gen))
 }
 
-// Hands the editor to the frame window (main thread).
-fn attach(
-    app: &AppHandle,
+struct AttachArgs {
     window: WebviewWindow,
+    win_gen: u64,
     frame_hwnd: isize,
     plugin_id: i64,
+    patcher: bool,
     name: String,
-    editor: isize,
-    fallback: (i32, i32),
-) -> Result<(), String> {
-    check_editor(editor)?;
-    let old = {
+    editor: Option<isize>,
+    expected: (i32, i32),
+}
+
+fn attach_pending(old: Option<Frame>, args: AttachArgs, gen: u64, page_ready: bool) -> Frame {
+    let (offset, shown, shown_at) = match old {
+        Some(o) => {
+            destroy_overlay(o.overlay);
+            if let Some(ed) = o.editor {
+                unsafe { ed.release() };
+            }
+            let keep_at = (!o.hidden).then_some(o.shown_at).flatten();
+            (o.offset, o.shown || page_ready, keep_at)
+        }
+        None => {
+            let off = main_client().map_or((40, 40), |c| {
+                let b_w = args.expected.0.max(MIN_WIDTH as i32).min(c.w);
+                let b_h = args.expected.1.min((c.h - (TITLE_HEIGHT + CONTROLS_HEIGHT) as i32).max(1));
+                (((c.w - b_w) / 2).max(0), ((c.h - b_h - (TITLE_HEIGHT + CONTROLS_HEIGHT) as i32) / 2).max(0))
+            });
+            (off, page_ready, None)
+        }
+    };
+    Frame {
+        gen,
+        win_gen: args.win_gen,
+        plugin_id: args.plugin_id,
+        patcher: args.patcher,
+        hidden: false,
+        name: args.name,
+        window: args.window,
+        hwnd: args.frame_hwnd,
+        editor: None,
+        pending_size: args.expected,
+        status: FrameStatus::Loading,
+        mode: Mode::Normal,
+        offset,
+        shown,
+        shown_at,
+        raised: false,
+        framed: false,
+        placed: None,
+        revealed: false,
+        bypassed: false,
+        overlay: 0,
+        scroll: (0, 0),
+        view: None,
+    }
+}
+
+fn attach_editor(
+    old: Option<Frame>,
+    args: AttachArgs,
+    ed: isize,
+    gen: u64,
+    page_ready: bool,
+) -> Result<Frame, String> {
+    let reused = old.is_some();
+    let same_editor = old
+        .as_ref()
+        .and_then(|o| o.editor.as_ref())
+        .filter(|e| e.hwnd == ed)
+        .map(|e| (e.style, e.ex_style, e.owner));
+    let already_live = old.as_ref().is_some_and(|o| {
+        o.editor.as_ref().is_some_and(|e| e.hwnd == ed) && !o.hidden && o.revealed
+    });
+    if already_live {
+        let o = old.expect("checked above");
+        return Ok(Frame {
+            gen,
+            win_gen: args.win_gen,
+            plugin_id: args.plugin_id,
+            hidden: false,
+            name: args.name,
+            shown: o.shown || page_ready,
+            view: None,
+            ..o
+        });
+    }
+    if same_editor.is_some() || !is_cloaked(ed) {
+        // Re-cloak and re-arm holding before re-parenting so the editor
+        // is never visible outside its container during re-adoption.
+        let _ = post_hold(args.frame_hwnd, ed);
+    }
+    let prev_offset_shown = old.as_ref().map(|o| (o.offset, o.shown, (!o.hidden).then_some(o.shown_at).flatten()));
+    if let Some(o) = old {
+        destroy_overlay(o.overlay);
+        if same_editor.is_none() {
+            if let Some(prev_ed) = o.editor {
+                unsafe { prev_ed.release() };
+            }
+        }
+    }
+    let taken = match unsafe { Editor::adopt(ed, args.frame_hwnd, args.expected, same_editor) } {
+        Ok(e) => e,
+        Err(err) => {
+            if reused {
+                let _ = args.window.destroy();
+            }
+            return Err(err);
+        }
+    };
+    let mut f = Frame {
+        gen,
+        win_gen: args.win_gen,
+        plugin_id: args.plugin_id,
+        patcher: args.patcher,
+        hidden: false,
+        name: args.name,
+        window: args.window,
+        hwnd: args.frame_hwnd,
+        editor: Some(taken),
+        pending_size: args.expected,
+        status: FrameStatus::Loading,
+        mode: Mode::Normal,
+        offset: (0, 0),
+        shown: page_ready,
+        shown_at: None,
+        raised: false,
+        framed: false,
+        placed: None,
+        revealed: false,
+        bypassed: false,
+        overlay: 0,
+        scroll: (0, 0),
+        view: None,
+    };
+    match prev_offset_shown {
+        Some((off, sh, at)) => {
+            f.offset = off;
+            f.shown = sh || page_ready;
+            f.shown_at = at;
+        }
+        None => {
+            f.offset = main_client().map_or((40, 40), |c| {
+                let (w, h) = frame_size(&f, c);
+                (((c.w - w) / 2).max(0), ((c.h - h) / 2).max(0))
+            });
+        }
+    }
+    Ok(f)
+}
+
+// Hands the editor (or pending container) to the frame window (main thread).
+fn attach(app: &AppHandle, args: AttachArgs) -> Result<(), String> {
+    if let Some(ed) = args.editor {
+        check_editor(ed)?;
+    }
+    let label = args.window.label().to_string();
+    let (old, page_ready) = {
         let frames = app.state::<Frames>();
-        let mut guard = frames.frame.lock().unwrap();
-        guard.take()
+        let mut guard = frames.store.lock().unwrap();
+        let ready = guard.ready_pages.get(&label).copied() == Some(args.win_gen);
+        (guard.frames.remove(&label), ready)
     };
     let reused = old.is_some();
     if reused {
-        let _ = window.set_title(&format!("{name} - VEXT"));
+        let _ = args.window.set_title(&format!("{} - VEXT", args.name));
     }
     let gen = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-    let frame = match old {
-        // The same editor again (the page re-sent it): nothing changes but
-        // the name and the watcher.
-        Some(o) if o.editor.hwnd == editor => Frame {
-            gen,
-            plugin_id,
-            name,
-            placed: None,
-            view: None,
-            ..o
-        },
-        o => {
-            if let Some(o) = &o {
-                destroy_overlay(o.overlay);
-                unsafe { o.editor.release() };
-            }
-            let taken = match unsafe { Editor::adopt(editor, frame_hwnd, fallback) } {
-                Ok(e) => e,
-                Err(err) => {
-                    if reused {
-                        // The old editor is out and the new one can't come in.
-                        let _ = window.destroy();
-                    }
-                    return Err(err);
-                }
-            };
-            let mut frame = Frame {
-                gen,
-                plugin_id,
-                name,
-                window,
-                hwnd: frame_hwnd,
-                editor: taken,
-                mode: Mode::Normal,
-                offset: (0, 0),
-                fit: None,
-                shown: false,
-                raised: false,
-                framed: false,
-                placed: None,
-                revealed: false,
-                bypassed: false,
-                overlay: 0,
-                scroll: (0, 0),
-                view: None,
-            };
-            match o {
-                // Another plugin in the same frame: same place, normal mode.
-                Some(o) => {
-                    frame.offset = o.offset;
-                    frame.shown = o.shown;
-                }
-                // A new frame starts centered on the main window.
-                None => {
-                    frame.offset = main_client().map_or((40, 40), |c| {
-                        let (w, h) = frame_size(&frame, c);
-                        (((c.w - w) / 2).max(0), ((c.h - h) / 2).max(0))
-                    });
-                }
-            }
-            frame
-        }
+    let editor_hwnd = args.editor;
+    let frame = match editor_hwnd {
+        None => attach_pending(old, args, gen, page_ready),
+        Some(ed) => attach_editor(old, args, ed, gen, page_ready)?,
     };
     // WM_SIZING for resizing by the frame's edges (installed once per frame window;
     // only the window's own thread may subclass it: this is the main thread).
     unsafe {
-        let _ = SetWindowSubclass(hwnd(frame_hwnd), Some(frame_subclass), SUBCLASS_ID, 0);
+        let _ = SetWindowSubclass(hwnd(frame.hwnd), Some(frame_subclass), SUBCLASS_ID, 0);
     }
     sync_resizable(&frame);
-    *app.state::<Frames>().frame.lock().unwrap() = Some(frame);
-    relayout(app);
+    app.state::<Frames>().store.lock().unwrap().frames.insert(label.clone(), frame);
+    relayout(app, &label);
     if reused {
-        announce(app);
+        announce(app, &label);
     }
-    watch(app.clone(), gen, editor);
+    if let Some(ed) = editor_hwnd {
+        watch(app.clone(), label, gen, ed);
+    }
     Ok(())
 }
 
@@ -1386,62 +2140,112 @@ pub async fn plugin_frame_open(
     app: AppHandle,
     plugin_id: i64,
     name: String,
-    hwnd: i64,
+    hwnd: Option<i64>,
     width: Option<f64>,
     height: Option<f64>,
+    mode: Option<String>,
 ) -> Result<(), String> {
+    let patcher = mode.as_deref() == Some("patcher");
+    let label = frame_label(plugin_id, patcher);
     let frames = app.state::<Frames>();
     let _serial = frames.open.lock().await;
-    let editor = hwnd as isize;
-    check_editor(editor)?;
-    let existing = with_frame(&app, |f| f.window.clone());
-    let window = match existing {
-        Some(w) => w,
+    let editor = hwnd.filter(|&h| h != 0).map(|h| h as isize);
+    if let Some(ed) = editor {
+        check_editor(ed)?;
+    }
+    let expected = expected_editor_size(width, height, editor);
+    let existing = with_frame(&app, &label, |f| (f.window.clone(), f.win_gen));
+    let (window, win_gen) = match existing {
+        Some(pair) => pair,
         None => {
-            // A frame closed a moment ago may still be on its way out.
-            for _ in 0..40 {
-                if app.get_webview_window(LABEL).is_none() {
-                    break;
+            // A frame closed a moment ago may still be on its way out. Waited for on a
+            // blocking thread: an async command must not sleep on the runtime.
+            let closing = app.clone();
+            let closing_label = label.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                for _ in 0..40 {
+                    if closing.get_webview_window(&closing_label).is_none() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            create_window(&app, plugin_id, &name)?
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            create_window(&app, &label, plugin_id, &name, patcher, expected)?
         }
     };
     let frame_hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-    let fallback = (
-        width.unwrap_or(0.0).round() as i32,
-        height.unwrap_or(0.0).round() as i32,
-    );
+    // Opened again: shown at once, not minimized. The chip's minimized state is ended for it.
+    let note = Minimized {
+        minimized: false,
+        name: name.clone(),
+        plugin_id,
+        instance_id: patcher.then_some(plugin_id),
+        patcher,
+    };
+    let reopen = label.clone();
     let result = on_main(&app, move |app| {
-        attach(app, window, frame_hwnd, plugin_id, name, editor, fallback)
+        let was_min = with_frame(app, &reopen, |f| {
+            let was = f.mode == Mode::Minimize;
+            f.mode = Mode::Normal;
+            f.raised = false; // on top when shown
+            was
+        })
+        .unwrap_or(false);
+        let r = attach(
+            app,
+            AttachArgs {
+                window,
+                win_gen,
+                frame_hwnd,
+                plugin_id,
+                patcher,
+                name,
+                editor,
+                expected,
+            },
+        );
+        if r.is_ok() {
+            let _ = app.emit_to("main", OPENED_EVENT, note.clone());
+        }
+        if was_min {
+            let _ = app.emit_to("main", MINIMIZED_EVENT, note);
+        }
+        r
     })
     .await?;
-    if result.is_err() && with_frame(&app, |_| ()).is_none() {
+    if result.is_err() && with_frame(&app, &label, |_| ()).is_none() {
         // Nothing went into a new window: don't leave it behind.
-        if let Some(w) = app.get_webview_window(LABEL) {
+        if let Some(w) = app.get_webview_window(&label) {
             let _ = w.destroy();
         }
     }
     result
 }
 
+// A Webview, not a Window: the main page is a webview of the main window, which also holds
+// the browser's webview, so it is not a WebviewWindow (the command would be refused).
 #[tauri::command]
-pub async fn plugin_frame_close(app: AppHandle) -> Result<(), String> {
-    on_main(&app, |app| close(app, None)).await
+pub async fn plugin_frame_close(app: AppHandle, webview: Webview, plugin_id: Option<i64>, mode: Option<String>, dispose: Option<bool>, hide: Option<bool>) -> Result<(), String> {
+    let from_main = !is_frame_label(webview.label());
+    let label = if from_main { frame_label(plugin_id.unwrap_or_default(), mode.as_deref() == Some("patcher")) } else { webview.label().to_string() };
+    on_main(&app, move |app| {
+        if hide.unwrap_or(false) && from_main { hide_frame(app, &label); }
+        else if dispose.unwrap_or(false) && from_main { close(app, &label, None); }
+        else { hide_or_close(app, &label); }
+    }).await
 }
 
 // x, y: where the frame content's (client area's) top-left should go, on
 // screen, physical px (the page's screenX deltas times devicePixelRatio). Kept
 // inside the main window's client area.
 #[tauri::command]
-pub async fn plugin_frame_move(app: AppHandle, x: f64, y: f64) -> Result<(), String> {
+pub async fn plugin_frame_move(app: AppHandle, window: WebviewWindow, x: f64, y: f64) -> Result<(), String> {
+    let label = window.label().to_string();
     on_main(&app, move |app| {
         let Some(client) = main_client() else { return };
-        let moved = with_frame(app, |f| {
-            if f.mode == Mode::Fullscreen {
-                return false;
-            }
+        let moved = with_frame(app, &label, |f| {
             let (w, h) = frame_size(f, client);
             // Clamped here, so a drag past an edge comes back from the edge.
             let (cx, cy) = clamp(client, x.round() as i32, y.round() as i32, w, h);
@@ -1449,41 +2253,66 @@ pub async fn plugin_frame_move(app: AppHandle, x: f64, y: f64) -> Result<(), Str
             true
         });
         if moved == Some(true) {
-            relayout(app);
+            relayout(app, &label);
         }
     })
     .await
 }
 
-// 'minimize' and 'fullscreen' toggle (again = back to normal); 'restore' is
-// normal. Returns the mode now: 'normal' | 'minimize' | 'fullscreen'.
+// 'minimize' toggles its own frame (again = back to normal); 'restore' is normal;
+// 'toggle' flips whichever way the frame is. Returns the mode now: 'normal' | 'minimize'.
+// From the main window (the header chip): 'restore' takes the minimized frame, 'toggle'
+// the most recently opened frame, and the frame is raised and focused when it shows.
 #[tauri::command]
-pub async fn plugin_frame_toggle(app: AppHandle, mode: String) -> Result<Toggled, String> {
-    let wanted = match mode.as_str() {
-        "minimize" => Mode::Minimize,
-        "fullscreen" => Mode::Fullscreen,
-        "restore" | "normal" => Mode::Normal,
+pub async fn plugin_frame_toggle(app: AppHandle, webview: Webview, mode: String) -> Result<Toggled, String> {
+    // None: flip (toggle).
+    let wanted: Option<Mode> = match mode.as_str() {
+        "minimize" => Some(Mode::Minimize),
+        "restore" | "normal" => Some(Mode::Normal),
+        "toggle" => None,
         _ => return Err(format!("unknown frame mode: {mode}")),
     };
+    // The caller's label: a frame's own label, or anything else for the main page.
+    let from_main = !is_frame_label(webview.label());
+    if from_main && wanted == Some(Mode::Minimize) {
+        return Err("only a plugin's own window minimizes it".to_string());
+    }
+    let own = webview.label().to_string();
     let now = on_main(&app, move |app| {
-        let (now, window, resizable) = with_frame(app, |f| {
-            f.mode = if f.mode == wanted {
-                Mode::Normal
-            } else {
-                wanted
+        let label = if !from_main {
+            own.clone()
+        } else if wanted == Some(Mode::Normal) {
+            minimized_label(app)?
+        } else {
+            newest_label(app)?
+        };
+        let (now, window, resizable) = with_frame(app, &label, |f| {
+            f.mode = match wanted {
+                Some(w) if f.mode == w => Mode::Normal,
+                Some(w) => w,
+                None if f.mode == Mode::Normal => Mode::Minimize,
+                None => Mode::Normal,
             };
-            f.fit = None;
             f.scroll = (0, 0);
+            if f.mode == Mode::Normal {
+                f.raised = false; // on top when shown again
+            }
             (
                 f.mode,
                 f.window.clone(),
-                f.editor.resizable && f.mode == Mode::Normal,
+                f.editor.as_ref().is_some_and(|e| e.resizable) && f.mode == Mode::Normal,
             )
         })?;
+        trace("toggle", 0, 0, &format!("label={label} from_main={from_main} wanted={wanted:?} now={now:?}"));
         // Outside the frame lock: changing the style can send window events (relayout).
         let _ = window.set_resizable(resizable);
-        relayout(app);
-        announce(app);
+        relayout(app, &label);
+        if from_main && now == Mode::Normal {
+            // The chip was clicked in the main window: the plugin comes up in front of it.
+            let _ = window.set_focus();
+        }
+        announce(app, &label);
+        announce_minimized(app, &label);
         Some(now)
     })
     .await?;
@@ -1496,25 +2325,26 @@ pub async fn plugin_frame_toggle(app: AppHandle, mode: String) -> Result<Toggled
 // again. Called by the frame's page: its B button, and its poll when the
 // host's bypass changed otherwise.
 #[tauri::command]
-pub async fn plugin_frame_bypass(app: AppHandle, on: bool) -> Result<(), String> {
+pub async fn plugin_frame_bypass(app: AppHandle, window: WebviewWindow, on: bool) -> Result<(), String> {
+    let label = window.label().to_string();
     on_main(&app, move |app| {
-        let Some((editor, overlay)) = with_frame(app, |f| {
+        let Some((editor, overlay)) = with_frame(app, &label, |f| {
             f.bypassed = on;
-            (f.editor.hwnd, f.overlay)
+            (f.editor.as_ref().map_or(0, |e| e.hwnd), f.overlay)
         }) else {
             return;
         };
-        if on && !is_window(overlay) {
+        if on && editor != 0 && !is_window(overlay) {
             let made = create_overlay(editor);
-            let _ = with_frame(app, |f| {
-                if f.editor.hwnd == editor {
+            let _ = with_frame(app, &label, |f| {
+                if f.editor.as_ref().map_or(0, |e| e.hwnd) == editor {
                     f.overlay = made;
                 } else {
                     destroy_overlay(made);
                 }
             });
         }
-        relayout(app);
+        relayout(app, &label);
     })
     .await
 }
@@ -1522,9 +2352,10 @@ pub async fn plugin_frame_bypass(app: AppHandle, on: bool) -> Result<(), String>
 // x, y: how far the editor is scrolled in its viewport (physical px, the
 // page's scrollLeft / scrollTop times devicePixelRatio); kept in range.
 #[tauri::command]
-pub async fn plugin_frame_scroll(app: AppHandle, x: f64, y: f64) -> Result<(), String> {
+pub async fn plugin_frame_scroll(app: AppHandle, window: WebviewWindow, x: f64, y: f64) -> Result<(), String> {
+    let label = window.label().to_string();
     on_main(&app, move |app| {
-        let changed = with_frame(app, |f| {
+        let changed = with_frame(app, &label, |f| {
             let want = (x.round() as i32, y.round() as i32);
             let moved = f.view.is_some() && want != f.scroll;
             if moved {
@@ -1533,15 +2364,22 @@ pub async fn plugin_frame_scroll(app: AppHandle, x: f64, y: f64) -> Result<(), S
             moved
         });
         if changed == Some(true) {
-            relayout(app);
+            relayout(app, &label);
         }
     })
     .await
 }
 
 #[tauri::command]
-pub async fn plugin_frame_info(app: AppHandle) -> Option<FrameInfo> {
-    with_frame(&app, |f| info(f))
+pub async fn plugin_frame_info(app: AppHandle, window: WebviewWindow) -> Option<FrameInfo> {
+    with_frame(&app, window.label(), |f| info(f))
+}
+
+// The minimized frame, for the main window's header chip when it loads after the minimize.
+#[tauri::command]
+pub fn plugin_frame_minimized(app: AppHandle) -> Option<Minimized> {
+    let label = newest_label(&app)?;
+    with_frame(&app, &label, |f| minimized_of(f))
 }
 
 // ---------- main window ----------
@@ -1557,40 +2395,99 @@ pub fn remember_main(main: &WebviewWindow) {
 // closed from outside (Alt+F4) closes like its close button does.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     let app = window.app_handle();
-    match (window.label(), event) {
-        ("main", WindowEvent::Moved(_)) => relayout(app),
-        ("main", WindowEvent::Resized(_)) => {
-            with_frame(app, |f| f.fit = None);
-            relayout(app);
-        }
-        // Resized by its edges (WM_SIZING already sized the editor): centre and
-        // re-clip it for the new size.
-        (LABEL, WindowEvent::Resized(_)) => {
-            if with_frame(app, |f| f.mode == Mode::Normal && f.editor.resizable) == Some(true) {
-                relayout(app);
+    let label = window.label();
+    let is_frame = is_frame_label(label);
+    match (label, event) {
+        ("main", WindowEvent::Moved(_)) => relayout_all(app),
+        ("main", WindowEvent::Resized(_)) => relayout_all(app),
+        (_, WindowEvent::Resized(_)) if is_frame => {
+            if with_frame(app, label, |f| {
+                f.mode == Mode::Normal && f.editor.as_ref().is_some_and(|e| e.resizable)
+            }) == Some(true)
+            {
+                relayout(app, label);
             }
         }
-        (LABEL, WindowEvent::CloseRequested { api, .. }) => {
+        (_, WindowEvent::CloseRequested { api, .. }) if is_frame => {
             api.prevent_close();
-            close(app, None);
+            hide_or_close(app, label);
         }
-        // Destroyed without close() (the main window went away first). After
-        // close() there is nothing left to do: it took the state before
-        // destroying the window.
-        (LABEL, WindowEvent::Destroyed) => close(app, None),
-        (LABEL, WindowEvent::ScaleFactorChanged { .. })
-        | ("main", WindowEvent::ScaleFactorChanged { .. }) => {
-            // After the window has taken its new DPI size, from a later turn
-            // of the event loop. (tao also re-applies the frame's window flags
-            // then, and since the frame is shown with SetWindowPos rather than
-            // show(), which would activate it, tao believes it hidden: the
-            // relayout shows it again.)
+        (_, WindowEvent::Destroyed) if is_frame => close(app, label, None),
+        (_, WindowEvent::ScaleFactorChanged { .. }) if is_frame || label == "main" => {
             let a = app.clone();
             std::thread::spawn(move || {
                 let b = a.clone();
-                let _ = a.run_on_main_thread(move || relayout(&b));
+                let _ = a.run_on_main_thread(move || relayout_all(&b));
             });
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::{
+        expected_size_or_default, frame_label, parse_trace_flag, rect_inside, rect_verified,
+        FrameStore, Rect, DEFAULT_HEIGHT, DEFAULT_WIDTH,
+    };
+
+    #[test]
+    fn labels_separate_instances_and_legacy_frame() {
+        assert_ne!(frame_label(10, true), frame_label(11, true));
+        assert_ne!(frame_label(10, true), frame_label(10, false));
+        assert_eq!(frame_label(10, false), frame_label(11, false));
+    }
+
+    #[test]
+    fn expected_size_prefers_explicit_then_client_then_default() {
+        assert_eq!(
+            expected_size_or_default(Some(500.0), Some(318.0), Some((800, 600))),
+            (500, 318)
+        );
+        assert_eq!(
+            expected_size_or_default(Some(0.0), Some(0.0), Some((720, 480))),
+            (720, 480)
+        );
+        assert_eq!(
+            expected_size_or_default(None, None, None),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn rect_inside_and_verified_checks_containment() {
+        let frame = Rect { x: 800, y: 400, w: 640, h: 470 };
+        let viewport = Rect { x: 800, y: 434, w: 640, h: 400 };
+        let inside = Rect { x: 870, y: 475, w: 500, h: 318 };
+        let outside = Rect { x: 208, y: 208, w: 500, h: 318 };
+        let oversized = Rect { x: 800, y: 434, w: 900, h: 700 };
+
+        assert!(rect_inside(inside, frame));
+        assert!(!rect_inside(outside, frame));
+        assert!(rect_verified(frame, inside, viewport, false));
+        assert!(!rect_verified(frame, outside, viewport, false));
+        assert!(!rect_verified(frame, oversized, viewport, false));
+        assert!(rect_verified(frame, oversized, viewport, true));
+    }
+
+    #[test]
+    fn ready_page_tracking_records_per_window_gen() {
+        let mut store = FrameStore::default();
+        store.ready_pages.insert("plugin-frame".into(), 1);
+        assert_eq!(store.ready_pages.get("plugin-frame").copied(), Some(1));
+        assert_ne!(store.ready_pages.get("plugin-frame").copied(), Some(2));
+        store.ready_pages.remove("plugin-frame");
+        assert!(!store.ready_pages.contains_key("plugin-frame"));
+    }
+
+    #[test]
+    fn trace_flag_defaults_off_and_respects_values() {
+        assert!(!parse_trace_flag(None));
+        assert!(!parse_trace_flag(Some("")));
+        assert!(!parse_trace_flag(Some("0")));
+        assert!(!parse_trace_flag(Some("false")));
+        assert!(!parse_trace_flag(Some("off")));
+        assert!(parse_trace_flag(Some("1")));
+        assert!(parse_trace_flag(Some("true")));
     }
 }
