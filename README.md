@@ -5,27 +5,33 @@ By [Dianel Records](https://dianel-records.com) (SoDianel). Free software under 
 
 VEXT scans your VST3, VST2, CLAP, AAX and Waves plugins and FL Studio's native ones, shows them in one
 catalog, finds the duplicates, and cleans up with a preview and a confirm before every change. It can also
-open plugins to listen to them, and keep FL Studio's plugin browser in step with the catalog.
+open plugins to listen to them, with optional tools for FL Studio's plugin database.
 
 <!-- Screenshots go in docs/images/ (captured from sample data, never a real library) -->
 
-Current testing version: **0.9.0-beta.1**. FL native hosting remains experimental:
-see the maintained [compatibility ledger](docs/FL_NATIVE_COMPATIBILITY.md) and
-[support scope](docs/FL_NATIVE_SCOPE.md) before testing a native plugin.
+Current testing version: **0.9.0-beta.1**. FL-NATIVE entries are catalog-only and
+unavailable for hosting, like AAX. The official FL Studio VSTi remains supported
+through VST2/VST3. See [format compatibility](docs/FL_NATIVE_COMPATIBILITY.md) and
+[support scope](docs/FL_NATIVE_SCOPE.md).
 
 ## Features
 
 - **Catalog**: every plugin with vendor, format, type, category, description and links. Scanning is read-only.
 - **Dedup and cleanup**: finds the same plugin in several formats or install locations, corrupted files and
-  AAX leftovers, and files plugins into vendor folders. Each action is **propose, review, apply**; deleting
+  incomplete installs, and files plugins into vendor folders. Each action is **propose, review, apply**; deleting
   means moving to a quarantine you can restore from.
-- **FL Studio Sync**: builds FL Studio's plugin browser tree from the catalog, with pictures as thumbnails,
-  and a Check & fix view for what drifted.
+- **FL Database (optional)**: Vendor/Category organization from FL's Installed Generators and Effects,
+  thumbnails matched by `.nfo` binary paths, and informational lists of plugins absent from either catalog.
+  No controller or live connection to FL is required. The temporary New folder is left alone.
+- **Folder analysis**: detects installs, removals and moves and refreshes the library and organization
+  suggestions. Relocated plugins retain their pictures and metadata. AAX is filtered out automatically
+  when Pro Tools is absent; its files and metadata are preserved.
 - **Playground**: **Browser** (a plugin's own editor), **Audio** (record, edit a waveform, play a selection
   through a plugin, compare) and **Signal** (test tones and noise through a plugin).
 - **Analyzer**: live spectrum, spectrogram, correlation, imager and meters.
 - **Plugin hosting**: VST3, VST2, CLAP and Waves, **including 32-bit plugins**, each in a worker process so a
   crashing plugin does not take VEXT down. ASIO and WASAPI audio, MIDI input.
+  FL-NATIVE and AAX remain available for catalog scanning only.
 
 ## Requirements
 
@@ -104,5 +110,5 @@ VEXT is free software: you can redistribute it and modify it under the terms of 
 License, version 3 or (at your option) any later version**. See [LICENSE](LICENSE).
 
 The builds bundle other software under its own license, listed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), including `pedalboard` (GPL-3.0) and FFmpeg. FL Studio,
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), including FFmpeg. FL Studio,
 VST, Waves, CLAP and AAX are trademarks of their owners; VEXT is not affiliated with them.

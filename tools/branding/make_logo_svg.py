@@ -58,6 +58,28 @@ def _path_data(path) -> tuple[str, list[tuple[float, float]]]:
     return "".join(parts), points
 
 
+def _on_artboard(points: list[tuple[float, float]], board: dict) -> bool:
+    cx = (min(p[0] for p in points) + max(p[0] for p in points)) / 2
+    cy = (min(p[1] for p in points) + max(p[1] for p in points)) / 2
+    return board["x0"] <= cx <= board["x1"] and board["y0"] <= cy <= board["y1"]
+
+
+def _logo_shapes(children: list[dict], board: dict | None) -> tuple[list[str], list[tuple[float, float]]]:
+    shapes, points = [], []
+    for node in children:
+        if node.get("kind", {}).get("type") != "path":
+            continue
+        d, pts = _path_data(node["kind"]["path"])
+        if board and not _on_artboard(pts, board):
+            continue
+        points.extend(pts)
+        rgb = _fill(node) or (1.0, 1.0, 1.0)
+        light = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2] > 0.8
+        fill = "currentColor" if light else "#" + "".join(f"{round(v * 255):02x}" for v in rgb)
+        shapes.append(f'<path d="{d}" fill="{fill}"/>')
+    return shapes, points
+
+
 def main(src: str, dst: str, artboard: str | None = None) -> None:
     with open(src, encoding="utf-8") as f:
         doc = json.load(f)["document"]
@@ -65,22 +87,11 @@ def main(src: str, dst: str, artboard: str | None = None) -> None:
     if layer is None:
         raise SystemExit(f"{src}: no layer named 'Text'")
     boards = doc.get("artboards") or []
-    board = boards[int(artboard) - 1 if artboard else -1]["rect"] if boards else None
-    shapes, points = [], []
-    for node in layer["kind"].get("children", []):
-        if node.get("kind", {}).get("type") != "path":
-            continue
-        d, pts = _path_data(node["kind"]["path"])
-        if board:  # only the letters whose centre lies on the chosen artboard
-            cx = (min(p[0] for p in pts) + max(p[0] for p in pts)) / 2
-            cy = (min(p[1] for p in pts) + max(p[1] for p in pts)) / 2
-            if not (board["x0"] <= cx <= board["x1"] and board["y0"] <= cy <= board["y1"]):
-                continue
-        points.extend(pts)
-        rgb = _fill(node) or (1.0, 1.0, 1.0)
-        light = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2] > 0.8
-        fill = "currentColor" if light else "#" + "".join(f"{round(v * 255):02x}" for v in rgb)
-        shapes.append(f'<path d="{d}" fill="{fill}"/>')
+    board = None
+    if boards:
+        board_index = int(artboard) - 1 if artboard else -1
+        board = boards[board_index]["rect"]
+    shapes, points = _logo_shapes(layer["kind"].get("children", []), board)
     if not shapes:
         raise SystemExit(f"{src}: the 'Text' layer has no paths")
     x0, y0 = min(p[0] for p in points), min(p[1] for p in points)

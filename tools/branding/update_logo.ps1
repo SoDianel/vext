@@ -26,6 +26,7 @@ $sources = Join-Path $root "sources"
 $desktop = Join-Path $root "desktop"
 $icons = Join-Path $desktop "src-tauri\icons"
 $webLogo = Join-Path $root "app\static\logo.png"
+$splashLogo = Join-Path $root "app\static\splash-logo.png"
 $webMin = 108
 
 $found = foreach ($f in Get-ChildItem $sources -Filter "logo_app_*.png" -File) {
@@ -36,6 +37,8 @@ if (-not $exports) { throw "No app logo exports found: expected sources\logo_app
 $master = $exports[-1]
 $web = $exports | Where-Object { $_.Size -ge $webMin } | Select-Object -First 1
 if (-not $web) { $web = $master }
+$splash = $exports | Where-Object { $_.Size -ge 540 } | Select-Object -First 1
+if (-not $splash) { $splash = $master }
 
 # Copies $src to $dst only when the bytes differ; returns whether it did.
 function Update-File([string]$src, [string]$dst) {
@@ -69,6 +72,7 @@ if ($changed -or -not (Test-Path $icns)) {
 }
 Remove-Item $tmp -Recurse -Force
 if (Update-File $web.Path $webLogo) { $changed += "app\static\logo.png" }
+if (Update-File $splash.Path $splashLogo) { $changed += "app\static\splash-logo.png" }
 
 $python = Join-Path $root ".venv-native\Scripts\python.exe"
 if (-not (Test-Path $python)) { $python = "python" }

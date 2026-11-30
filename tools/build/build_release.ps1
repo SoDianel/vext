@@ -1,4 +1,4 @@
-# Builds a complete, distributable VEXT for Windows 10/11 (x64) and
+﻿# Builds a complete, distributable VEXT for Windows 10/11 (x64) and
 # collects every file a user needs into .\release\:
 #
 #   release\VEXT-<version>-setup.exe        Installer (per-user). Carries everything a
@@ -6,7 +6,7 @@
 #                                           Visual C++ runtimes (installed if missing or
 #                                           older; Windows asks for permission once)
 #   release\VEXT-<version>-portable\        Unzip-and-run folder (vext.exe +
-#                                           vext-backend.exe, which must sit together,
+#                                           vext-backend.exe and _internal\, which must sit together,
 #                                           and redist\ for the in-app runtime Repair)
 #   release\SHA256SUMS.txt                         Checksums for every shipped file
 #
@@ -79,22 +79,31 @@ if (-not (Test-Path $venvPython)) {
 }
 Push-Location $root
 try {
-    & (Join-Path $root "tools\build\build_fl_native.ps1")
     # Runs the checked-in vext-backend.spec (not the plain CLI-flags form) — it
     # carries a binaries filter that strips a stale, ABI-incompatible bundled
     # MSVCP140.dll; see the spec file's own header comment for why.
     Invoke-Native "Bundling backend sidecar (PyInstaller)" "`"$venvPython`" -m PyInstaller --noconfirm vext-backend.spec"
     # A private copy of the C++ runtime in the bundle crashed every plugin once: never again.
-    Invoke-Native "Checking the bundle for a private C++ runtime" "`"$venvPython`" tools\build\check_bundle.py dist\vext-backend.exe"
+    Invoke-Native "Checking the bundle for a private C++ runtime" "`"$venvPython`" tools\build\check_bundle.py dist\vext-backend"
 } finally { Pop-Location }
 
 $sidecarDir = Join-Path $tauriDir "binaries"
 New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
 $sidecar = Join-Path $sidecarDir "vext-backend-x86_64-pc-windows-msvc.exe"
-Copy-Item (Join-Path $root "dist\vext-backend.exe") $sidecar -Force
+Copy-Item (Join-Path $root "dist\vext-backend\vext-backend.exe") $sidecar -Force
+# The backend runs from an unpacked folder (a one-file EXE took seconds to unpack on every start):
+# _internal\ ships beside the EXE as a bundle resource (tauri.conf.json).
+$internal = Join-Path $sidecarDir "_internal"
+if (Test-Path $internal) { Remove-Item $internal -Recurse -Force }
+Copy-Item (Join-Path $root "dist\vext-backend\_internal") $internal -Recurse
 
 # The 32-bit plugin host -> desktop\src-tauri\host32 (a bundle resource: $INSTDIR\host32)
 & (Join-Path $root "tools\build\build_host32.ps1")
+
+# VEXT MIDI helper, static drivers, and host library.  This only stages files;
+# neither the installer nor portable build runs the helper.
+$vextmidiStage = Join-Path $tauriDir "vextmidi"
+& (Join-Path $root "tools\build\build_vextmidi.ps1") -Output $vextmidiStage
 
 # 2) Desktop shell and installers -----------------------------------------
 Push-Location $desktop
@@ -129,7 +138,15 @@ New-Item -ItemType Directory -Force -Path $release | Out-Null
 $release = [IO.Path]::GetFullPath($release)
 if ($release -ne [IO.Path]::GetFullPath((Join-Path $root "release"))) { throw "Unexpected release directory" }
 Stop-WorkspaceVext
-Get-ChildItem $release -Force | Remove-Item -Recurse -Force
+$portable = Join-Path $release "VEXT-$version-portable"
+Get-ChildItem $release -Force | ForEach-Object {
+    if ($_.PSIsContainer -and $_.FullName -eq $portable) {
+        Get-ChildItem $_.FullName -Force | Remove-Item -Recurse -Force
+        Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+    } else {
+        Remove-Item $_.FullName -Recurse -Force
+    }
+}
 
 $setupName = "VEXT-$version-setup.exe"
 Copy-Item $nsis.FullName (Join-Path $release $setupName)
@@ -141,8 +158,10 @@ $portable = Join-Path $release "VEXT-$version-portable"
 New-Item -ItemType Directory -Force -Path $portable | Out-Null
 Copy-Item $exe (Join-Path $portable "VEXT.exe")
 Copy-Item $sidecar (Join-Path $portable "vext-backend.exe")
+Copy-Item $internal (Join-Path $portable "_internal") -Recurse
 Copy-Item (Join-Path $tauriDir "redist") (Join-Path $portable "redist") -Recurse
 Copy-Item (Join-Path $tauriDir "host32") (Join-Path $portable "host32") -Recurse
+Copy-Item $vextmidiStage (Join-Path $portable "vextmidi") -Recurse
 Copy-Item (Join-Path $root "LICENSE") $portable
 Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.md") $portable
 New-Item -ItemType Directory -Force -Path (Join-Path $portable "docs") | Out-Null
@@ -157,8 +176,8 @@ VEXT $version (portable)
 This is a testing candidate. FL native compatibility and scope: docs\.
 Build source status is recorded in BUILD_PROVENANCE.json.
 
-Keep VEXT.exe, vext-backend.exe and the host32 folder (it opens 32-bit
-plugins) in the same folder, then run VEXT.exe. Nothing is installed and no admin rights are needed for scanning.
+Keep VEXT.exe, vext-backend.exe, the _internal folder (the backend) and the host32 folder
+(it opens 32-bit plugins) in the same folder, then run VEXT.exe. Nothing is installed and no admin rights are needed for scanning.
 Data (database, quarantine, logs) is stored in %APPDATA%\com.vext.app.
 
 Requires Microsoft Edge WebView2 (preinstalled on Windows 11 and current Windows 10)
@@ -179,7 +198,13 @@ $required = @(
     (Join-Path $portable "host32\vext-host32.exe"),
     (Join-Path $portable "redist\install-runtimes.ps1"),
     (Join-Path $portable "VEXT.exe"),
-    (Join-Path $portable "vext-backend.exe")
+    (Join-Path $portable "vext-backend.exe"),
+    (Join-Path $portable "vextmidi\vextmidi-setup.exe"),
+    (Join-Path $portable "vextmidi\vextmidi_host.dll"),
+    (Join-Path $portable "vextmidi\payload\vextmidi64.dll"),
+    (Join-Path $portable "vextmidi\payload\vextmidi32.dll"),
+    (Join-Path $portable "vextmidi\payload\MANIFEST.json"),
+    (Join-Path $portable "_internal\base_library.zip")
 )
 foreach ($f in $required) { if (-not (Test-Path $f)) { throw "Missing release file: $f" } }
 

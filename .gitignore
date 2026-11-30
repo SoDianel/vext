@@ -40,6 +40,8 @@ desktop/src-tauri/*.local.json
 desktop/src-tauri/binaries/
 # The 32-bit plugin host, built by tools/build/build_host32.ps1
 desktop/src-tauri/host32/
+# The VEXT MIDI helper + drivers, staged by tools/build/build_vextmidi.ps1
+desktop/src-tauri/vextmidi/
 # Microsoft runtime installers shipped in the installer (tools/build/fetch_redist.ps1)
 desktop/src-tauri/redist/
 desktop/src-tauri/webview2/
@@ -77,6 +79,14 @@ tools/sandbox/diag/
 graphify-out/
 .venv-dev/
 
+# SonarQube scanner report cache (tools/sonarqube/run_scan.ps1) and coverage
+# reports fed to it (tools/sonarqube/python_coverage.ps1, js_coverage.ps1)
+.scannerwork/
+/coverage.xml
+/.coverage
+/.coverage.*
+/coverage/
+
 # Scratch output of audits and scripts
 .scratch/
 
@@ -100,3 +110,9 @@ sources/Gemini_Generated_Image_*
 /AGENTS.md
 /CLAUDE.md
 /.graphifyignore
+
+# Reverse-engineering reports about Image-Line software (EULA: keep out of the public repo)
+/docs/private/
+
+# Third-party app unpacked for analysis (Plugindex, T-038): never commit
+/$app/
