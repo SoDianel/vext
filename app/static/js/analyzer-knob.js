@@ -5,7 +5,7 @@
 // sets the knob back to it (onChange gets it, no typing). The caller decides what a change means:
 // onChange gets the value, and the caller calls set() with the value it actually kept.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || V.AnalyzerKnob) return;
 
   const SWEEP = 270;          // degrees from the minimum to the maximum
@@ -31,7 +31,7 @@
     tone: ISO.filter((f) => f >= 20 && f <= 20000),
   };
 
-  const minus = () => (V.AnalyzerDSP && V.AnalyzerDSP.MINUS) || '−';
+  const minus = () => (V.AnalyzerDSP?.MINUS) || '−';
   const round = (v, d) => {
     const f = 10 ** d;
     return Math.round(v * f) / f;
@@ -39,8 +39,8 @@
 
   // Hz: 0, 31.5, 630, 1k, 1.25k, 20k (the unit is in the field's label, not in each value).
   function fmtFreq(f) {
-    if (!(f >= 1000)) return String(round(f, 1));
-    return `${round(f / 1000, 3)}k`;
+    if (f >= 1000) return `${round(f / 1000, 3)}k`;
+    return String(round(f, 1));
   }
 
   // dB: a true minus sign; a whole number as it is, one decimal for a typed fraction.
@@ -52,9 +52,9 @@
 
   // Typed text to a number: a comma or a dot, a true or an ASCII minus, a trailing k or kHz (x 1000).
   function parseText(text) {
-    const s = String(text).trim().replace(/−/g, '-').replace(',', '.');
-    const n = parseFloat(s);
-    if (!Number.isFinite(n)) return NaN;
+    const s = String(text).trim().replaceAll('−', '-').replace(',', '.');
+    const n = Number.parseFloat(s);
+    if (!Number.isFinite(n)) return Number.NaN;
     return /k(hz)?$/i.test(s) ? Number((n * 1000).toPrecision(12)) : n;
   }
 
@@ -80,7 +80,7 @@
     el.setAttribute('role', 'slider');
     el.tabIndex = 0;
     el.title = 'Drag up or down, or use the wheel or the arrow keys. Double-click to type a value.'
-      + (reset !== null ? ' Alt + double-click: reset.' : '');
+      + (reset === null ? '' : ' Alt + double-click: reset.');
     el.setAttribute('aria-label', name);
     el.setAttribute('aria-valuemin', String(min));
     el.setAttribute('aria-valuemax', String(max));
@@ -114,7 +114,8 @@
     function draw() {
       const f = last > 0 ? posOf(value) / last : 0;
       const angle = -SWEEP / 2 + f * SWEEP;
-      arcEl.setAttribute('d', arcPath(-SWEEP / 2, angle));
+      const origin = o.bipolar && min < 0 && max > 0 ? -SWEEP / 2 + posOf(0) / last * SWEEP : -SWEEP / 2;
+      arcEl.setAttribute('d', arcPath(Math.min(origin, angle), Math.max(origin, angle)));
       tickEl.setAttribute('transform', `rotate(${angle.toFixed(1)} ${CX} ${CX})`);
       const text = format(value);
       valEl.textContent = text;
@@ -169,12 +170,12 @@
         cancelEdit = null;
         if (input.isConnected) input.replaceWith(valEl);
         if (refocus) el.focus({ preventScroll: true });
-        const v = apply ? parse(text) : NaN;
+        const v = apply ? parse(text) : Number.NaN;
         // An unreadable entry is ignored: the old value shows again.
         if (Number.isFinite(v)) {
           const kept = Math.max(min, Math.min(max, v));
-          if (kept !== value) commit(kept);
-          else draw();
+          if (kept === value) draw();
+          else commit(kept);
         } else draw();
       };
       cancelEdit = () => finish(false, false);
@@ -221,8 +222,8 @@
       if (disabled) return;
       e.preventDefault();
       if (e.altKey && reset !== null && !editor) {
-        if (value !== reset) commit(reset);
-        else draw();
+        if (value === reset) draw();
+        else commit(reset);
         return;
       }
       startEdit();
@@ -232,7 +233,7 @@
     el.addEventListener('keydown', (e) => {
       if (disabled || editor || e.altKey || e.ctrlKey || e.metaKey) return;
       // Space is not taken here: it still plays and pauses the Playground (the section's own key).
-      if (Object.prototype.hasOwnProperty.call(KEY_STEPS, e.key)) { e.preventDefault(); stepBy(KEY_STEPS[e.key]); }
+      if (Object.hasOwn(KEY_STEPS, e.key)) { e.preventDefault(); stepBy(KEY_STEPS[e.key]); }
       else if (e.key === 'Home') { e.preventDefault(); goTo(0); }
       else if (e.key === 'End') { e.preventDefault(); goTo(last); }
       else if (e.key === 'Enter') { e.preventDefault(); startEdit(); }

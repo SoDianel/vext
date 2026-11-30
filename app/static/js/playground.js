@@ -41,7 +41,7 @@
 //
 // Classic script in an IIFE; talks to the rest of the app only via window.VEXT.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || typeof V.registerSection !== 'function') return;
 
   const POLL_BUSY_MS = 250;        // plugin loading, its window not there yet, or a file playing
@@ -96,6 +96,11 @@
     globe: svg('<circle cx="8" cy="8" r="5.8"/><path d="M2.4 8h11.2M8 2.2c1.7 1.6 2.5 3.6 2.5 5.8S9.7 12.2 8 13.8C6.3 12.2 5.5 10.2 5.5 8S6.3 3.8 8 2.2z"/>', 14),
     wave: svg('<path d="M1.8 8h1.4M4.6 5.6v4.8M7 3.2v9.6M9.4 5v6M11.8 6.6v2.8M14.2 8h-.8"/>', 14),
     signal: svg('<path d="M1.6 8c1.1-4.4 2.1-4.4 3.2 0s2.1 4.4 3.2 0 2.1-4.4 3.2 0 2.1 4.4 3.2 0"/>', 14),
+    kindAll: svg('<path d="M8 2.2v11.6M2.2 8h11.6M4.3 4.3l7.4 7.4M11.7 4.3l-7.4 7.4"/>', 14),
+    kindEffect: svg('<circle cx="8" cy="8" r="5.3"/><path d="M8 8V4.3"/>', 14),
+    kindInstrument: svg('<rect x="2.3" y="3.6" width="11.4" height="8.8" rx="1"/><path d="M5.5 3.6v6M8 3.6v6M10.5 3.6v6"/>', 14),
+    modeSingle: svg('<circle cx="8" cy="5.5" r="2.4"/><path d="M8 7.9v5.6"/>', 14),
+    modePatcher: svg('<circle cx="3.8" cy="4.5" r="1.8"/><circle cx="12.2" cy="4.5" r="1.8"/><circle cx="8" cy="11.5" r="1.8"/><path d="M5.3 5.7l1.8 4.3M10.7 5.7l-1.8 4.3"/>', 14),
     open: svg('<path d="M2.2 4.6v7.6c0 .6.4 1 1 1h9.6c.6 0 1-.4 1-1V6.4c0-.6-.4-1-1-1H8L6.6 3.6H3.2c-.6 0-1 .4-1 1z"/>', 14),
     fadeIn: svg('<path d="M2.2 12.8L13.8 3.2v9.6z"/>'),
     fadeOut: svg('<path d="M2.2 3.2l11.6 9.6H2.2z"/>'),
@@ -112,8 +117,8 @@
   };
 
   const esc = (v) => V.escHtml(v);
-  const num = (v) => (typeof v === 'number' && isFinite(v) ? v : null);
-  const errText = (err) => (err && err.message) || String(err);
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const errText = (err) => err?.message || String(err);
   const round3 = (t) => Math.round(t * 1000) / 1000;
 
   // 3:07, or 1:02:07 past an hour. Unknown reads as a dash, never "NaN".
@@ -135,18 +140,18 @@
 
   // ---------- the desktop shell (Tauri) ----------
 
-  const tauri = () => window.__TAURI__ || null;
+  const tauri = () => globalThis.__TAURI__ || null;
   const hasShell = () => {
     const t = tauri();
-    return !!(t && t.core && typeof t.core.invoke === 'function');
+    return typeof t?.core?.invoke === 'function';
   };
   const invoke = (cmd, args) => tauri().core.invoke(cmd, args);
   function onShellEvent(name, fn) {
     const t = tauri();
-    if (!t || !t.event || typeof t.event.listen !== 'function') return;
+    if (typeof t?.event?.listen !== 'function') return;
     Promise.resolve()
       .then(() => t.event.listen(name, (e) => {
-        try { fn(e && e.payload); } catch (err) { console.error(`[playground] ${name}:`, err); }
+        try { fn(e?.payload); } catch (err) { console.error(`[playground] ${name}:`, err); }
       }))
       .catch(() => { /* not available: the page works without it */ });
   }
@@ -155,7 +160,18 @@
   // Kept for the whole app session: leaving the section and coming back finds
   // the same page, plugin and file.
 
+  let patcherState = null;
+  const patcherActive = () => patcherState?.mode === 'patcher';
+  const fileRecording = () => patcherActive() ? !!patcherState.status?.recording : !!(host?.recording);
+  const patcherAudioPlaying = () => !!(patcherActive() && patcherState.status?.source === 'audio' && patcherState.status?.playing && !patcherState.status?.paused);
+  async function patcherTransport(action, src, extra = {}) {
+    try {
+      const r = await V.api('/api/playground/patcher/transport', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action, source:src, ...extra})});
+      patcherState = r; renderTransport(); return r;
+    } catch (e) { notice = errText(e); renderDeck(); return null; }
+  }
   let root = null;
+  let patcherComponent = null;
   let els = null;
   let active = false;              // the section is on screen
   let keepOn = false;              // gone to the Analyzer: what plays goes on playing (and being polled), see unload()
@@ -167,11 +183,14 @@
     try { return localStorage.getItem(LAYOUT_KEY) === 'stacked' ? 'stacked' : 'side'; } catch { return 'side'; }
   })();
   // The tab shown = what plays through the plugin: 'browser' | 'file' (the Audio tab, or the Signal tab:
-  // a signal is rendered to a file and played like one, js/playground-signal.js).
+  // Signal shares that panel family but uses its own continuous native source.
   const storedTab = (() => { try { return localStorage.getItem(TAB_KEY) || ''; } catch { return ''; } })();
   let source = !hasShell() || storedTab === 'file' || storedTab === 'signal' ? 'file' : 'browser';
   let fileView = storedTab === 'signal' ? 'signal' : 'audio';   // which of the file's tabs shows
   let signal = null;               // the Signal tab's designer (V.PlaygroundSignal), made when first shown
+  let liveSignalState = { on: false };
+  const signalSource = () => source === 'file' && fileView === 'signal';
+  const signalRoute = () => selectedId && isOpen() && !host.is_instrument ? Number(selectedId) : null;
   let resumeAt = 0;                // a new file that plays when decoded starts here (a signal rendered again while playing)
   let pendingLoop = null;          // a loop mode asked for before the new file was decoded
 
@@ -198,12 +217,14 @@
   let check = null;                // GET /api/playground/check while (or after) a background check runs
   let checkTimer = null;
   let filterText = '';
+  let pgKind = 'all';              // all | effect | instrument
+  let pgFacetCategory = '';        // category and vendor combine (AND); one value per type
+  let pgFacetVendor = '';
+  let pgFacetSection = { category: true, vendor: true }; // collapsed state, like bubble mode
   const imgStamp = {};             // plugin id -> cache-buster after a new picture
 
   let selectedId = null;
   let host = null;                 // last host state of selectedId (see normHost)
-  let loadKey = '';                // the last audio report seen (noteLoad)
-  let overloads = 0;               // reports in a row with the plugin's CPU load above 100 %
   let hostAt = 0;                  // performance.now() when `host` arrived
   let hostLag = 0;                 // half the round trip of the last poll, in seconds
   let epoch = 0;                   // bumped per command: answers to older requests are stale
@@ -252,7 +273,7 @@
 
   // The browser's player (the media element that played last in a page: GET /api/browser/media), for the
   // Analyzer's timeline and Play / Pause. Asked for on demand (askMedia), at most every MEDIA_ASK_MS.
-  let media = null;                // {has, playing, t, d, loop, title}
+  let media = null;                // Browser media status: availability, playback, position, duration, loop and title.
   let mediaAt = 0;                 // performance.now() when it arrived
   let mediaAskAt = 0;
   let bsel = null;                 // the timeline's selection on the browser's player {a, b} (seconds)
@@ -282,18 +303,16 @@
     return {
       state: s.state === 'open' || s.state === 'starting' ? s.state : 'closed',
       is_instrument: !!s.is_instrument,
-      editor_only: !!s.editor_only, clock_only: !!s.clock_only, external_editor: !!s.external_editor,
       playing: !!s.playing, paused: !!s.paused,
       position_s: num(s.position_s) || 0, duration_s: num(s.duration_s),
       source: s.source || '', message: s.message || '', error: s.error || '',
-      native_limitations: Array.isArray(s.native_limitations) ? s.native_limitations : [], native_audition: !!s.native_audition,
       // Loading waits for the user to answer a window the plugin opened (license, registration).
       dialog: !!s.dialog,
       // Why it couldn't open ({code, reason}), once loading failed.
       issue: s.host_issue && typeof s.host_issue === 'object' ? s.host_issue : null,
       editor_hwnd: num(s.editor_hwnd) || null,
       editor_width: num(s.editor_width), editor_height: num(s.editor_height),
-      source_kind: ['browser', 'file', 'instrument', 'editor'].includes(s.source_kind) ? s.source_kind : null,
+      source_kind: ['browser', 'file', 'signal', 'instrument'].includes(s.source_kind) ? s.source_kind : null,
       // The Audio tab: the recording plays back (no plugin), a loop, the recording is armed.
       dry: !!s.dry, loop: Array.isArray(s.loop) ? s.loop : null, recording: !!s.recording,
       // The Plugin buffer refills (a start, a seek, a new loop): nothing is heard yet, the playhead waits.
@@ -313,17 +332,9 @@
     };
   }
 
-  // The plugin's load per audio report (not per redraw): the warning waits for two reports in a row above 100 %.
-  function noteLoad(a) {
-    const key = a ? JSON.stringify(a) : '';
-    if (key === loadKey) return;
-    loadKey = key;
-    overloads = a && Number(a.load_pct) > 100 ? overloads + 1 : 0;
-  }
-
   // What the host says that the page doesn't already: a fallback note, a status line.
   function hostNote(h) {
-    const m = (h && h.message) || '';
+    const m = (h?.message) || '';
     if (!m || QUIET_MESSAGES.test(m)) return '';
     if (m.startsWith(BROWSER_PLAYING)) return m.slice(BROWSER_PLAYING.length).trim();
     if (m.startsWith('Playing ')) {
@@ -358,7 +369,7 @@
 
   // The file's length: from the host while it plays, remembered once known (so the
   // seek bar can pick a starting point after Stop too).
-  const duration = () => (file && file.duration) || (host && audioActive() && host.duration_s) || 0;
+  const duration = () => (file?.duration) || (host && audioActive() && host.duration_s) || 0;
   // The recording plays in the page (no plugin open).
   const recElPlaying = () => !!recEl && !recEl.paused && !recEl.ended;
   // What plays now in the Audio tab: 'source' (through the plugin), 'recording' (as recorded) or null.
@@ -370,6 +381,7 @@
 
   // Seconds into the file that are being heard right now.
   function position() {
+    if (patcherActive() && patcherState.status?.source === 'audio') return Number(patcherState.status.position_s) || cursor;
     if (recElPlaying()) return recEl.currentTime;
     if (!audioActive()) return cursor;
     let t = host.position_s;
@@ -385,9 +397,11 @@
   }
 
   function playBlocker() {
-    if (host && host.native_audition) return 'Load and play audio in the editor; enable Monitor to hear it.';
-    if (host && host.editor_only && !host.clock_only) return 'FL native editor only: audio and MIDI are unavailable. See this plugin?s limitations.';
-    if (!file) return audio && audio.status === 'decoding' ? 'The file is still being decoded…' : 'Open an audio file first.';
+    if (patcherActive()) {
+      if (file) return '';
+      return audio?.status === 'decoding' ? 'The file is still being decoded?' : 'Open an audio file first.';
+    }
+    if (!file) return audio?.status === 'decoding' ? 'The file is still being decoded…' : 'Open an audio file first.';
     // No plugin (or an instrument, which takes no audio): the file plays as it is, in the page.
     if (selectedId && phase() === 'starting') return 'Waiting for the plugin to open…';
     return '';
@@ -395,13 +409,13 @@
 
   const pluginById = (id) => plugins.find(p => p.id === id) || null;
   const unavailableById = (id) => unavailable.find(p => p.id === id) || null;
-  const pluginName = (id) => (pluginById(id) || unavailableById(id) || {}).name || `Plugin #${id}`;
+  const pluginName = (id) => (pluginById(id) || unavailableById(id))?.name || `Plugin #${id}`;
   // host_issue.retry: opening it anyway is allowed (the cause may be gone); else it can't open.
-  const canRetry = (p) => !!(p && p.host_issue && p.host_issue.retry);
+  const canRetry = (p) => !!(p?.host_issue?.retry);
 
   // ---------- talking to the host ----------
 
-  function hostRequest(id, path = '', method = 'GET', body) {
+  function hostRequest(id, path = '', method = 'GET', body = undefined) {
     if (method === 'GET') return V.api(`/api/plugins/${id}/host${path}`);
     const opts = { method };
     if (body !== undefined) {
@@ -431,15 +445,7 @@
     }
   }
 
-  function applyHost(st) {
-    const prev = host;
-    const prevPhase = phase(prev);
-    host = normHost(st);
-    noteLoad(host.audio);
-    hostAt = performance.now();
-    onEditorSpace(host.state === 'open' ? host.space_seq : null, false);
-    const p = phase();
-
+  function applyHostClosure(prev) {
     if (host.state === 'closed') {
       // The backend keeps the last error until something succeeds, so an older
       // error isn't why the plugin went away: only a new one is.
@@ -447,7 +453,7 @@
       if (prev && prev.state !== 'closed' && !err) {
         // Closed from its frame (or its own window): nothing is selected any more.
         deselect();
-        return;
+        return true;
       }
       if (err) {
         closedError = err;
@@ -460,38 +466,61 @@
     } else {
       closedError = '';
     }
+    return false;
+  }
+
+  function updateEndedPosition(prev, prevPhase, p) {
+    // The file ended by itself: it finished, failed, or the plugin closed.
+    if (!audioActive(prevPhase) || audioActive(p)) return;
+    wantPlay = false;
+    if (!ending) {
+      const d = (prev?.duration_s) || 0;
+      const at = host.position_s || prev.position_s;
+      // The file's end, or the end of the selection it played: back to the start point.
+      const selEnd = sel && playFrom >= sel.a - 0.001 && playFrom < sel.b && at >= sel.b - 0.05;
+      cursor = (d && at >= d - 1) || selEnd ? playFrom : at;
+    }
+  }
+
+  function routeOpenedHost(p) {
+    if (isOpen()) {
+      if (host.source_kind === 'browser') routed = selectedId;
+      showFrame();
+      if (source === 'browser') routeBrowser();
+      else if (signalSource()) {
+        if (signal?.isPlaying() && signal.state().plugin_id !== signalRoute()) signal.reroute();
+      }
+      // A plugin picked while the file played takes over from the same spot once it's open.
+      else if (p === 'stopped' && wantPlay && file && !playsInFlight && !ending) startPlayback(cursor);
+    }
+  }
+
+  function applyHost(st) {
+    const prev = host;
+    const prevPhase = phase(prev);
+    host = normHost(st);
+    hostAt = performance.now();
+    onEditorSpace(host.state === 'open' ? host.space_seq : null, false);
+    const p = phase();
+
+    if (applyHostClosure(prev)) return;
     // A plugin opened from "Can't open here" (Try again) is listed with the others again.
     if (isOpen() && selectedId !== relisted && !pluginById(selectedId)) {
       relisted = selectedId;
       loadPlugins();
     }
 
-    // The file ended by itself: it finished, failed, or the plugin closed.
-    if (audioActive(prevPhase) && !audioActive(p)) {
-      wantPlay = false;
-      if (!ending) {
-        const d = (prev && prev.duration_s) || 0;
-        const at = host.position_s || prev.position_s;
-        // The file's end, or the end of the selection it played: back to the start point.
-        const selEnd = sel && playFrom >= sel.a - 0.001 && playFrom < sel.b && at >= sel.b - 0.05;
-        cursor = (d && at >= d - 1) || selEnd ? playFrom : at;
-      }
-    }
-    if (host.is_instrument || host.editor_only) wantPlay = false;
+    updateEndedPosition(prev, prevPhase, p);
+    if (host.is_instrument) wantPlay = false;
 
     if (host.source_kind === 'browser' && host.live_peak != null && host.live_peak > SOUND_PEAK) soundAt = performance.now();
     // The recording grows while it's armed and the file plays: its waveform follows.
-    if (prev && prev.recording && !host.recording) loadAudio(); // its last part, and Record's button
+    if (prev?.recording && !host.recording) loadAudio(); // its last part, and Record's button
     else if (host.recording || audioActive(p)) scheduleAudioPoll();
     if (audioActive(p) && !audioActive(prevPhase)) startTick();
 
-    if (isOpen()) {
-      if (host.source_kind === 'browser') routed = selectedId;
-      showFrame();
-      if (source === 'browser') routeBrowser();
-      // A plugin picked while the file played takes over from the same spot once it's open.
-      else if (p === 'stopped' && wantPlay && file && !playsInFlight && !ending) startPlayback(cursor);
-    }
+    if (host.state === 'starting') showFrame();
+    routeOpenedHost(p);
 
     updateListMarks();
     renderDeck();
@@ -522,7 +551,7 @@
     // Away from the section, only a plugin still opening is followed (its frame must still appear), and
     // while the Analyzer is shown whatever plays (it shows and controls it).
     if (!active && !keepOn && !(phase() === 'starting' || awaitingEditor())) return;
-    const d = delay != null ? delay : pollDelay();
+    const d = delay == null ? pollDelay() : delay;
     if (d == null) return;
     pollTimer = setTimeout(() => poll(token), d);
   }
@@ -543,20 +572,31 @@
 
   // ---------- the plugin frame ----------
 
-  // The editor window exists: it goes into VEXT's frame (once per window).
+  // Opens the container first with "Loading…" while starting, then places the editor window inside it once ready.
   function showFrame() {
-    if (!hasShell() || !isOpen() || !host.editor_hwnd || host.external_editor) return;
+    if (!hasShell() || patcherState?.mode === 'patcher') return;
+    const starting = host?.state === 'starting';
+    const ready = isOpen() && !!host?.editor_hwnd;
+    if (!starting && !ready) return;
     const id = selectedId;
-    if (framed && framed.id === id && framed.hwnd === host.editor_hwnd) return;
-    framed = { id, hwnd: host.editor_hwnd };
+    const hwnd = ready ? host.editor_hwnd : null;
+    const keyHwnd = hwnd || 0;
+    if (framed && framed.id === id && framed.hwnd === keyHwnd) return;
+    framed = { id, hwnd: keyHwnd };
     invoke('plugin_frame_open', {
-      pluginId: id, name: pluginName(id), hwnd: host.editor_hwnd,
-      width: Math.round(host.editor_width || 0), height: Math.round(host.editor_height || 0),
+      pluginId: id, name: pluginName(id), hwnd,
+      width: ready ? Math.round(host.editor_width || 0) : 0,
+      height: ready ? Math.round(host.editor_height || 0) : 0,
     }).catch((err) => {
-      // Kept as "framed" so it isn't retried on every poll: the editor stays in its own window.
       if (selectedId !== id) return;
-      frameError = `The plugin's window couldn't be placed inside VEXT (${errText(err)}). It stays in its own window.`;
-      hostRequest(id, '/reveal', 'POST').catch(() => { /* it shows by itself after a few seconds */ });
+      if (!ready) { framed = null; return; }
+      // Kept as "framed" so it isn't retried on every poll.
+      if (hasShell()) {
+        frameError = `The plugin's window couldn't be placed inside VEXT (${errText(err)}).`;
+      } else {
+        frameError = `The plugin's window couldn't be placed inside VEXT (${errText(err)}). It stays in its own window.`;
+        hostRequest(id, '/reveal', 'POST', { frameless: true }).catch(() => { /* frameless fallback */ });
+      }
       renderDeck();
     });
   }
@@ -570,28 +610,29 @@
 
   // The frame went away (its close button, or the editor disappeared).
   async function onFrameClosed(payload) {
-    const id = Number(payload && (payload.pluginId != null ? payload.pluginId : payload.plugin_id));
+    if (payload?.patcher) return;
+    const id = Number(payload && (payload.pluginId == null ? payload.plugin_id : payload.pluginId));
     if (!id || id !== selectedId) return; // an older plugin's frame, replaced by this one
     framed = null;
     let st = null;
     try { st = normHost(await hostRequest(id)); } catch { /* treated as closed */ }
-    if (id !== selectedId || (st && st.state === 'starting')) return;
-    if (st && st.state === 'open') {
-      // No frame but still running: a plugin nobody can see must not keep playing.
+    if (id !== selectedId) return;
+    if (st?.state === 'open' || st?.state === 'starting') {
+      // No frame but still running/starting: a plugin nobody can see must not keep loading or playing.
       ending = true;
       try { await hostRequest(id, '', 'DELETE'); } catch { /* it closes with the worker anyway */ }
       finally { ending = false; }
       if (id === selectedId) deselect();
       return;
     }
-    if (st && st.error && (!host || st.error !== host.error)) { applyHost(st); return; } // crashed: say why
+    if (st?.error && (!host || st.error !== host.error)) { applyHost(st); return; } // crashed: say why
     deselect();
   }
 
   onShellEvent('plugin-frame://closed', onFrameClosed);
   // A new picture taken from the frame's Capture menu (if the shell announces it).
   onShellEvent('plugin-frame://captured', (payload) => {
-    const id = Number(payload && (payload.pluginId != null ? payload.pluginId : payload.plugin_id));
+    const id = Number(payload && (payload.pluginId == null ? payload.plugin_id : payload.pluginId));
     if (id) pictureChanged(id);
   });
 
@@ -627,7 +668,8 @@
       ending = true;
       try { await hostRequest(prevId, '', 'DELETE'); } catch { /* closes with its worker anyway */ }
       finally { ending = false; }
-      dropFrame();
+      if (hasShell() && patcherState?.mode !== 'patcher') framed = null; // reuse the open container with "Loading…"
+      else dropFrame();
       pictureChanged(prevId);
       if (selectedId !== id) return;
     }
@@ -655,6 +697,8 @@
       st = await hostRequest(id, '', 'POST', { framed: hasShell() });
     } catch (err) {
       if (id !== selectedId || e !== epoch) return;
+      framed = null;
+      if (hasShell() && patcherState?.mode !== 'patcher') invoke('plugin_frame_close').catch(() => {});
       wantPlay = false;
       closedError = errText(err);
       closedRetry = err.status !== 409; // 409: a reason retrying doesn't change (format, 32-bit…)
@@ -704,6 +748,7 @@
     if (id) pictureChanged(id); // a picture may have been taken while it was open
     updateListMarks();
     renderDeck();
+    if (signal && signalSource() && signal.isPlaying()) signal.reroute();
   }
 
   // The plugin's saved picture may be new: show the current one.
@@ -717,7 +762,7 @@
   // A picture set or changed anywhere else (the plugin's sheet, the picker, a batch): app.js
   // announces it ('vext:pictures'). The new one shows, and the list is fetched again.
   document.addEventListener('vext:pictures', (e) => {
-    const ids = (e.detail && e.detail.ids) || [];
+    const ids = (e.detail?.ids) || [];
     const now = Date.now();
     for (const id of ids) imgStamp[id] = now;
     if (plugins.length) loadPlugins();
@@ -753,7 +798,7 @@
   function renderCheck() {
     if (!els) return;
     let html;
-    if (check && check.running) {
+    if (check?.running) {
       const of = check.total ? ` ${check.done} of ${check.total}` : '';
       html = `<span class="pg-check-run" title="${esc((check.current || []).join(', '))}"><span class="spinner" aria-hidden="true"></span>Checking${of}</span>
         <button type="button" data-act="check-cancel">Cancel</button>`;
@@ -765,17 +810,20 @@
 
   function scheduleCheckPoll() {
     clearTimeout(checkTimer);
-    checkTimer = active && check && check.running ? setTimeout(pollCheck, CHECK_POLL_MS) : null;
+    checkTimer = active && check?.running ? setTimeout(pollCheck, CHECK_POLL_MS) : null;
   }
 
   async function pollCheck() {
     const was = check;
     try { check = await V.api('/api/playground/check'); } catch { /* backend busy: next round */ }
-    if (was && was.running && check && !check.running) {
+    if (was?.running && check && !check.running) {
       loadPlugins(); // a cancelled check still recorded what it found
-      if (!check.cancelled) V.toast(check.total
-        ? `Checked ${check.done} ${check.done === 1 ? 'plugin' : 'plugins'}: ${check.ok} opened, ${check.failed} can't open here.`
-        : 'Nothing to check: every plugin listed has opened before.');
+      if (!check.cancelled) {
+        const pluginWord = check.done === 1 ? 'plugin' : 'plugins';
+        V.toast(check.total
+          ? `Checked ${check.done} ${pluginWord}: ${check.ok} opened, ${check.failed} can't open here.`
+          : 'Nothing to check: every plugin listed has opened before.');
+      }
     }
     renderCheck();
     scheduleCheckPoll();
@@ -814,36 +862,29 @@
   // The page's sound goes through the open plugin (once per opened plugin).
   async function routeBrowser() {
     const id = selectedId;
-    if (source !== 'browser' || !id || !isOpen() || host.is_instrument || host.editor_only || host.native_audition || routed === id) return;
+    if (patcherActive()) { if (source === 'browser') { await patcherTransport('play', 'browser'); } return; }
+    if (source !== 'browser' || !id || !isOpen() || host.is_instrument || routed === id) return;
     routed = id; // a failure isn't retried on every poll; switching the source tries again
     wantPlay = false;
     if (audioActive()) cursor = position();
     await command('/source', { kind: 'browser' });
   }
 
-  // The tab shown is the source: Browser routes the page's sound, Audio waits for Play. Signal is the
-  // file's source too (the rendered signal is the file): between Audio and Signal only the view changes.
-  function setSource(kind) {
-    const view = kind === 'signal' ? 'signal' : kind === 'file' ? 'audio' : fileView;
-    if (kind === 'signal') kind = 'file';
-    if (kind !== 'browser' && kind !== 'file') return;
-    if (kind === 'browser' && !hasShell()) return;
-    // Leaving the tab that records ends its recording (the Browser's, or the Signal's), whichever tab it goes to.
-    const dest = kind === 'browser' ? 'browser' : view === 'signal' ? 'signal' : 'audio';
-    if (brec.on && dest !== brec.source) stopBrowserRecord('', false); // the user went elsewhere: no tab switch
+  // Browser, file and continuous Signal are separate sound sources. A source
+  // change stops the previous one; only an explicit Create WAV replaces the file.
+  function updateFileView(kind, view) {
     if (kind === source) {
       if (kind === 'file' && view !== fileView) {
+        if (view === 'signal') pausePlayback();
         fileView = view;
         try { localStorage.setItem(TAB_KEY, view === 'signal' ? 'signal' : 'file'); } catch { /* storage unavailable */ }
         applyTab();
         renderDeck();
       }
-      return;
     }
-    source = kind;
-    fileView = view;
-    notice = '';
-    try { localStorage.setItem(TAB_KEY, kind === 'file' && view === 'signal' ? 'signal' : kind); } catch { /* storage unavailable */ }
+  }
+
+  function routeSource(kind) {
     // Browser and Audio never play together: what plays in the tab being left pauses.
     if (kind === 'file') pauseBrowserMedia();
     else if (recElPlaying() || (cmpEl && !cmpEl.paused)) pausePlayback(); // the page's players: Play goes on from there
@@ -856,6 +897,36 @@
       routed = null;
       hostRequest(selectedId, '/source', 'POST', { kind: 'file' }).catch(() => { /* playing a file switches anyway */ });
     }
+  }
+
+  function stopLeavingRecording(kind, view) {
+    const fileDest = view === 'signal' ? 'signal' : 'audio';
+    const dest = kind === 'browser' ? 'browser' : fileDest;
+    if (brec.on && dest !== brec.source) stopBrowserRecord('', false);
+  }
+
+  function storeSourceTab(kind, view) {
+    const tab = kind === 'file' && view === 'signal' ? 'signal' : kind;
+    try { localStorage.setItem(TAB_KEY, tab); } catch { /* storage unavailable */ }
+  }
+
+  function setSource(kind) {
+    let view = fileView;
+    if (kind === 'signal') view = 'signal';
+    else if (kind === 'file') view = 'audio';
+    if (signalSource() && kind !== 'signal' && signal) signal.stop();
+    if (kind === 'signal') kind = 'file';
+    if (kind !== 'browser' && kind !== 'file') return;
+    if (kind === 'browser' && !hasShell()) return;
+    // Leaving the tab that records ends its recording (the Browser's, or the Signal's), whichever tab it goes to.
+    stopLeavingRecording(kind, view); // the user went elsewhere: no tab switch
+    if (kind === source) { updateFileView(kind, view); return; }
+    if (patcherActive() && source === 'browser' && kind !== 'browser') patcherTransport('stop', 'browser');
+    source = kind;
+    fileView = view;
+    notice = '';
+    storeSourceTab(kind, view);
+    routeSource(kind);
     applyTab();
     renderDeck();
     if (kind === 'file') loadAudio();
@@ -867,33 +938,36 @@
   // the signal file played through it) into a WAV; stopping opens it as the Audio tab's file.
 
   // The tab whose Record shows: the one recording, else the tab shown ('signal' or 'browser').
-  const brecTab = () => (brec.on ? brec.source : source === 'file' && fileView === 'signal' ? 'signal' : 'browser');
+  const brecTab = () => {
+    if (brec.on) return brec.source;
+    return source === 'file' && fileView === 'signal' ? 'signal' : 'browser';
+  };
 
   // Why Record can't start (or ''). The browser's needs no instrument; a signal needs a rendered signal,
   // a plugin that takes a file, and the Audio tab's own recording off.
   function brecBlocker(tab = 'browser') {
     if (tab === 'signal') {
-      if (!signalHost.fileIsSignal()) return 'Render a signal first.';
-      if (host && host.recording) return 'The Audio tab\'s recording is on: stop it first.';
-      return recordBlocker();
+      if (!signal) return 'Open the Signal tab first.';
+      if (host?.recording) return 'The Audio tab\'s recording is on: stop it first.';
+      return '';
     }
-    if (isOpen() && host.editor_only) return 'FL native editors do not process browser audio.';
     return isOpen() && host.is_instrument
       ? 'An instrument doesn\'t take the browser\'s sound: close it to record the browser.' : '';
   }
 
   function renderBrec() {
-    if (!els || !els.brec) return;
+    if (!els?.brec) return;
     const on = brec.on;
     const tab = brecTab();
     const why = on ? '' : brecBlocker(tab);
-    const through = !on && isOpen() && !host.is_instrument && !host.editor_only && !host.native_audition ? ` (after ${pluginName(selectedId)})` : '';
+    const through = !on && isOpen() && !host.is_instrument ? ` (after ${pluginName(selectedId)})` : '';
     const what = tab === 'signal' ? 'Record the signal' : 'Record what plays in the browser';
     const title = on ? 'Stop recording: it becomes the Audio tab\'s file'
       : why || `${what} into the Audio tab${through}`;
     const off = !on && (!!why || brec.busy);
+    const recordLabel = on ? `<span class="pg-brec-time">${fmtTime(brec.seconds)}</span>` : 'Record';
     const html = `<button type="button" class="pg-rbtn pg-rec${on ? ' is-on' : ''}" data-act="brec" aria-pressed="${on}"
-        title="${esc(title)}"${off || brec.stopping ? ' disabled' : ''}>${ICON.record}<span>${on ? `<span class="pg-brec-time">${fmtTime(brec.seconds)}</span>` : 'Record'}</span></button>` +
+        title="${esc(title)}"${off || brec.stopping ? ' disabled' : ''}>${ICON.record}<span>${recordLabel}</span></button>` +
       (on ? '<span class="pg-brec-meter" title="Level of what is being recorded" aria-hidden="true"><span class="pg-brec-level"></span></span>' : '');
     setHtml('brec', els.brec, html);
     paintBrec();
@@ -901,7 +975,7 @@
 
   // The time and the level move without rewriting the button.
   function paintBrec() {
-    if (!els || !els.brec || !brec.on) return;
+    if (!els?.brec || !brec.on) return;
     const t = els.brec.querySelector('.pg-brec-time');
     if (t) t.textContent = fmtTime(brec.seconds);
     const level = els.brec.querySelector('.pg-brec-level');
@@ -943,46 +1017,55 @@
     });
   }
 
+  async function confirmBrowserPluginHint(tab) {
+    if (tab !== 'browser' || !isOpen() || host.is_instrument) return true;
+    let hint = true;
+    try { hint = localStorage.getItem(BREC_HINT_KEY) !== 'off'; } catch { /* storage unavailable: ask */ }
+    if (!hint) return true;
+    const name = pluginName(selectedId);
+    const r = await brecHintDialog(`${name} is open: the recording will be the browser's sound after ${name}. ` +
+      'For an accurate recording of the browser alone, close the plugin first.');
+    if (!r.ok) return false;
+    if (r.off) { try { localStorage.setItem(BREC_HINT_KEY, 'off'); } catch { /* storage unavailable */ } }
+    return true;
+  }
+
+  async function confirmBrowserRecording(tab) {
+    // The recording replaces the Audio tab's file (and the recording after the plugin that goes with it).
+    // A signal's own file is the one that plays: its recording replaces it on Stop, no question asked here.
+    const replaces = file || (audio?.status === 'decoding');
+    if (replaces) {
+      const name = (audio?.name) || (file?.name) || 'the file';
+      const ok = await V.confirmDialog(`Recording replaces ${name} in the Audio tab (and its recording after the plugin). Record anyway?`);
+      if (!ok) return false;
+    }
+    // An open plugin changes what the browser's recording is: the browser's sound after it (no hint for a
+    // signal: it always goes through the plugin, that is the point).
+    return confirmBrowserPluginHint(tab);
+  }
+
   async function startBrowserRecord(tab = 'browser') {
     if (brec.on || brec.busy || brecBlocker(tab)) return;
     brec.busy = true;
     renderBrec();
     try {
-      // The recording replaces the Audio tab's file (and the recording after the plugin that goes with it).
-      // A signal's own file is the one that plays: its recording replaces it on Stop, no question asked here.
-      const replaces = (file || (audio && audio.status === 'decoding')) && !(tab === 'signal' && signalHost.fileIsSignal());
-      if (replaces) {
-        const name = (audio && audio.name) || (file && file.name) || 'the file';
-        const ok = await V.confirmDialog(`Recording replaces ${name} in the Audio tab (and its recording after the plugin). Record anyway?`);
-        if (!ok) return;
-      }
-      // An open plugin changes what the browser's recording is: the browser's sound after it (no hint for a
-      // signal: it always goes through the plugin, that is the point).
-      if (tab === 'browser' && isOpen() && !host.is_instrument && !host.editor_only && !host.native_audition) {
-        let hint = true;
-        try { hint = localStorage.getItem(BREC_HINT_KEY) !== 'off'; } catch { /* storage unavailable: ask */ }
-        if (hint) {
-          const name = pluginName(selectedId);
-          const r = await brecHintDialog(`${name} is open: the recording will be the browser's sound after ${name}. ` +
-            'For an accurate recording of the browser alone, close the plugin first.');
-          if (!r.ok) return;
-          if (r.off) { try { localStorage.setItem(BREC_HINT_KEY, 'off'); } catch { /* storage unavailable */ } }
-        }
+      if (!await confirmBrowserRecording(tab)) return;
+      if (tab === 'signal' && signal) {
+        await signal.start();
+        if (!signal.isPlaying()) throw new Error('The signal audio could not start. Check its output device.');
       }
       const st = await V.api('/api/playground/browser-record', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on: true, source: tab }),
       });
       brec.on = true;
       brec.source = tab;
-      brec.seconds = num(st && st.seconds) || 0;
+      brec.seconds = num(st?.seconds) || 0;
       brec.peak = 0;
-      brec.through = (st && st.through) || null;
+      brec.through = (st?.through) || null;
       brecSchedule();
       // A signal records what comes out of the plugin while the file plays through it: start it (as Record does).
       if (tab === 'signal') {
         stopRecEl();
-        if (!audioActive() || host.dry) { playFrom = sel ? sel.a : cursor; await startPlayback(playFrom); }
-        else if (phase() === 'paused') await resumePlayback();
       }
     } catch (err) {
       V.toast(`Couldn't start recording ${tab === 'signal' ? 'the signal' : 'the browser'}: ${errText(err)}`, true);
@@ -1016,6 +1099,24 @@
 
   // Stop: the backend finishes the WAV and opens it as the Audio tab's file; the page shows that tab
   // (showAudio: not when the user has left the tab that records, see setSource).
+  async function finishBrowserRecording(r, from, seconds, showAudio) {
+    if (!await beforeNewFile()) return false; // as for any new file: nothing of the old one plays on
+    autoEditsPending = true; // Configuration > Audio's automatic edits, as soon as it is decoded
+    if (r.audio) applyAudio(r.audio); else loadAudio();
+    if (showAudio && (source !== 'file' || fileView !== 'audio')) setSource('file');
+    // The page would play on behind the Audio tab (a YouTube video, say): pause it. Not for a signal.
+    if (from === 'browser') V.api('/api/browser/audio/pause', { method: 'POST' }).catch(() => {});
+    const auto = autoEditsText(await autoEdits());
+    let what = 'from the browser';
+    if (from === 'signal') {
+      const through = brec.through ? ` (after ${brec.through})` : '';
+      what = `from the signal${through}`;
+    }
+    const autoText = auto ? `, ${auto}` : '';
+    V.toast(`Recorded ${fmtTime(seconds)} ${what}${autoText} — it's the Audio tab's file now`);
+    return true;
+  }
+
   async function stopBrowserRecord(note = '', showAudio = true) {
     if (!brec.on || brec.stopping) return;
     brec.stopping = true;
@@ -1036,18 +1137,7 @@
     brec.stopping = false;
     brec.peak = 0;
     if (note) V.toast(note, true);
-    if (r) {
-      await beforeNewFile(); // as for any new file: nothing of the old one plays on
-      autoEditsPending = true; // Configuration > Audio's automatic edits, as soon as it is decoded
-      if (r.audio) applyAudio(r.audio); else loadAudio();
-      if (showAudio && (source !== 'file' || fileView !== 'audio')) setSource('file');
-      // The page would play on behind the Audio tab (a YouTube video, say): pause it. Not for a signal.
-      if (from === 'browser') V.api('/api/browser/audio/pause', { method: 'POST' }).catch(() => {});
-      const auto = autoEditsText(await autoEdits());
-      const what = from === 'signal'
-        ? `from the signal${brec.through ? ` (after ${brec.through})` : ''}` : 'from the browser';
-      V.toast(`Recorded ${fmtTime(seconds)} ${what}${auto ? `, ${auto}` : ''} — it's the Audio tab's file now`);
-    }
+    if (r && !await finishBrowserRecording(r, from, seconds, showAudio)) return;
     renderBrec();
   }
 
@@ -1076,7 +1166,8 @@
     const signalTab = audioTab && fileView === 'signal';
     els.web.classList.toggle('is-tab-audio', audioTab);
     els.web.classList.toggle('is-tab-signal', signalTab);
-    const shown = !audioTab ? 'browser' : signalTab ? 'signal' : 'file';
+    const audioShown = signalTab ? 'signal' : 'file';
+    const shown = audioTab ? audioShown : 'browser';
     for (const b of els.srcBtns) {
       const on = b.dataset.src === shown;
       b.setAttribute('aria-selected', String(on));
@@ -1103,32 +1194,40 @@
     applyAudio(st);
   }
 
+  function playArrivedAudio(ready, prev) {
+    // Picked just now: it plays as soon as it's decoded (and a plugin can hear it).
+    if (ready && audioWanted && (prev?.status !== 'ready' || prev.source_path !== audio.source_path)) {
+      audioWanted = false;
+      const at = Math.min(resumeAt, Math.max(0, file.duration - 0.05));
+      resumeAt = 0;
+      if (!playBlocker()) startPlayback(at);
+    }
+  }
+
+  function resetChangedAudio(ready, was) {
+    if (!ready || !was || was.path !== file.path) {
+      if (!ready || (was && was.path !== file.path)) { sel = null; cursor = 0; dropAutoLoop(); }
+    }
+  }
+
   function applyAudio(st) {
     const prev = audio;
     audio = st && typeof st === 'object' ? st : null;
     const ready = !!audio && audio.status === 'ready' && !!audio.info;
     const was = file;
     file = ready ? { path: audio.source_path, name: audio.name, duration: audio.info.duration_s } : null;
-    if (!ready || !was || was.path !== file.path) {
-      if (!ready || (was && was.path !== file.path)) { sel = null; cursor = 0; dropAutoLoop(); }
-    }
+    resetChangedAudio(ready, was);
     if (ready && pendingLoop) { setLoopMode(pendingLoop); pendingLoop = null; }
     const srcTrack = ready ? { ...audio.info, version: audio.version } : null;
-    const rec = audio && audio.recording;
-    const recTrack = rec && rec.exists ? { ...rec } : null;
+    const rec = audio?.recording;
+    const recTrack = rec?.exists ? { ...rec } : null;
     if (wv) {
       wv.setSource(srcTrack);
       wv.setRecording(recTrack);
       if (!ready) wv.setSelection(null);
     }
-    // Picked just now: it plays as soon as it's decoded (and a plugin can hear it).
-    if (ready && audioWanted && (!prev || prev.status !== 'ready' || prev.source_path !== audio.source_path)) {
-      audioWanted = false;
-      const at = Math.min(resumeAt, Math.max(0, file.duration - 0.05));
-      resumeAt = 0;
-      if (!playBlocker()) startPlayback(at);
-    }
-    if (audio && audio.status === 'error') audioWanted = false;
+    playArrivedAudio(ready, prev);
+    if (audio?.status === 'error') audioWanted = false;
     if (ready && autoEditsPending) {
       autoEditsPending = false;
       applyAutoEdits();
@@ -1141,8 +1240,8 @@
   // Polled while something changes by itself: decoding, or the recording growing.
   function scheduleAudioPoll() {
     if (audioTimer) return; // one is on its way (the host poll calls this more often than it runs)
-    const decoding = audio && audio.status === 'decoding';
-    const growing = !!host && (host.recording || !!(audio && audio.recording && audio.recording.armed));
+    const decoding = audio?.status === 'decoding';
+    const growing = fileRecording() || !!(audio?.recording?.armed);
     if (!(active || keepOn) || !(decoding || growing)) return;
     audioTimer = setTimeout(async () => {
       audioTimer = null;
@@ -1151,7 +1250,7 @@
   }
 
   async function chooseFile() {
-    const dialog = tauri() && tauri().dialog;
+    const dialog = tauri()?.dialog;
     if (!dialog || typeof dialog.open !== 'function') {
       // No system dialog here (a plain browser tab): the path is typed (or the file dropped).
       els.pathForm.hidden = false;
@@ -1178,7 +1277,7 @@
     path = String(path || '').trim().replace(/^"(.*)"$/, '$1');
     if (!path) return;
     if (source !== 'file') setSource('file');
-    await beforeNewFile();
+    if (!await beforeNewFile()) return;
     notice = '';
     audioWanted = true;
     autoEditsPending = true;
@@ -1198,7 +1297,7 @@
   async function uploadAudio(f) {
     if (!f) return;
     if (source !== 'file') setSource('file');
-    await beforeNewFile();
+    if (!await beforeNewFile()) return;
     notice = '';
     audioWanted = true;
     autoEditsPending = true;
@@ -1214,6 +1313,10 @@
   }
 
   async function beforeNewFile() {
+    if (patcherActive()) {
+      if (fileRecording() && !await patcherTransport('record', 'audio', {on:false})) return false;
+      if (patcherState.status?.source === 'audio' && !await patcherTransport('stop', 'audio')) return false;
+    }
     stopRecEl();
     pageHold = null;
     autoEditsPending = false;
@@ -1222,15 +1325,16 @@
     sel = null;
     dropAutoLoop();
     if (wv) wv.setSelection(null);
-    if (selectedId && isOpen() && (audioActive() || host.recording)) {
+    if (!patcherActive() && selectedId && isOpen() && (audioActive() || host.recording)) {
       ending = true;
       try { await command('/stop'); } finally { ending = false; }
     }
+    return true;
   }
 
   // `edges`: ignore the selection, a fade goes on the file's own start / end.
   async function edit(op, edges = false) {
-    if (!file || editBusy) return;
+    if (!file || editBusy || fileRecording()) return;
     const body = { op };
     if (!edges && sel && sel.b - sel.a >= 0.001) Object.assign(body, { start_s: round3(sel.a), end_s: round3(sel.b) });
     else if (op !== 'normalize') body.length_s = fadeLen;
@@ -1271,16 +1375,16 @@
   // Takes the file out of the Audio tab (and the recording after the plugin that belongs to it).
   // The file on disk is never touched.
   async function removeFile() {
-    if (!audio || audio.status === 'empty' || (host && host.recording)) return;
+    if (!audio || audio.status === 'empty' || fileRecording()) return;
     const name = audio.name || 'the file';
     const extra = hasRecording() ? ', and the recording after the plugin (it can\'t be brought back: save it first to keep it)' : '';
     const ok = await V.confirmDialog(`Remove ${name} from the Audio tab${extra}? The file on disk is not touched.`);
     if (!ok) return;
-    await beforeNewFile(); // nothing of it plays on
+    if (!await beforeNewFile()) return; // nothing of it plays on
     audioWanted = false;
     // Both players let go of the files (load() ends their pending requests): the server can delete them.
     for (const el of [recEl, cmpEl]) {
-      if (el && el.getAttribute('src')) { el.removeAttribute('src'); el.load(); }
+      if (el?.getAttribute('src')) { el.removeAttribute('src'); el.load(); }
     }
     try {
       applyAudio(await V.api('/api/playground/audio', { method: 'DELETE' }));
@@ -1291,7 +1395,7 @@
   }
 
   async function undoEdit() {
-    if (!audio || !audio.can_undo || editBusy) return;
+    if (!audio?.can_undo || editBusy || fileRecording()) return;
     editBusy = true;
     try {
       applyAudio(await V.api('/api/playground/audio/undo', { method: 'POST' }));
@@ -1308,8 +1412,10 @@
   const untilRange = (at) => (!loopOn && sel && sel.b - sel.a >= 0.01 && at >= sel.a - 0.001 && at < sel.b
     ? [round3(sel.a), round3(sel.b)] : null);
   // What Loop repeats: the selection, else (or with Loop All) the whole file.
-  const loopRange = () => (sel && sel.b - sel.a >= 0.01 && !loopAll ? [round3(sel.a), round3(sel.b)]
-    : (file ? [0, round3(file.duration)] : null));
+  const loopRange = () => {
+    if (sel && sel.b - sel.a >= 0.01 && !loopAll) return [round3(sel.a), round3(sel.b)];
+    return file ? [0, round3(file.duration)] : null;
+  };
 
   // The selection went away without the wave telling (a new file): a loop made for it goes too.
   function dropAutoLoop() {
@@ -1329,6 +1435,7 @@
     if (wv) wv.setLoop(on);
     if (recEl) recEl.loop = on && (!sel || loopAll);
     renderTransport();
+    if (patcherActive()) { await patcherTransport('loop','audio',{loop:on ? loopRange() : null}); return; }
     if (selectedId && isOpen() && audioActive()) {
       const r = on ? loopRange() : null;
       await command('/loop', r ? { start_s: r[0], end_s: r[1] } : {});
@@ -1336,7 +1443,10 @@
   }
 
   // The loop as one choice (the Analyzer's timeline): 'off', 'sel' (the selection, else the whole file), 'all'.
-  const loopMode = () => (!loopOn ? 'off' : loopAll ? 'all' : 'sel');
+  const loopMode = () => {
+    if (loopOn) return loopAll ? 'all' : 'sel';
+    return 'off';
+  };
   function setLoopMode(mode) {
     return mode === 'off' ? setLoop(false) : setLoop(true, false, mode === 'all');
   }
@@ -1352,6 +1462,8 @@
       setLoop(true, true); // also tells the plugin's stream the range
     } else if (!has && had && loopOn && loopAuto) {
       setLoop(false);
+    } else if (loopOn && patcherActive()) {
+      patcherTransport('loop','audio',{loop:loopRange()});
     } else if (loopOn && selectedId && isOpen() && audioActive()) {
       // A loop follows the selection (playing on from where it is).
       const r = loopRange();
@@ -1363,12 +1475,11 @@
 
   // ---- the recording ----
 
-  const recInfo = () => (audio && audio.recording) || {};
+  const recInfo = () => (audio?.recording) || {};
   const hasRecording = () => !!recInfo().exists;
 
   function recordBlocker() {
-    if (host && host.native_audition) return 'Editor export and recording are not validated; use Monitor for audition.';
-    if (host && host.editor_only) return 'Recording through FL native editors is not available yet.';
+    if (patcherActive()) return file ? '' : 'Open an audio file first.';
     if (!file) return 'Open an audio file first.';
     if (!selectedId) return 'Pick a plugin: what comes out of it is recorded.';
     const p = phase();
@@ -1378,8 +1489,13 @@
     return '';
   }
 
+  async function togglePatcherRecord() {
+    const on=!patcherState.status?.recording; if (on && recordBlocker()) { notice=recordBlocker();renderDeck();return; } await patcherTransport('record','audio',{on}); if(on && !(patcherState.status?.playing && !patcherState.status?.paused && patcherState.status?.source==='audio')) { await startPlayback(sel?sel.a:cursor); } loadAudio();
+  }
+
   async function toggleRecord() {
-    if (host && host.recording) {
+    if (patcherActive()) return togglePatcherRecord();
+    if (host?.recording) {
       await command('/record', { on: false });
       loadAudio();
       return;
@@ -1397,33 +1513,43 @@
 
   // The recording, as recorded (without the plugin): through the open plugin's
   // audio stream (same device), else in the page.
+  function recordingHoldKind() {
+    let held = null;
+    if (pageHold) held = pageHold.which;
+    else if (phase() === 'paused') held = host.dry ? 'recording' : 'source';
+    return held;
+  }
+
+  async function playRecordingThroughPlugin(at) {
+    stopRecEl();
+    wantPlay = false;
+    routed = null;
+    const r = loopOn ? loopRange() : null;
+    cursor = Math.max(0, at || 0);
+    const u = untilRange(cursor);
+    await command('/play', { which: 'recording', start_s: round3(cursor), ...(r ? { loop: r } : {}), ...(u ? { until: u } : {}) });
+    startTick();
+  }
+
   async function playRecording() {
     if (!hasRecording()) return;
     // Its own button pauses and resumes the recording the same way the main one does the file.
-    const held = pageHold ? pageHold.which : phase() === 'paused' ? (host.dry ? 'recording' : 'source') : null;
+    const held = recordingHoldKind();
     if (held === 'recording') { await resumePlayback(); return; }
     if (playingWhich() === 'recording' && !held) { await pausePlayback(); return; }
     pageHold = null;
     const at = sel ? sel.a : position();
     playFrom = Math.max(0, at || 0);
-    if (selectedId && isOpen() && !host.is_instrument && !host.editor_only && !host.native_audition) {
-      stopRecEl();
-      wantPlay = false;
-      routed = null;
-      const r = loopOn ? loopRange() : null;
-      cursor = Math.max(0, at || 0);
-      const u = untilRange(cursor);
-      await command('/play', { which: 'recording', start_s: round3(cursor), ...(r ? { loop: r } : {}), ...(u ? { until: u } : {}) });
-      startTick();
-      return;
+    if (selectedId && isOpen() && !host.is_instrument) {
+      return playRecordingThroughPlugin(at);
     }
     await playInPage('recording', at);
   }
 
   // With a recording (and not recording again), Play plays the original and the recording together:
   // into the open plugin (what one plugin made goes on into the next), else in the page to compare.
-  const comparing = () => hasRecording() && !(host && host.recording);
-  const pluginTakesFile = () => !!selectedId && isOpen() && !host.is_instrument && !host.editor_only && !host.native_audition;
+  const comparing = () => hasRecording() && !fileRecording();
+  const pluginTakesFile = () => !!selectedId && isOpen() && !host.is_instrument;
   // The M buttons. In the page they are the two gains of the tap graph (an element's own `volume` no
   // longer matters once it is routed through it; without the graph it is the fallback); into a plugin
   // the worker's mix is told.
@@ -1443,7 +1569,8 @@
   function applyMutes() {
     setMute('src', srcMuted());
     setMute('rec', muteRec);
-    if (host && host.mix && audioActive()) command('/mix', { mute_source: muteSrc, mute_recording: muteRec });
+    if (patcherActive()) patcherTransport('mix','audio',{mute_source:muteSrc,mute_recording:muteRec});
+    else if (host?.mix && audioActive()) command('/mix', { mute_source: muteSrc, mute_recording: muteRec });
   }
 
   // ---- the in-page tap: what plays in the page, for the Analyzer ----
@@ -1462,7 +1589,7 @@
   }
 
   async function buildGraph() {
-    const AC = window.AudioContext || window.webkitAudioContext;
+    const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
     if (!AC) return false;
     let ctx = null;
     try {
@@ -1485,7 +1612,7 @@
         });
         node.port.onmessage = (e) => {
           const d = e.data;
-          if (!tap.on || !d || !d.before || !V.audioBus || typeof V.audioBus.pushLocal !== 'function') return;
+          if (!tap.on || !d?.before || typeof V.audioBus?.pushLocal !== 'function') return;
           V.audioBus.pushLocal({ rate: ctx.sampleRate, before: d.before, after: d.after });
         };
         tap.afterSrc.connect(node, 0, 1);
@@ -1502,24 +1629,28 @@
   }
 
   // Routes the page's players through the graph (once each; an element can only be routed once).
+  function attachTapElement(which, ctx) {
+    const el = which === 'src' ? recEl : cmpEl;
+    if (!el || tap[`${which}Node`]) return;
+    let node;
+    try { node = ctx.createMediaElementSource(el); } catch { return; }
+    tap[`${which}Node`] = node;
+    if (which === 'src') {
+      node.connect(tap.gSrc);
+      node.connect(tap.afterSrc);
+      if (tap.node) node.connect(tap.node, 0, 0);
+    } else {
+      node.connect(tap.gRec);
+      node.connect(tap.afterCmp);
+    }
+    setMute(which, which === 'src' ? srcMuted() : muteRec);
+  }
+
   async function attachTap() {
     if (!(await ensureGraph())) return;
     const ctx = tap.ctx;
     for (const which of ['src', 'cmp']) {
-      const el = which === 'src' ? recEl : cmpEl;
-      if (!el || tap[`${which}Node`]) continue;
-      let node;
-      try { node = ctx.createMediaElementSource(el); } catch { continue; }
-      tap[`${which}Node`] = node;
-      if (which === 'src') {
-        node.connect(tap.gSrc);
-        node.connect(tap.afterSrc);
-        if (tap.node) node.connect(tap.node, 0, 0);
-      } else {
-        node.connect(tap.gRec);
-        node.connect(tap.afterCmp);
-      }
-      setMute(which, which === 'src' ? srcMuted() : muteRec);
+      attachTapElement(which, ctx);
     }
   }
 
@@ -1546,7 +1677,7 @@
 
   function suspendTap() {
     tap.idle = null;
-    if (tap.ctx && tap.ctx.state === 'running' && !pagePlaying()) tap.ctx.suspend().catch(() => {});
+    if (tap.ctx?.state === 'running' && !pagePlaying()) tap.ctx.suspend().catch(() => {});
   }
 
   // Before the page plays: the context runs again (a suspended one would make the sound silent).
@@ -1558,32 +1689,11 @@
 
   // The page's players load with CORS (the desktop app's page and the backend are different origins):
   // a cross-origin element routed through an AudioContext would otherwise be silent.
-  let pendingPageTransport = null;
-  let sendingPageTransport = false;
-  async function reportPageTransport(playing, position) {
-    pendingPageTransport = { playing, position: Number.isFinite(position) ? Math.max(0, position) : 0 };
-    if (sendingPageTransport) return;
-    sendingPageTransport = true;
-    try {
-      while (pendingPageTransport) {
-        const body = pendingPageTransport;
-        pendingPageTransport = null;
-        await V.api('/api/playground/transport', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      }
-    } catch { /* the next media event retries after a backend disconnect */ }
-    finally { sendingPageTransport = false; }
-  }
-
   function newPlayer() {
     const el = new Audio();
     el.crossOrigin = 'anonymous';
     el.preload = 'auto';
     for (const ev of ['play', 'pause', 'ended']) el.addEventListener(ev, syncTap);
-    for (const ev of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'timeupdate', 'waiting', 'emptied']) {
-      el.addEventListener(ev, () => {
-        if (el === recEl) reportPageTransport(!el.paused && !el.ended && !el.seeking && el.readyState >= 3, el.currentTime);
-      });
-    }
     return el;
   }
 
@@ -1606,12 +1716,12 @@
   async function playInPage(which, at, compare = false) {
     if (!recEl) {
       recEl = newPlayer();
-      recEl.addEventListener('ended', () => { cursor = playFrom; pageHold = null; if (cmpEl) cmpEl.pause(); renderDeck(); });
+      recEl.addEventListener('ended', () => { cursor = playFrom; pageHold = null; if (cmpEl) { cmpEl.pause(); } renderDeck(); });
       recEl.addEventListener('pause', () => renderDeck());
       recEl.addEventListener('play', () => { renderDeck(); startTick(); });
     }
     const path = which === 'source'
-      ? `/api/playground/audio/source.wav?v=${(audio && audio.version) || 0}`
+      ? `/api/playground/audio/source.wav?v=${(audio?.version) || 0}`
       : `/api/playground/audio/recording.wav?v=${recInfo().version || 0}`;
     if (!recEl.src.endsWith(path)) recEl.src = `${V.API_BASE || ''}${path}`;
     recElWhich = which;
@@ -1643,7 +1753,7 @@
     stopRecEl();
     // Both players let go of the file (load() ends their pending requests): the server can delete it.
     for (const el of [recEl, cmpEl]) {
-      if (el && el.getAttribute('src')) { el.removeAttribute('src'); el.load(); }
+      if (el?.getAttribute('src')) { el.removeAttribute('src'); el.load(); }
     }
     try {
       applyAudio(await V.api('/api/playground/audio/recording', { method: 'DELETE' }));
@@ -1655,7 +1765,7 @@
   // ---- Capture: a picture of the waveforms (as shown: zoom, selection), saved where the user picks ----
 
   function showCaptureMenu(on) {
-    if (!els || !els.capMenu) return;
+    if (!els?.capMenu) return;
     els.capMenu.hidden = !on;
     els.capBtn.setAttribute('aria-expanded', String(!!on));
     if (on) {
@@ -1682,11 +1792,11 @@
   // Saves a captured picture: Windows' save dialog (suggested `<file> - <what> (<plugin>).png`; the plugin
   // is named when `withPlugin` and one is open), then the bytes go to the backend, which writes them.
   async function savePicture(blob, what, withPlugin = false) {
-    const base = ((file && file.name) || 'Audio').replace(/\.[^.]+$/, '');
+    const base = ((file?.name) || 'Audio').replace(/\.[^.]+$/, '');
     const plugin = withPlugin && selectedId && isOpen() ? ` (${pluginName(selectedId)})` : '';
-    const name = `${base} - ${what}${plugin}`.replace(/[<>:"/\\|?*]+/g, ' ');
+    const name = `${base} - ${what}${plugin}`.replaceAll(/[<>:"/\\|?*]+/g, ' ');
     let path = null;
-    const dialog = tauri() && tauri().dialog;
+    const dialog = tauri()?.dialog;
     if (dialog && typeof dialog.save === 'function') {
       try {
         path = await dialog.save({ title: 'Save the picture', defaultPath: `${name}.png`,
@@ -1710,11 +1820,11 @@
 
   async function saveRecording() {
     if (!hasRecording()) return;
-    const base = ((file && file.name) || 'Recording').replace(/\.[^.]+$/, '');
+    const base = ((file?.name) || 'Recording').replace(/\.[^.]+$/, '');
     const plugin = selectedId && isOpen() ? pluginName(selectedId) : '';
-    const suggested = `${base} (${plugin || 'processed'}).wav`.replace(/[<>:"/\\|?*]+/g, ' ');
+    const suggested = `${base} (${plugin || 'processed'}).wav`.replaceAll(/[<>:"/\\|?*]+/g, ' ');
     let path = null;
-    const dialog = tauri() && tauri().dialog;
+    const dialog = tauri()?.dialog;
     if (dialog && typeof dialog.save === 'function') {
       try {
         path = await dialog.save({ title: 'Save the recording', defaultPath: suggested,
@@ -1737,11 +1847,11 @@
   // ---------- file transport ----------
 
   // The worker takes commands in order, so of two quick plays the later one wins.
-  async function startPlayback(at) {
-    if (!file || playBlocker()) return;
-    pageHold = null;
-    if (media && media.playing) pauseBrowserMedia(); // Browser and Audio never play together
-    if (!pluginTakesFile()) { await (comparing() ? playCompare(at) : playInPage('source', at)); return; }
+  async function startPatcherPlayback(at) {
+    stopRecEl(); cursor=Math.max(0,at||0); const r=loopOn?loopRange():null; const u=untilRange(cursor); await patcherTransport('play','audio',{which:'source',start_s:round3(cursor),...(r?{loop:r}:{}),...(u?{until:u}:{}),...(comparing()?{with_recording:true,mute_source:muteSrc,mute_recording:muteRec}:{})});
+  }
+
+  async function startPluginPlayback(at) {
     stopRecEl();
     playsInFlight++;
     wantPlay = true;
@@ -1753,15 +1863,25 @@
       // The recording plays along into the plugin (the backend leaves it out while Record is on).
       const mix = comparing() ? { with_recording: true, mute_source: muteSrc, mute_recording: muteRec } : {};
       const st = await command('/play', { which: 'source', start_s: round3(cursor), ...(r ? { loop: r } : {}), ...(u ? { until: u } : {}), ...mix });
-      if (!st) wantPlay = false;
-      else startTick();
+      if (st) startTick();
+      else wantPlay = false;
     } finally {
       playsInFlight--;
     }
   }
 
+  async function startPlayback(at) {
+    if (!file || playBlocker()) return;
+    pageHold = null;
+    if (media?.playing) pauseBrowserMedia(); // Browser and Audio never play together
+    if (patcherActive()) return startPatcherPlayback(at);
+    if (!pluginTakesFile()) { await (comparing() ? playCompare(at) : playInPage('source', at)); return; }
+    await startPluginPlayback(at);
+  }
+
   async function resumePlayback() {
-    if (media && media.playing) pauseBrowserMedia(); // Browser and Audio never play together
+    if (patcherActive()) return patcherTransport('resume', 'audio');
+    if (media?.playing) pauseBrowserMedia(); // Browser and Audio never play together
     if (pageHold) return resumeInPage();
     wantPlay = true;
     await command('/resume');
@@ -1769,6 +1889,7 @@
 
   // Pause keeps the playhead where it is (and the start point Stop goes back to).
   async function pausePlayback() {
+    if (patcherActive()) return patcherTransport('pause', 'audio');
     if (recElPlaying() || (cmpEl && !cmpEl.paused)) {
       pageHold = { which: recElWhich || 'source', compare: !!cmpEl && !cmpEl.paused };
       if (recEl) cursor = recEl.currentTime;
@@ -1791,21 +1912,26 @@
   }
 
   // back: where the playhead goes (default the selection's start, else the file's).
+  function stopPosition(back) {
+    if (back == null) return sel ? sel.a : 0;
+    return back;
+  }
+
   async function stopPlayback(back) {
+    if (patcherActive()) { await patcherTransport('stop', 'audio'); cursor=stopPosition(back); renderDeck(); return; }
     wantPlay = false;
     pageHold = null;
     ending = true;
     if (recElPlaying()) { recEl.pause(); recEl.currentTime = 0; }
     if (cmpEl) cmpEl.pause();
     try {
-      if (audioActive() || (host && host.recording)) await command('/stop');
+      if (audioActive() || (host?.recording)) await command('/stop');
     } finally {
       ending = false;
     }
-    cursor = back != null ? back : (sel ? sel.a : 0);
+    cursor = stopPosition(back);
     if (!pluginTakesFile()) {
       if (recEl) recEl.currentTime = cursor;
-      reportPageTransport(false, cursor);
     }
     renderDeck();
     loadAudio();
@@ -1814,9 +1940,15 @@
   // The Audio tab's Play button and Space: starts from the start point (the selection's start, else the
   // playhead); pressed while playing it pauses, pressed while paused it goes on from there. Only Stop
   // (the square) goes back to the start point. A recording through the plugin is the exception: it ends.
+  function playPausePatcher() {
+    if (patcherState.status?.paused) { return resumePlayback(); } if (patcherState.status?.playing && !patcherState.status?.paused && patcherState.status?.source==='audio') { return pausePlayback(); } const why=playBlocker(); if (why) { notice=why; renderDeck(); return; } playFrom=sel?sel.a:cursor; return startPlayback(playFrom);
+  }
+
   function onPlayPause() {
+    if (signalSource() && signal) return signal.toggle();
+    if (patcherActive()) return playPausePatcher();
     if (isPaused()) return resumePlayback();
-    if (host && host.recording && (audioActive() || recElPlaying())) return stopPlayback(playFrom);
+    if (host?.recording && (audioActive() || recElPlaying())) return stopPlayback(playFrom);
     if (recElPlaying() || phase() === 'playing' || (cmpEl && !cmpEl.paused)) return pausePlayback();
     const why = playBlocker();
     if (why) { notice = why; renderDeck(); return; }
@@ -1826,6 +1958,7 @@
 
   // The Analyzer's Play / Stop button keeps its old meaning: playing, it stops back at the start point.
   function onPlayStop() {
+    if (signalSource() && signal) return signal.toggle();
     if (isPaused()) return resumePlayback();
     if (recElPlaying() || audioActive() || (cmpEl && !cmpEl.paused)) return stopPlayback(playFrom);
     const why = playBlocker();
@@ -1836,7 +1969,7 @@
 
   // A selection plays to its end: then it stops back at the start point (or, looping, starts over).
   function atSelectionEnd(t) {
-    if (!sel || sel.b - sel.a < 0.01 || t < sel.b || t > sel.b + 0.5 || endStopping || (host && host.recording)) return;
+    if (!sel || sel.b - sel.a < 0.01 || t < sel.b || t > sel.b + 0.5 || endStopping || (host?.recording)) return;
     if (playFrom < sel.a - 0.001 || playFrom >= sel.b) return; // started outside it: plays on
     if (loopOn && loopAll) return; // the whole file repeats: the selection's end is nothing special
     if (loopOn) {
@@ -1851,14 +1984,14 @@
   async function seekTo(t) {
     const d = duration();
     t = Math.max(0, d ? Math.min(t, Math.max(0, d - 0.001)) : t);
-    if (recElPlaying()) { recEl.currentTime = t; if (cmpEl && !cmpEl.paused) cmpEl.currentTime = t; return; }
+    if (patcherActive()) { cursor=t; await patcherTransport('seek','audio',{seconds:round3(t)}); return; }
+    if (recElPlaying()) { recEl.currentTime = t; if (cmpEl && !cmpEl.paused) { cmpEl.currentTime = t; } return; }
     if (audioActive()) {
       await command('/seek', { seconds: round3(t) });
     } else {
       cursor = t;
       if (!pluginTakesFile()) {
         if (recEl) recEl.currentTime = t;
-        reportPageTransport(false, t);
       }
       renderDeck();
     }
@@ -1893,7 +2026,7 @@
     if (!m || typeof m !== 'object' || !('has' in m)) return;
     // Another video (or page): the timeline's selection and loop were for the one before.
     const key = `${m.title || ''}|${Math.round(num(m.d) || 0)}`;
-    if (media && media.has && m.has && key !== `${media.title}|${Math.round(media.d)}`) {
+    if (media?.has && m.has && key !== `${media.title}|${Math.round(media.d)}`) {
       bsel = null;
       if (bLoop === 'sel') { bLoop = 'off'; bLoopAuto = false; }
     }
@@ -1926,7 +2059,8 @@
   }
   // What the page's script loops: the timeline's selection, the whole media, or nothing.
   function sendBrowserLoop() {
-    const r = bLoop === 'off' ? null : bLoop === 'sel' && bsel ? [round3(bsel.a), round3(bsel.b)] : 'all';
+    let r = null;
+    if (bLoop !== 'off') r = bLoop === 'sel' && bsel ? [round3(bsel.a), round3(bsel.b)] : 'all';
     return mediaPost('/api/browser/media/loop', { range: r });
   }
   // The browser's media pauses (every page): leaving the Browser tab, or the Audio tab starting to play.
@@ -2056,7 +2190,7 @@
   // An overlay hides the browser right away (it is drawn already); closing it shows the browser again.
   document.addEventListener('vext:overlay', (e) => {
     if (!active) return;
-    if (e.detail && e.detail.open) placeBrowser();
+    if (e.detail?.open) placeBrowser();
     else schedulePlace();
   });
 
@@ -2077,13 +2211,7 @@
     renderCheck();
   }
 
-  function renderChrome() {
-    if (!els) return;
-    const shell = hasShell();
-    els.back.disabled = !shell || !nav.can_go_back;
-    els.forward.disabled = !shell || !nav.can_go_forward;
-    els.reload.disabled = !shell;
-    // While a page loads, Reload stops it instead (like any browser).
+  function updateReloadControl(shell) {
     const stopping = shell && nav.loading;
     if (els.reload.dataset.nav !== (stopping ? 'stop' : 'reload')) {
       els.reload.dataset.nav = stopping ? 'stop' : 'reload';
@@ -2092,12 +2220,27 @@
       els.reload.setAttribute('aria-label', label);
       els.reload.title = label;
     }
-    els.home.disabled = !shell;
-    els.url.disabled = !shell;
+  }
+
+  function updateAddressControl() {
     if (!addressDirty || document.activeElement !== els.url) {
       addressDirty = false;
       if (els.url.value !== nav.url) els.url.value = nav.url;
     }
+  }
+
+  function renderChrome() {
+    if (!els) return;
+    const shell = hasShell();
+    els.back.disabled = !shell || !nav.can_go_back;
+    els.forward.disabled = !shell || !nav.can_go_forward;
+    els.reload.disabled = !shell;
+    // While a page loads, Reload stops it instead (like any browser).
+    updateReloadControl(shell);
+    els.home.disabled = !shell;
+    els.fit.disabled = !shell;
+    els.url.disabled = !shell;
+    updateAddressControl();
     els.url.title = nav.url;
     els.title.textContent = nav.title;
     els.title.title = nav.title;
@@ -2149,8 +2292,6 @@
 
   // What the Browser source line says, depending on the plugin.
   function browserNote() {
-    if (host && host.clock_only) return 'Clock follows playback and BPM. Audio plays normally.';
-    if (host && host.editor_only) return 'FL native editor only. Browser audio plays normally and is not sent to this plugin.';
     if (!selectedId) return 'Pick a plugin, then play something on this page: you hear it through the plugin.';
     const ph = phase();
     if (ph === 'starting') return 'The page\'s sound goes through the plugin as soon as it\'s open.';
@@ -2171,25 +2312,6 @@
 
   const hearingPage = () => !!host && host.source_kind === 'browser' && performance.now() - soundAt < SOUND_HOLD_MS;
 
-  // The Plugin buffer readout while sound plays through the plugin (host.audio from the worker's reports):
-  // the buffer's target, the plugin's CPU load, and the dropouts so far.
-  function bufferText() {
-    if (!host || !host.audio || host.audio.target_ms == null) return '';
-    const a = host.audio;
-    const parts = [`Buffer ${Math.round(Number(a.target_ms))} ms`];
-    if (a.load_pct != null) parts.push(`CPU ${Math.round(Number(a.load_pct))} %`);
-    const drops = (Number(a.starves) || 0) + (Number(a.xruns) || 0);
-    if (drops > 0) parts.push(`${drops} dropout${drops === 1 ? '' : 's'}`);
-    return parts.join(' · ');
-  }
-
-  // Above 100 % CPU for two reports in a row: the plugin can't keep up at any buffer size.
-  function overloadHtml() {
-    if (overloads < 2 || !selectedId) return '';
-    return `<span class="pg-buffer-warn">${esc(pluginName(selectedId))} needs more CPU than real time at this buffer size: `
-      + 'it will stutter whatever the Plugin buffer. Raise Buffer size in Configuration › Audio.</span>';
-  }
-
   function renderDeck() {
     if (!els) return;
     const shell = hasShell();
@@ -2203,9 +2325,6 @@
     els.deck.classList.toggle('is-signal', source === 'file' && fileView === 'signal'); // its Record shows here
     els.browserNote.textContent = browserNote();
     setHtml('session', els.session, sessionHtml());
-    const buffer = bufferText();
-    setHtml('buffer', els.buffer, buffer ? esc(buffer) : '');
-    els.buffer.hidden = !buffer;
 
     renderBrec();
     renderTransport();
@@ -2215,34 +2334,45 @@
     updateListMarks();
   }
 
-  function renderTransport() {
-    if (!els) return;
-    const p = phase();
-    const isRunning = running() || recElPlaying();
-    const blocker = playBlocker();
-    const d = duration();
+  function renderSignalTransport() {
+    if (signalSource()) {
+      const on = !!(signal?.state().wanted);
+      els.play.disabled = !signal;
+      els.play.innerHTML = on ? ICON.stop : ICON.play;
+      els.play.dataset.icon = on ? 'Stop signal' : 'Start signal';
+      els.play.setAttribute('aria-label', on ? 'Stop signal' : 'Start signal');
+      els.play.title = on ? 'Stop continuous signal (Space)' : 'Start continuous signal (Space)';
+      els.stop.disabled = !on;
+      els.loop.disabled = els.loopAll.disabled = true;
+      els.cur.textContent = fmtTimeMs(liveSignalState.seconds || 0);
+      els.dur.textContent = 'Live';
+      els.selInfo.hidden = true;
+    }
+  }
 
-    // The main button pauses and resumes; the square is Stop's alone. While a recording through the
-    // plugin runs the button still ends it (a pause would leave a gap in what is recorded).
-    const play = els.play;
-    const recordingNow = !!(host && host.recording);
-    const paused = isPaused();
-    play.disabled = !isRunning && !audioActive(p) && !paused && !!blocker;
-    const label = recordingNow ? 'Stop' : isRunning ? 'Pause' : paused ? 'Resume' : 'Play';
+  function renderPlayControl(play, recordingNow, isRunning, paused, blocker) {
+    let label = 'Play';
+    if (recordingNow) label = 'Stop';
+    else if (isRunning) label = 'Pause';
+    else if (paused) label = 'Resume';
     if (play.dataset.icon !== label) {
       play.dataset.icon = label;
-      play.innerHTML = label === 'Stop' ? ICON.stop : label === 'Pause' ? ICON.pause : ICON.play;
+      const playingIcon = label === 'Pause' ? ICON.pause : ICON.play;
+      play.innerHTML = label === 'Stop' ? ICON.stop : playingIcon;
       play.setAttribute('aria-label', label);
     }
-    play.title = play.disabled ? blocker
-      : recordingNow ? 'Stop recording, back to the start point (Space)'
-        : isRunning ? 'Pause (Space)'
-          : paused ? 'Resume from here (Space)' : `Play${sel ? ' the selection' : ''} (Space)`;
-    els.stop.disabled = !audioActive(p) && !recElPlaying() && cursor === 0 && !pageHold && !recordingNow;
-    els.stop.title = 'Stop, back to the start point';
+    if (play.disabled) play.title = blocker;
+    else if (recordingNow) play.title = 'Stop recording, back to the start point (Space)';
+    else if (isRunning) play.title = 'Pause (Space)';
+    else if (paused) play.title = 'Resume from here (Space)';
+    else play.title = `Play${sel ? ' the selection' : ''} (Space)`;
+  }
+
+  function renderTransportTimeline(d) {
     els.loop.setAttribute('aria-pressed', String(loopOn && !loopAll));
     els.loop.disabled = !file;
-    els.loop.title = loopOn && !loopAll ? `Loop on: ${sel ? 'the selection' : 'the whole file'} repeats`
+    const loopSubject = sel ? 'the selection' : 'the whole file';
+    els.loop.title = loopOn && !loopAll ? `Loop on: ${loopSubject} repeats`
       : 'Loop the selection (or the whole file)';
     els.loopAll.setAttribute('aria-pressed', String(loopAll));
     els.loopAll.disabled = !file;
@@ -2254,12 +2384,28 @@
     if (!tickRaf && wv) wv.setPlayhead(file ? position() : null, false);
   }
 
+  function renderTransport() {
+    if (!els) return;
+    if (signalSource()) { renderSignalTransport(); return; }
+    const p = phase();
+    const isRunning = patcherActive() ? !!(patcherState.status?.playing && !patcherState.status?.paused && patcherState.status?.source==='audio') : running() || recElPlaying();
+    const blocker = playBlocker();
+    const d = duration();
+
+    // The main button pauses and resumes; the square is Stop's alone. While a recording through the
+    // plugin runs the button still ends it (a pause would leave a gap in what is recorded).
+    const play = els.play;
+    const recordingNow = patcherActive() ? !!patcherState.status?.recording : !!(host?.recording);
+    const paused = patcherActive() ? !!patcherState.status?.paused : isPaused();
+    play.disabled = !isRunning && !audioActive(p) && !paused && !!blocker;
+    renderPlayControl(play, recordingNow, isRunning, paused, blocker);
+    els.stop.disabled = !isRunning && !paused && !audioActive(p) && !recElPlaying() && cursor === 0 && !pageHold && !recordingNow;
+    els.stop.title = 'Stop, back to the start point';
+    renderTransportTimeline(d);
+  }
+
   // What the Audio tab's toolbar and pane headers say.
-  function renderAudio() {
-    if (!els || !wv) return;
-    const st = audio || { status: 'empty' };
-    const info = st.info || null;
-    const ready = !!file;
+  function renderAudioMetadata(st, info, ready) {
     els.afileName.textContent = st.status === 'empty' ? 'No file' : (st.name || 'Audio file');
     els.afileName.title = st.path || '';
     els.afileName.classList.toggle('is-empty', st.status === 'empty');
@@ -2275,7 +2421,10 @@
     els.afileMeta.textContent = meta;
     els.afileMeta.title = info ? [info.format, info.codec, info.bit_rate ? `${Math.round(info.bit_rate / 1000)} kbps` : ''].filter(Boolean).join(' · ') : '';
     els.choose.lastElementChild.textContent = ready || st.status === 'decoding' ? 'Change…' : 'Open…';
-    const tools = !ready || editBusy;
+  }
+
+  function renderAudioEditControls(st, ready) {
+    const tools = !ready || editBusy || fileRecording();
     for (const b of els.editBtns) b.disabled = tools;
     els.undo.disabled = tools || !(st.can_undo);
     els.fade.disabled = !ready;
@@ -2287,100 +2436,130 @@
       b.title = recInfo().exists ? '' : 'Nothing recorded yet';
     }
     const range = sel ? 'the selection' : null;
-    els.fadeIn.title = `Fade in: ${range || `the first ${fadeLen} s`}`;
-    els.fadeOut.title = `Fade out: ${range || `the last ${fadeLen} s`}`;
+    const fadeInRange = range || `the first ${fadeLen} s`;
+    const fadeOutRange = range || `the last ${fadeLen} s`;
+    els.fadeIn.title = `Fade in: ${fadeInRange}`;
+    els.fadeOut.title = `Fade out: ${fadeOutRange}`;
     els.normalize.title = `Normalize ${range || 'the whole file'} to −1 dBFS`;
 
+  }
+
+  function renderSourceWave(st, ready) {
     // Top pane: the file.
     const top = wv.head('source');
     top.label.textContent = 'Original';
-    const edits = (st.edits || []).map(e => (e.type === 'fade_in' ? 'fade in' : e.type === 'fade_out' ? 'fade out' : 'normalize'));
-    top.info.textContent = !ready ? '' : edits.length ? `Edited: ${edits.join(', ')} (the file on disk is untouched)` : '';
+    const edits = (st.edits || []).map(e => {
+      if (e.type === 'fade_in') return 'fade in';
+      return e.type === 'fade_out' ? 'fade out' : 'normalize';
+    });
+    top.info.textContent = ready && edits.length ? `Edited: ${edits.join(', ')} (the file on disk is untouched)` : '';
     if (st.status === 'decoding') {
       wv.message('source', `<span class="spinner" aria-hidden="true"></span><span>Decoding ${esc(st.name || 'the file')}… ${Math.round((st.progress || 0) * 100)}%</span>`);
     } else if (st.status === 'error') {
       wv.message('source', `<div class="pg-error">${esc(st.error || 'FFmpeg couldn\'t read that file.')}</div><button type="button" data-act="choose">Open another file…</button>`);
-    } else if (!ready) {
-      wv.message('source', `<strong>Drop an audio file here</strong><span>or <button type="button" class="pg-linkbtn" data-act="choose">open one</button>: any format FFmpeg reads (WAV, MP3, FLAC, AAC/M4A, Ogg, Opus, AIFF, WMA…). One file at a time; the file itself is never changed.</span>`);
-    } else {
+    } else if (ready) {
       wv.message('source', '');
+    } else {
+      wv.message('source', `<strong>Drop an audio file here</strong><span>or <button type="button" class="pg-linkbtn" data-act="choose">open one</button>: any format FFmpeg reads (WAV, MP3, FLAC, AAC/M4A, Ogg, Opus, AIFF, WMA…). One file at a time; the file itself is never changed.</span>`);
     }
 
+  }
+
+  function renderRecordingWave(ready) {
     // Bottom pane: the recording.
     const bottom = wv.head('recording');
     bottom.label.textContent = 'After the plugin';
     const rec = recInfo();
     bottom.info.textContent = rec.exists ? `${(rec.rate / 1000).toLocaleString('en-US')} kHz · recorded at the plugin's output` : '';
     if (!ready) wv.message('recording', '');
-    else if (!rec.exists && host && host.recording) wv.message('recording', '<span class="pg-rec-dot" aria-hidden="true"></span><span>Recording starts with the sound…</span>');
-    else if (!rec.exists) {
+    else if (!rec.exists && fileRecording()) wv.message('recording', '<span class="pg-rec-dot" aria-hidden="true"></span><span>Recording starts with the sound…</span>');
+    else if (rec.exists) wv.message('recording', '');
+    else {
       wv.message('recording', '<span>Press <strong>Record</strong>: the file plays through the plugin and what comes out is drawn here, on the same time line as the original.</span>');
-    } else wv.message('recording', '');
+    }
+  }
+
+  function renderAudio() {
+    if (!els || !wv) return;
+    const st = audio || { status: 'empty' };
+    const info = st.info || null;
+    const ready = !!file;
+    renderAudioMetadata(st, info, ready);
+    renderAudioEditControls(st, ready);
+    renderSourceWave(st, ready);
+    renderRecordingWave(ready);
     renderRecordTools();
   }
 
   // The recording pane's buttons: Record, Play (as recorded), Save, Clear.
+  function muteButtonHtml(act, on, what) {
+    const title = on ? `Unmute the ${what}` : `Mute the ${what}`;
+    return `<button type="button" class="pg-rbtn pg-mute${on ? ' is-on' : ''}" data-act="${act}" aria-pressed="${on}"
+      title="${title} (Play plays the original, the recording, or both: into the open plugin, else here to compare)">M</button>`;
+  }
+
+  function recordingToolsHtml(rec, armed, blocker, playingRec) {
+    const disabled = rec.exists && !armed ? '' : ' disabled';
+    const html = (rec.exists && !armed ? muteButtonHtml('mute-rec', muteRec, 'recording') : '') + `
+      <button type="button" class="pg-rbtn pg-rec${armed ? ' is-on' : ''}" data-act="record" aria-pressed="${armed}"
+        title="${esc(armed ? 'Stop recording' : blocker || 'Record what comes out of the plugin while the file plays')}"${!armed && blocker ? ' disabled' : ''}>${ICON.record}<span>${armed ? 'Recording' : 'Record'}</span></button>
+      <button type="button" class="pg-rbtn" data-act="rec-play" title="${playingRec ? 'Pause the recording' : 'Play the recording as recorded (without the plugin)'}"
+        aria-label="${playingRec ? 'Pause the recording' : 'Play the recording'}"${disabled}>${playingRec ? ICON.pause : ICON.play}</button>
+      <button type="button" class="pg-rbtn" data-act="rec-save" title="Save the recording as a WAV file" aria-label="Save the recording"${disabled}>${ICON.save}</button>
+      <button type="button" class="pg-rbtn" data-act="rec-clear" title="Clear the recording" aria-label="Clear the recording"${disabled}>${ICON.trash}</button>`;
+    return html;
+  }
+
   function renderRecordTools() {
     if (!els || !wv) return;
     const tools = wv.head('recording').tools;
     const rec = recInfo();
-    const armed = !!(host && host.recording);
+    const armed = patcherActive() ? !!patcherState.status?.recording : !!(host?.recording);
     const blocker = recordBlocker();
     const playingRec = playingWhich() === 'recording' && !isPaused();
-    const muteBtn = (act, on, what) => `<button type="button" class="pg-rbtn pg-mute${on ? ' is-on' : ''}" data-act="${act}" aria-pressed="${on}"
-        title="${on ? `Unmute the ${what}` : `Mute the ${what}`} (Play plays the original, the recording, or both: into the open plugin, else here to compare)">M</button>`;
     // The original's own Remove, like the recording's Clear below.
     const hasFile = !!audio && audio.status !== 'empty';
     const removeBtn = `<button type="button" class="pg-rbtn" data-act="src-clear" title="Remove the file from the Audio tab (the file on disk is not touched)"
         aria-label="Remove the file"${hasFile && !armed ? '' : ' disabled'}>${ICON.trash}</button>`;
-    setHtml('srcTools', wv.head('source').tools, (rec.exists && !armed ? muteBtn('mute-src', muteSrc, 'original') : '') + removeBtn);
-    const html = (rec.exists && !armed ? muteBtn('mute-rec', muteRec, 'recording') : '') + `
-      <button type="button" class="pg-rbtn pg-rec${armed ? ' is-on' : ''}" data-act="record" aria-pressed="${armed}"
-        title="${esc(armed ? 'Stop recording' : blocker || 'Record what comes out of the plugin while the file plays')}"${!armed && blocker ? ' disabled' : ''}>${ICON.record}<span>${armed ? 'Recording' : 'Record'}</span></button>
-      <button type="button" class="pg-rbtn" data-act="rec-play" title="${playingRec ? 'Pause the recording' : 'Play the recording as recorded (without the plugin)'}"
-        aria-label="${playingRec ? 'Pause the recording' : 'Play the recording'}"${rec.exists && !armed ? '' : ' disabled'}>${playingRec ? ICON.pause : ICON.play}</button>
-      <button type="button" class="pg-rbtn" data-act="rec-save" title="Save the recording as a WAV file" aria-label="Save the recording"${rec.exists && !armed ? '' : ' disabled'}>${ICON.save}</button>
-      <button type="button" class="pg-rbtn" data-act="rec-clear" title="Clear the recording" aria-label="Clear the recording"${rec.exists && !armed ? '' : ' disabled'}>${ICON.trash}</button>`;
+    setHtml('srcTools', wv.head('source').tools, (rec.exists && !armed ? muteButtonHtml('mute-src', muteSrc, 'original') : '') + removeBtn);
+    const html = recordingToolsHtml(rec, armed, blocker, playingRec);
     setHtml('recTools', tools, html);
     els.web.classList.toggle('is-recording', armed);
   }
 
-  function nativeLimitsHtml(h) {
-    if (!h || h.state !== 'open' || !Array.isArray(h.native_limitations)) return '';
-    const labels = { out_of_scope: 'Outside VEXT beta scope', pending: 'Pending integration',
-      limited: 'Limited support', unverified: 'Not verified', by_design: 'Display or editing only' };
-    const items = h.native_limitations.filter(item => item && item.message).map(item =>
-      `<li><strong>${esc(labels[item.status] || 'Limited support')}:</strong> ${esc(item.message)}</li>`);
-    const monitor = h.native_audition ? `<button type="button" class="pg-rbtn" data-act="native-audition"
-      aria-pressed="${h.source_kind === 'editor'}">${h.source_kind === 'editor' ? 'Monitor off' : 'Monitor on'}</button>` : '';
-    return monitor + (items.length ? `<ul class="pg-native-limits" aria-label="Plugin limitations">${items.join('')}</ul>` : '');
+  function closedStatusHtml() {
+    const name = pluginName(selectedId);
+    const text = closedError.startsWith(CANT_OPEN)
+      ? `Can't open ${name}: ${closedError.slice(CANT_OPEN.length)}`
+      : `${name} couldn't stay open: ${closedError}`;
+    return `<div class="pg-error">${esc(text)}</div>${closedRetry ? '<button type="button" data-act="open">Try again</button>' : ''}`
+      + '<button type="button" data-act="show-log">Details in Log</button>';
+  }
+
+  function statusHtml() {
+    const p = phase();
+    if (closedError && p === 'closed' && selectedId) return closedStatusHtml();
+    if (host?.state === 'starting' && host.dialog && host.message) {
+      return `<span class="pg-notice">${esc(host.message)}</span>`;
+    }
+    if (host && host.state !== 'closed' && host.error && !audible()) {
+      return `<div class="pg-error">${esc(host.error)}</div>`;
+    }
+    if (notice || (frameError && isOpen())) {
+      return `<span class="pg-notice">${esc(notice || frameError)}</span>`;
+    }
+    if (source === 'file' && file && playBlocker() && p !== 'starting' && !(host?.is_instrument)) {
+      return `<span>${esc(playBlocker())}</span>`;
+    }
+    if (host && host.state !== 'closed' && hostNote(host)) {
+      return `<span>${esc(hostNote(host))}</span>`;
+    }
+    return '';
   }
 
   function renderStatus() {
     if (!els) return;
-    const p = phase();
-    let html = '';
-    if (closedError && p === 'closed' && selectedId) {
-      const name = pluginName(selectedId);
-      const text = closedError.startsWith(CANT_OPEN)
-        ? `Can't open ${name}: ${closedError.slice(CANT_OPEN.length)}`
-        : `${name} couldn't stay open: ${closedError}`;
-      html = `<div class="pg-error">${esc(text)}</div>${closedRetry ? '<button type="button" data-act="open">Try again</button>' : ''}`
-        + '<button type="button" data-act="show-log">Details in Log</button>';
-    } else if (host && host.state === 'starting' && host.dialog && host.message) {
-      html = `<span class="pg-notice">${esc(host.message)}</span>`;
-    } else if (host && host.state !== 'closed' && host.error && !audible()) {
-      html = `<div class="pg-error">${esc(host.error)}</div>`;
-    } else if (notice || (frameError && isOpen())) {
-      html = `<span class="pg-notice">${esc(notice || frameError)}</span>`;
-    } else if (source === 'file' && file && playBlocker() && p !== 'starting' && !(host && host.is_instrument)) {
-      html = `<span>${esc(playBlocker())}</span>`;
-    } else if (host && host.state !== 'closed' && hostNote(host)) {
-      html = `<span>${esc(hostNote(host))}</span>`;
-    }
-    html += nativeLimitsHtml(host);
-    const warn = overloadHtml();
-    if (warn) html = warn + html;
+    const html = statusHtml();
     els.status.hidden = !html;
     setHtml('status', els.status, html);
   }
@@ -2389,11 +2568,12 @@
   // whole picture fits whatever its aspect ratio (see .plugin-pic in style.css).
   function imageUrl(p, variant = '') {
     const q = new URLSearchParams({ ...(variant ? { variant } : {}), ...(imgStamp[p.id] ? { t: imgStamp[p.id] } : {}) });
-    return `${V.API_BASE || ''}/api/plugins/${p.id}/image${String(q) ? `?${q}` : ''}`;
+    const query = String(q) ? `?${q}` : '';
+    return `${V.API_BASE || ''}/api/plugins/${p.id}/image${query}`;
   }
 
   function initial(name) {
-    const m = String(name || '').match(/[A-Za-z0-9]/);
+    const m = /[A-Za-z0-9]/.exec(String(name || ''));
     return m ? m[0].toUpperCase() : '?';
   }
 
@@ -2446,9 +2626,65 @@
   }
 
   function pluginMatches(p, words) {
+    if (pgKind === 'instrument' && !isInstrumentType(p)) return false;
+    if (pgKind === 'effect' && isInstrumentType(p)) return false;
+    if (pgFacetCategory && !(p.categories || []).includes(pgFacetCategory)) return false;
+    if (pgFacetVendor && (p.vendor || 'Unknown vendor') !== pgFacetVendor) return false;
     if (!words.length) return true;
     const hay = [p.name, p.vendor, p.plugin_type, ...(p.categories || [])].join(' ').toLowerCase();
     return words.every(w => hay.includes(w));
+  }
+
+  // Category/vendor counts for the side facet panel, scoped by the current kind + search
+  // text but not by the other facet (so picking a vendor still shows every category it has).
+  function facetPluginMatches(p, words) {
+    if (pgKind === 'instrument' && !isInstrumentType(p)) return false;
+    if (pgKind === 'effect' && isInstrumentType(p)) return false;
+    if (words.length) {
+      const hay = [p.name, p.vendor, p.plugin_type, ...(p.categories || [])].join(' ').toLowerCase();
+      if (!words.every(w => hay.includes(w))) return false;
+    }
+    return true;
+  }
+
+  function facetCounts(kind, words) {
+    const counts = new Map();
+    for (const p of plugins) {
+      if (!facetPluginMatches(p, words)) continue;
+      if (kind === 'category') {
+        for (const c of (p.categories || [])) counts.set(c, (counts.get(c) || 0) + 1);
+      } else {
+        const v = p.vendor || 'Unknown vendor';
+        counts.set(v, (counts.get(v) || 0) + 1);
+      }
+    }
+    return [...counts].sort((a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: 'base' }));
+  }
+
+  function renderFacets() {
+    if (!els.facets) return;
+    const words = filterText.toLowerCase().split(/\s+/).filter(Boolean);
+    const kindOnly = plugins.filter(p => pgKind === 'all' || (pgKind === 'instrument') === isInstrumentType(p)).length;
+    const section = (kind, label) => {
+      const open = pgFacetSection[kind];
+      const rows = facetCounts(kind, words);
+      let groups = '';
+      if (open) {
+        const selected = kind === 'category' ? pgFacetCategory : pgFacetVendor;
+        const items = rows.length ? rows.map(([name, n]) => `
+          <button type="button" class="fln-group${selected === name ? ' is-selected' : ''}" data-facet-kind="${kind}" data-facet-value="${esc(name)}">
+            <span class="fln-group-name">${esc(name)}</span><span class="fln-group-count">${n}</span>
+          </button>`).join('') : '<p class="fln-nav-empty">None match the current filter.</p>';
+        groups = `<div class="fln-groups">${items}</div>`;
+      }
+      return `<div class="fln-facet">
+        <button type="button" class="fln-facet-heading" data-facet-toggle="${kind}" aria-expanded="${open}"><span>${open ? '▾' : '▸'}</span>${label}</button>
+        ${groups}
+      </div>`;
+    };
+    els.facets.innerHTML = `
+      <button type="button" class="fln-all${!pgFacetCategory && !pgFacetVendor ? ' is-selected' : ''}" data-facet-clear>All plugins <span>${kindOnly}</span></button>
+      <div class="fln-nav-scroll">${section('category', 'Category')}${section('vendor', 'Vendor')}</div>`;
   }
 
   // The catalog's plugins the Playground can't open, and why. Reasons that hold for a whole
@@ -2465,15 +2701,22 @@
     }
     const lines = words.length ? '' : [...groups].map(([reason, n]) =>
       `<div class="pg-unavail-group">${n} ${n === 1 ? 'plugin' : 'plugins'}: ${esc(reason)}.</div>`).join('');
-    const items = rows.map(p => `
+    const items = rows.map(p => {
+      let retry = '';
+      if (canRetry(p)) {
+        const title = p.host_issue.at ? `Last try ${esc(new Date(p.host_issue.at).toLocaleString())}` : 'Open it anyway';
+        retry = `<button type="button" data-pick="${p.id}" title="${title}">Try again</button>`;
+      }
+      return `
       <div class="pg-unavail-item" data-plugin-id="${p.id}">
         <span class="pg-plugin-text">
           <span class="pg-plugin-name" title="${esc(p.name)}">${esc(p.name)}</span>
           <span class="pg-unavail-reason">${esc([p.vendor, p.host_issue.reason].filter(Boolean).join(' · '))}</span>
         </span>
-        ${canRetry(p) ? `<button type="button" data-pick="${p.id}" title="${p.host_issue.at ? `Last try ${esc(new Date(p.host_issue.at).toLocaleString())}` : 'Open it anyway'}">Try again</button>` : ''}
+        ${retry}
         <button type="button" class="row-menu-btn" data-plugin-id="${p.id}" aria-label="Actions" title="Actions">⋯</button>
-      </div>`).join('');
+      </div>`;
+    }).join('');
     if (!lines && !items) return '';
     return `
       <details class="pg-unavail"${unavailOpen ? ' open' : ''}>
@@ -2495,16 +2738,17 @@
     } else if (!plugins.length) {
       html = `<div class="pg-empty">No plugins can be tested yet. The Playground opens 64-bit VST3, VST2, CLAP and Waves plugins; scan to find them.
         <div><button type="button" data-act="go-scan">Go to Scan →</button></div></div>`;
-    } else if (!shown.length) {
-      html = `<div class="pg-empty">No plugins match “${esc(filterText.trim())}”.</div>`;
-    } else {
+    } else if (shown.length) {
       html = shown.map(pluginHtml).join('');
+    } else {
+      html = `<div class="pg-empty">No plugins match “${esc(filterText.trim())}”.</div>`;
     }
     html += unavailableHtml(words);
     setHtml('list', els.list, html);
-    els.count.textContent = plugins.length
-      ? (shown.length === plugins.length ? String(plugins.length) : `${shown.length} of ${plugins.length}`)
-      : '';
+    let count = '';
+    if (plugins.length) count = shown.length === plugins.length ? String(plugins.length) : `${shown.length} of ${plugins.length}`;
+    els.count.textContent = count;
+    renderFacets();
   }
 
   // The plugins' own view (Small images | Tiles), chosen in the plugins header (VEXT's
@@ -2555,7 +2799,7 @@
   let baseOctave = (() => {
     try {
       const raw = localStorage.getItem(OCTAVE_KEY);
-      const v = raw == null || raw === '' ? NaN : Number(raw);
+      const v = raw == null || raw === '' ? Number.NaN : Number(raw);
       return Number.isInteger(v) && v >= 0 && v <= 7 ? v : 3;
     } catch { return 3; }
   })();
@@ -2567,11 +2811,12 @@
   const typedKeys = new Map();     // KeyboardEvent.code -> note
   let midiQueue = [];
   let midiSending = false;
+  let midiDrain = Promise.resolve();
   let midiCount = -1;              // host.midi.count at the last poll
   let litUntil = 0;
   let litTimer = null;
 
-  function midiShown() { return isOpen() && !!host.accepts_midi; }
+  function midiShown() { return !patcherActive() && isOpen() && !!host.accepts_midi; }
   function keysShown() { return midiShown() && (host.is_instrument ? keysOpen !== false : keysOpen === true); }
   const noteName = (n) => `${['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'][n % 12]}${Math.floor(n / 12) - 1}`;
   const baseNote = () => (baseOctave + 1) * 12;
@@ -2579,7 +2824,8 @@
   function sendMidi(events) {
     if (!selectedId || !isOpen()) return;
     midiQueue.push(...events);
-    pumpMidi();
+    if (!midiSending) midiDrain = pumpMidi();
+    return midiDrain;
   }
 
   async function pumpMidi() {
@@ -2593,7 +2839,7 @@
         try {
           await hostRequest(id, '/midi', 'POST', { events: batch });
         } catch (err) {
-          if (id === selectedId && err && err.status === 409) { midiQueue = []; notice = errText(err); renderDeck(); }
+          if (id === selectedId && err?.status === 409) { midiQueue = []; notice = errText(err); renderDeck(); }
         }
       }
     } finally {
@@ -2621,7 +2867,7 @@
 
   function noteOff(note, by) {
     const who = held.get(note);
-    if (!who || !who.delete(by)) return;
+    if (!who?.delete(by)) return;
     if (who.size) return;
     held.delete(note);
     sendMidi([[0x80, note, 0]]);
@@ -2635,8 +2881,9 @@
     held.clear();
     pointers.clear();
     typedKeys.clear();
-    if (notes.length) sendMidi(notes.map(n => [0x80, n, 0]));
+    const drained = notes.length ? sendMidi(notes.map(n => [0x80, n, 0])) : midiDrain;
     for (const n of notes) markKey(n, false);
+    return drained;
   }
 
   // The plugin is gone (or about to be): forget what was held, send nothing.
@@ -2647,7 +2894,7 @@
     midiQueue = [];
     midiCount = -1;
     keysOpen = null;
-    if (els && els.midi) for (const k of els.midi.querySelectorAll('.pg-key.is-down')) k.classList.remove('is-down');
+    if (els?.midi) for (const k of els.midi.querySelectorAll('.pg-key.is-down')) k.classList.remove('is-down');
   }
 
   async function panicNow() {
@@ -2673,12 +2920,12 @@
   function setTyping(on) {
     typing = on;
     try { localStorage.setItem(TYPING_KEY, on ? '1' : '0'); } catch { /* storage unavailable */ }
-    if (!on) for (const [code, note] of [...typedKeys]) { typedKeys.delete(code); noteOff(note, `k:${code}`); }
+    if (!on) for (const [code, note] of typedKeys) { typedKeys.delete(code); noteOff(note, `k:${code}`); }
     renderMidi();
   }
 
   function markKey(note, down) {
-    const key = els && els.midi && els.midi.querySelector(`.pg-key[data-note="${note}"]`);
+    const key = els?.midi?.querySelector(`.pg-key[data-note="${note}"]`);
     if (key) key.classList.toggle('is-down', down);
   }
 
@@ -2711,8 +2958,11 @@
     if (host.is_instrument && host.source_kind !== 'instrument') {
       return { text: host.error ? 'Its sound isn\'t playing.' : 'Starting its sound…', warn: !!host.error, soundOn: !!host.error };
     }
-    const failed = inputs && inputs.failed && inputs.failed.length
-      ? ` ${inputs.failed.map(f => `${f.id}: ${f.error}`).join('; ')}.` : '';
+    let failed = '';
+    if (inputs?.failed?.length) {
+      const failures = inputs.failed.map(f => `${f.id}: ${f.error}`).join('; ');
+      failed = ` ${failures}.`;
+    }
     let text;
     if (!inputs) text = 'Opening the MIDI inputs…';
     else if (inputs.open.length) text = `MIDI: ${inputs.open.join(', ')}.`;
@@ -2722,7 +2972,7 @@
   }
 
   function renderMidi() {
-    if (!els || !els.midi) return;
+    if (!els?.midi) return;
     const shown = midiShown();
     els.deck.classList.toggle('is-instrument', isOpen() && !!host.is_instrument);
     els.midi.hidden = !shown;
@@ -2731,6 +2981,19 @@
     const keys = keysShown();
     const btn = (act, label, title, extra = '') =>
       `<button type="button" class="pg-midi-btn" data-midi-act="${act}" title="${esc(title)}"${extra}>${label}</button>`;
+    let keyTools = '';
+    if (keys) {
+      const downAttrs = ` aria-label="Octave down"${baseOctave <= 0 ? ' disabled' : ''}`;
+      const upAttrs = ` aria-label="Octave up"${baseOctave >= 8 - octaves ? ' disabled' : ''}`;
+      const typingAttrs = ` aria-pressed="${typing}"`;
+      keyTools = `<span class="pg-oct">
+            ${btn('oct-down', '‹', 'Octave down (−)', downAttrs)}
+            <span class="pg-oct-label" title="Lowest key">${noteName(baseNote())}</span>
+            ${btn('oct-up', '›', 'Octave up (=)', upAttrs)}
+          </span>
+          ${btn('typing', 'Typing keys', 'Play with the computer keyboard: Z S X D C… and Q 2 W 3 E…; − and = change the octave', typingAttrs)}`;
+    }
+    const keysLabel = keys ? 'Hide keys' : 'Keys';
     const html = `
       <div class="pg-midi-bar">
         <span class="pg-midi-led" title="MIDI activity" aria-hidden="true"></span>
@@ -2738,14 +3001,8 @@
         <span class="pg-midi-text${st.warn ? ' is-warn' : ''}">${esc(st.text)}</span>
         ${st.soundOn ? btn('sound-on', 'Turn sound on', 'Start the instrument\'s sound (it may crash again)') : ''}
         <span class="pg-midi-tools">
-          ${keys ? `<span class="pg-oct">
-            ${btn('oct-down', '‹', 'Octave down (−)', ` aria-label="Octave down"${baseOctave <= 0 ? ' disabled' : ''}`)}
-            <span class="pg-oct-label" title="Lowest key">${noteName(baseNote())}</span>
-            ${btn('oct-up', '›', 'Octave up (=)', ` aria-label="Octave up"${baseOctave >= 8 - octaves ? ' disabled' : ''}`)}
-          </span>
-          ${btn('typing', 'Typing keys', 'Play with the computer keyboard: Z S X D C… and Q 2 W 3 E…; − and = change the octave',
-            ` aria-pressed="${typing}"`)}` : ''}
-          ${host.is_instrument ? '' : btn('keys', keys ? 'Hide keys' : 'Keys', 'Show the on-screen keys')}
+          ${keyTools}
+          ${host.is_instrument ? '' : btn('keys', keysLabel, 'Show the on-screen keys')}
           ${btn('panic', 'Panic', 'All notes off')}
         </span>
       </div>
@@ -2781,8 +3038,8 @@
 
   // The light: on while notes are held here or by the plugin, and briefly for each message.
   function paintActivity() {
-    if (!els || !els.midi || els.midi.hidden) return;
-    const m = (host && host.midi) || {};
+    if (!els?.midi || els.midi.hidden) return;
+    const m = (host?.midi) || {};
     if (typeof m.count === 'number') {
       if (midiCount >= 0 && m.count > midiCount) litUntil = Math.max(litUntil, performance.now() + 300);
       midiCount = m.count;
@@ -2792,7 +3049,7 @@
     if (led) led.classList.toggle('is-lit', lit);
     const level = els.midi.querySelector('.pg-midi-level');
     if (level) {
-      const peak = host && host.audio ? Number(host.audio.peak_out) || 0 : 0;
+      const peak = host?.audio ? Number(host.audio.peak_out) || 0 : 0;
       const pct = peak > 0 ? Math.max(0, Math.min(1, (20 * Math.log10(peak) + 60) / 60)) : 0;
       level.style.width = `${Math.round(pct * 100)}%`;
     }
@@ -2829,11 +3086,12 @@
   window.addEventListener('blur', () => { if (held.size) releaseAll(); });
   document.addEventListener('visibilitychange', () => { if (document.hidden && held.size) releaseAll(); });
 
+  let midiResizeWatch = null;
   function bindMidi() {
     const box = els.midi;
     const keyAt = (x, y) => {
       const el = document.elementFromPoint(x, y);
-      const key = el && el.closest && el.closest('.pg-key');
+      const key = el?.closest?.('.pg-key');
       return key && box.contains(key) ? Number(key.dataset.note) : null;
     };
     // Top of a key = soft, bottom = loud.
@@ -2844,7 +3102,7 @@
       return 40 + 87 * Math.max(0, Math.min(1, (e.clientY - r.top) / (r.height || 1)));
     };
     box.addEventListener('pointerdown', (e) => {
-      const key = e.target.closest && e.target.closest('.pg-key');
+      const key = e.target.closest?.('.pg-key');
       if (!key || e.button > 0) return;
       e.preventDefault();
       const note = Number(key.dataset.note);
@@ -2870,9 +3128,9 @@
     box.addEventListener('pointerup', up);
     box.addEventListener('pointercancel', up);
     box.addEventListener('lostpointercapture', up);
-    box.addEventListener('contextmenu', (e) => { if (e.target.closest && e.target.closest('.pg-key')) e.preventDefault(); });
+    box.addEventListener('contextmenu', (e) => { if (e.target.closest?.('.pg-key')) e.preventDefault(); });
     box.addEventListener('click', (e) => {
-      const btn = e.target.closest && e.target.closest('[data-midi-act]');
+      const btn = e.target.closest?.('[data-midi-act]');
       if (!btn || btn.disabled) return;
       switch (btn.dataset.midiAct) {
         case 'oct-down': shiftOctave(-1); break;
@@ -2884,34 +3142,38 @@
         default: break;
       }
     });
-    if (typeof ResizeObserver === 'function') new ResizeObserver(() => { if (keysShown()) fitKeys(); }).observe(box);
+    if (typeof ResizeObserver === 'function') {
+      midiResizeWatch = new ResizeObserver(() => { if (keysShown()) fitKeys(); });
+      midiResizeWatch.observe(box);
+    }
   }
-
-  let tempoTimer = null;
-  async function refreshTempo() {
-    try {
-      const state = await V.api('/api/playground/tempo');
-      const input = document.getElementById('pg-bpm');
-      if (document.activeElement !== input) input.value = state.bpm;
-      document.getElementById('pg-bpm-auto').setAttribute('aria-pressed', String(state.mode === 'auto'));
-      document.getElementById('pg-bpm-source').textContent = ({ default: 'Default', manual: 'Manual', file: 'Detected', live: 'Live' })[state.source] || '';
-    } catch { /* a later poll follows a temporary disconnect */ }
-  }
-  async function changeTempo(body) {
-    try {
-      await V.api('/api/playground/tempo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      await refreshTempo();
-    } catch (error) { V.toast(errText(error), true); }
-  }
-  document.getElementById('pg-bpm').addEventListener('change', (event) => {
-    if (!event.target.checkValidity()) { event.target.reportValidity(); return; }
-    changeTempo({ bpm: Number(event.target.value), mode: 'manual' });
-  });
-  document.getElementById('pg-bpm-auto').addEventListener('click', () => changeTempo({ mode: 'auto' }));
 
   // ---------- building and events ----------
 
+  function handlePatcherModeChange(previous, s) {
+    if (s.mode === 'patcher') {
+      stopRecEl();
+      if (hasShell() && framed) { invoke('plugin_frame_close', { hide: true }).catch(() => {}); framed = null; }
+      if (source === 'browser') routeBrowser();
+    } else if (previous === 'patcher') {
+      showFrame();
+    }
+  }
+
+  function onPatcherState(el, s) {
+    const previous = patcherState?.mode;
+    patcherState = s;
+    if (fileRecording()) scheduleAudioPoll();
+    if (previous !== s.mode) handlePatcherModeChange(previous, s);
+    renderDeck();
+  }
+
   function build(el) {
+    // A replacement must release document observers and pending waveform requests.
+    if (wv) { wv.destroy(); wv = null; }
+    if (signal) { signal.destroy(); signal = null; }
+    if (resizeWatch) resizeWatch.disconnect();
+    if (midiResizeWatch) { midiResizeWatch.disconnect(); midiResizeWatch = null; }
     root = el;
     Object.keys(last).forEach(k => delete last[k]);
     const navBtn = (act, label) =>
@@ -2937,6 +3199,7 @@
           <div class="pg-panel pg-panel-browser" id="pg-panel-browser" role="tabpanel" aria-labelledby="pg-tab-browser">
             <div class="pg-chrome">
               ${navBtn('back', 'Back')}${navBtn('forward', 'Forward')}${navBtn('reload', 'Reload')}${navBtn('home', 'Home')}
+              <button type="button" class="pg-nav" data-nav="fit" aria-label="Fit page width" title="Fit page width">${ICON.zoomFit}</button>
               <form class="pg-address" role="search">
                 <input type="text" class="pg-url" placeholder="Search, or type a web address" aria-label="Address or search"
                   autocomplete="off" spellcheck="false" enterkeyhint="go">
@@ -2991,36 +3254,54 @@
                 <span class="pg-sel-info" hidden></span>
               </span>
               <span class="pg-deck-end">
-                <span class="pg-buffer" hidden title="Plugin buffer: how far ahead of the sound the plugin runs. CPU: the plugin's processing time as a share of real time."></span>
                 <span class="pg-session"></span>
               </span>
             </div>
             <div class="pg-midi" hidden></div>
             <form class="pg-path pg-src-file" hidden>
-              <input type="text" class="pg-path-input" placeholder="Full path of an audio file, e.g. C:\\Music\\song.wav"
+              <input type="text" class="pg-path-input" placeholder="Full path of an audio file, e.g. ${String.raw`C:\Music\song.wav`}"
                 aria-label="Full path of an audio file" autocomplete="off" spellcheck="false">
               <button type="submit">Open</button>
             </form>
             <div class="pg-status" role="status" aria-live="polite" hidden></div>
           </div>
         </section>
+        <div class="pg-splitter" role="separator" tabindex="0" aria-label="Resize source and processing" aria-valuemin="20" aria-valuemax="80"></div>
         <section class="pg-plugins" aria-labelledby="pg-plugins-h">
-          <div class="pg-plugins-head">
+          <div class="pg-plugins-topbar">
+            <div class="pg-tablist pg-processing-switch" role="group" aria-label="Processing mode">
+              <button type="button" class="pg-tab" data-mode="single">${ICON.modeSingle}<span>Single</span></button>
+              <button type="button" class="pg-tab" data-mode="patcher">${ICON.modePatcher}<span>Patcher</span></button>
+            </div>
             <div class="pg-plugins-title">
               <h3 id="pg-plugins-h">Plugins <span class="pg-count"></span></h3>
               <span class="pg-check"></span>
             </div>
-            <input type="text" class="pg-filter" placeholder="Filter by name, vendor or category" aria-label="Filter plugins" autocomplete="off" spellcheck="false">
-            ${typeof V.viewToggleHtml === 'function' ? V.viewToggleHtml('playground') : ''}
           </div>
-          <div class="pg-list"></div>
+          <div class="pg-single">
+          <div class="pg-browse">
+            <div class="pg-facets fln-sidebar" aria-label="Filter plugins by category or vendor"></div>
+            <div class="pg-main">
+              <div class="pg-plugins-head">
+                <div class="pg-tablist pg-kind" role="tablist" aria-label="Plugin kind">
+                  <button type="button" role="tab" class="pg-tab active" data-kind="all">${ICON.kindAll}<span>All</span></button>
+                  <button type="button" role="tab" class="pg-tab" data-kind="effect">${ICON.kindEffect}<span>Effects</span></button>
+                  <button type="button" role="tab" class="pg-tab" data-kind="instrument">${ICON.kindInstrument}<span>Instruments</span></button>
+                </div>
+                <input type="text" class="pg-filter" placeholder="Filter by name, vendor or category" aria-label="Filter plugins" autocomplete="off" spellcheck="false">
+                ${typeof V.viewToggleHtml === 'function' ? V.viewToggleHtml('playground') : ''}
+              </div>
+              <div class="pg-list"></div>
+            </div>
+          </div>
+          </div><div class="pg-patcher" hidden></div>
         </section>
       </div>`;
     const $ = (sel) => el.querySelector(sel);
     els = {
       pg: $('.pg'), web: $('.pg-web'), chrome: $('.pg-panel-browser .pg-chrome'), address: $('.pg-address'), url: $('.pg-url'),
       title: $('.pg-page-title'),
-      back: $('[data-nav="back"]'), forward: $('[data-nav="forward"]'), reload: $('[data-nav="reload"]'), home: $('[data-nav="home"]'),
+      back: $('[data-nav="back"]'), forward: $('[data-nav="forward"]'), reload: $('[data-nav="reload"]'), home: $('[data-nav="home"]'), fit: $('[data-nav="fit"]'),
       layoutBtns: [...el.querySelectorAll('[data-layout]')],
       browserPanel: $('.pg-panel-browser'), audioPanel: $('.pg-panel-audio'),
       signalPanel: $('.pg-panel-signal'), signal: $('.pg-signal'),
@@ -3032,15 +3313,16 @@
       zoomBtns: [...el.querySelectorAll('.pg-zoom')], wave: $('.pg-wave'),
       capBtn: $('.pg-capbtn'), capMenu: $('.pg-capmenu'),
       pathForm: $('.pg-path'), pathInput: $('.pg-path-input'),
-      session: $('.pg-session'), buffer: $('.pg-buffer'),
+      session: $('.pg-session'),
       play: $('.pg-transport [data-act="play"]'), stop: $('.pg-transport [data-act="stop"]'), loop: $('.pg-loop:not(.pg-loopall)'), loopAll: $('.pg-loopall'),
       cur: $('.pg-cur'), dur: $('.pg-dur'), selInfo: $('.pg-sel-info'),
       status: $('.pg-status'),
       filter: $('.pg-filter'), list: $('.pg-list'), count: $('.pg-count'), check: $('.pg-check'),
+      facets: $('.pg-facets'), kindBtns: [...el.querySelectorAll('.pg-kind [data-kind]')],
       midi: $('.pg-midi'),
     };
     els.filter.value = filterText;
-    if (file && file.path) els.pathInput.value = '';
+    if (file?.path) els.pathInput.value = '';
     // A click on the waveform puts the playhead (and the start point) there.
     wv = V.WaveView ? V.WaveView.create(els.wave, {
       onSeek: (t) => { cursor = t; playFrom = t; seekTo(t); startTick(); renderTransport(); },
@@ -3053,6 +3335,92 @@
     if (resizeWatch) resizeWatch.observe(els.view);
     bind(el);
     bindMidi();
+    if (patcherComponent) patcherComponent.destroy();
+    if (V.PlaygroundPatcher) { patcherComponent = V.PlaygroundPatcher.create(el.querySelector('.pg-plugins'), { onLayout: schedulePlace, beforeModeChange: () => releaseAll(), onState: s => onPatcherState(el, s) }); }
+    const splitter = el.querySelector('.pg-splitter');
+    const setSplit = (value) => {
+      const v = Math.max(20, Math.min(80, value));
+      els.pg.style.setProperty('--pg-split', v + '%');
+      splitter.setAttribute('aria-valuenow', String(Math.round(v)));
+      try { localStorage.setItem('pa-pg-split-' + layout, String(v)); } catch {}
+      schedulePlace();
+    };
+    const restoreSplit = () => { let v; try { v = Number(localStorage.getItem('pa-pg-split-' + layout)); } catch {} setSplit(v >= 20 && v <= 80 ? v : 50); };
+    restoreSplit();
+    el.querySelectorAll('[data-layout]').forEach(b => b.addEventListener('click', () => requestAnimationFrame(restoreSplit)));
+    splitter.addEventListener('pointerdown', e => {
+      e.preventDefault(); splitter.setPointerCapture(e.pointerId);
+      const move = ev => { const r = els.pg.getBoundingClientRect(); const stacked = getComputedStyle(els.pg).gridTemplateColumns.split(' ').length === 1; setSplit(100 * (stacked ? ev.clientY - r.top : ev.clientX - r.left) / (stacked ? r.height : r.width)); };
+      const up = () => { splitter.removeEventListener('pointermove', move); splitter.removeEventListener('pointerup', up); };
+      splitter.addEventListener('pointermove', move); splitter.addEventListener('pointerup', up);
+    });
+    splitter.addEventListener('keydown', e => { if (['ArrowLeft','ArrowUp','ArrowRight','ArrowDown'].includes(e.key)) { e.preventDefault(); setSplit(Number(splitter.getAttribute('aria-valuenow')) + (e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -2 : 2)); } });
+  }
+
+  function updateKindButtons(selected) {
+    els.kindBtns.forEach(button => button.classList.toggle('active', button === selected));
+  }
+
+  function onPlaygroundAction(act) {
+    const zoomActions = { 'zoom-in': 'in', 'zoom-out': 'out', 'zoom-fit': 'fit' };
+    const zoomAction = zoomActions[act.dataset.act];
+    if (zoomAction) { if (wv) { wv.zoom(zoomAction); } return; }
+    switch (act.dataset.act) {
+      case 'play': onPlayPause(); break;
+      case 'stop': if (signalSource() && signal) signal.stop(); else stopPlayback(); break;
+      case 'loop': setLoop(!(loopOn && !loopAll)); break;
+      case 'loop-all': setLoop(!loopAll, false, !loopAll); break;
+      case 'choose': chooseFile(); break;
+      case 'fade-in': edit('fade_in'); break;
+      case 'fade-out': edit('fade_out'); break;
+      case 'normalize': edit('normalize'); break;
+      case 'undo': undoEdit(); break;
+      case 'record': toggleRecord(); break;
+      case 'brec': if (brec.on) stopBrowserRecord(); else startBrowserRecord(brecTab()); break;
+      case 'rec-play': playRecording(); break;
+      case 'mute-src': muteSrc = !muteSrc; applyMutes(); renderRecordTools(); break;
+      case 'mute-rec': muteRec = !muteRec; applyMutes(); renderRecordTools(); break;
+      case 'rec-save': saveRecording(); break;
+      case 'rec-clear': clearRecording(); break;
+      case 'src-clear': removeFile(); break;
+      case 'capture': showCaptureMenu(els.capMenu.hidden); break;
+      case 'capture-source': captureWave('source'); break;
+      case 'capture-recording': captureWave('recording'); break;
+      case 'capture-both': captureWave('both'); break;
+      case 'open': openSelected(); break;
+      case 'show-log': V.navigate('logs'); break;
+      case 'close': closeSelected(); break;
+      case 'retry-browser': browserError = ''; placeSent = ''; renderView(); schedulePlace(); break;
+      case 'retry-plugins': loadPlugins(); break;
+      case 'go-scan': V.navigate('scan'); break;
+      case 'check': startCheck(); break;
+      case 'check-cancel': cancelCheck(); break;
+      default: break;
+    }
+  }
+
+  function onPlaygroundClick(e) {
+    const t = e.target instanceof Element ? e.target : null;
+    if (!t || t.closest('.row-menu-btn')) return;
+    // A mouse click leaves the button focused, where Space would press it again instead of playing:
+    // let go of it once the click has been handled. (Keyboard clicks have detail 0 and keep their focus.)
+    if (e.detail > 0) {
+      queueMicrotask(() => {
+        const b = t.closest('button, [role="tab"], input[type="radio"], input[type="checkbox"]');
+        if (b && document.activeElement === b) b.blur();
+      });
+    }
+    const navBtn = t.closest('[data-nav]');
+    if (navBtn) { if (!navBtn.disabled) { browse(navBtn.dataset.nav); } return; }
+    const lay = t.closest('[data-layout]');
+    if (lay) { setLayout(lay.dataset.layout); return; }
+    const src = t.closest('[data-src]');
+    if (src) { if (!src.disabled) { setSource(src.dataset.src); } return; }
+    const pick = t.closest('[data-pick]');
+    if (pick) { selectPlugin(pick.dataset.pick); return; }
+    const act = t.closest('[data-act]');
+    if (!act || act.disabled) return;
+    onPlaygroundAction(act);
   }
 
   function bind(el) {
@@ -3119,7 +3487,7 @@
     });
     els.audioPanel.addEventListener('drop', (e) => {
       els.audioPanel.classList.remove('is-drop');
-      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      const f = e.dataTransfer?.files?.[0];
       if (!f) return;
       e.preventDefault();
       uploadAudio(f);
@@ -3130,68 +3498,35 @@
       // The results glide to their new places (js/fx.js; instant with visual effects off).
       if (V.fx && typeof V.fx.flip === 'function') V.fx.flip(els.list, renderList); else renderList();
     });
+    els.kindBtns.forEach(b => b.addEventListener('click', () => {
+      pgKind = b.dataset.kind;
+      updateKindButtons(b);
+      renderList();
+    }));
+    els.facets.addEventListener('click', (e) => {
+      const toggle = e.target.closest('[data-facet-toggle]');
+      if (toggle) { pgFacetSection[toggle.dataset.facetToggle] = !pgFacetSection[toggle.dataset.facetToggle]; renderFacets(); return; }
+      const clear = e.target.closest('[data-facet-clear]');
+      if (clear) { pgFacetCategory = ''; pgFacetVendor = ''; renderList(); return; }
+      const group = e.target.closest('[data-facet-kind]');
+      if (group) {
+        // Category and vendor are independent slots: picking one never clears the other,
+        // so both can narrow the list together; picking the same value again clears just it.
+        if (group.dataset.facetKind === 'category') {
+          pgFacetCategory = pgFacetCategory === group.dataset.facetValue ? '' : group.dataset.facetValue;
+        } else {
+          pgFacetVendor = pgFacetVendor === group.dataset.facetValue ? '' : group.dataset.facetValue;
+        }
+        renderList();
+      }
+    });
     // <details> state survives the list being rewritten ('toggle' doesn't bubble).
     el.addEventListener('toggle', (e) => {
       if (e.target instanceof HTMLDetailsElement && e.target.classList.contains('pg-unavail')) unavailOpen = e.target.open;
     }, true);
 
     el.addEventListener('click', (e) => {
-      const t = e.target instanceof Element ? e.target : null;
-      if (!t || t.closest('.row-menu-btn')) return;
-      // A mouse click leaves the button focused, where Space would press it again instead of playing:
-      // let go of it once the click has been handled. (Keyboard clicks have detail 0 and keep their focus.)
-      if (e.detail > 0) {
-        queueMicrotask(() => {
-          const b = t.closest('button, [role="tab"], input[type="radio"], input[type="checkbox"]');
-          if (b && document.activeElement === b) b.blur();
-        });
-      }
-      const navBtn = t.closest('[data-nav]');
-      if (navBtn) { if (!navBtn.disabled) browse(navBtn.dataset.nav); return; }
-      const lay = t.closest('[data-layout]');
-      if (lay) { setLayout(lay.dataset.layout); return; }
-      const src = t.closest('[data-src]');
-      if (src) { if (!src.disabled) setSource(src.dataset.src); return; }
-      const pick = t.closest('[data-pick]');
-      if (pick) { selectPlugin(pick.dataset.pick); return; }
-      const act = t.closest('[data-act]');
-      if (!act || act.disabled) return;
-      switch (act.dataset.act) {
-        case 'native-audition': command('/audition', { on: host.source_kind !== 'editor' }); break;
-        case 'play': onPlayPause(); break;
-        case 'stop': stopPlayback(); break;
-        case 'loop': setLoop(!(loopOn && !loopAll)); break;
-        case 'loop-all': setLoop(!loopAll, false, !loopAll); break;
-        case 'choose': chooseFile(); break;
-        case 'fade-in': edit('fade_in'); break;
-        case 'fade-out': edit('fade_out'); break;
-        case 'normalize': edit('normalize'); break;
-        case 'undo': undoEdit(); break;
-        case 'zoom-in': if (wv) wv.zoom('in'); break;
-        case 'zoom-out': if (wv) wv.zoom('out'); break;
-        case 'zoom-fit': if (wv) wv.zoom('fit'); break;
-        case 'record': toggleRecord(); break;
-        case 'brec': if (brec.on) stopBrowserRecord(); else startBrowserRecord(brecTab()); break;
-        case 'rec-play': playRecording(); break;
-        case 'mute-src': muteSrc = !muteSrc; applyMutes(); renderRecordTools(); break;
-        case 'mute-rec': muteRec = !muteRec; applyMutes(); renderRecordTools(); break;
-        case 'rec-save': saveRecording(); break;
-        case 'rec-clear': clearRecording(); break;
-        case 'src-clear': removeFile(); break;
-        case 'capture': showCaptureMenu(els.capMenu.hidden); break;
-        case 'capture-source': captureWave('source'); break;
-        case 'capture-recording': captureWave('recording'); break;
-        case 'capture-both': captureWave('both'); break;
-        case 'open': openSelected(); break;
-        case 'show-log': V.navigate('logs'); break;
-        case 'close': closeSelected(); break;
-        case 'retry-browser': browserError = ''; placeSent = ''; renderView(); schedulePlace(); break;
-        case 'retry-plugins': loadPlugins(); break;
-        case 'go-scan': V.navigate('scan'); break;
-        case 'check': startCheck(); break;
-        case 'check-cancel': cancelCheck(); break;
-        default: break;
-      }
+      onPlaygroundClick(e);
     });
 
     // A picture that can't be loaded (deleted since the list came) falls back to the initial.
@@ -3205,18 +3540,18 @@
       if (p) p.has_image = false;
       thumb.classList.add('is-empty');
       thumb.style.removeProperty('--pic-backdrop');
-      thumb.textContent = initial(p && p.name);
+      thumb.textContent = initial(p?.name);
       last.list = null;
     }, true);
   }
 
   // The Capture menu closes on a click elsewhere or Escape.
   document.addEventListener('pointerdown', (e) => {
-    if (!els || !els.capMenu || els.capMenu.hidden) return;
+    if (!els?.capMenu || els.capMenu.hidden) return;
     if (!(e.target instanceof Element) || !e.target.closest('.pg-acap')) showCaptureMenu(false);
   }, true);
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || !els || !els.capMenu || els.capMenu.hidden) return;
+    if (e.key !== 'Escape' || !els?.capMenu || els.capMenu.hidden) return;
     e.preventDefault();
     e.stopPropagation();
     showCaptureMenu(false);
@@ -3256,7 +3591,7 @@
     if (e.code !== 'Space' || !active || source !== 'file' || e.ctrlKey || e.metaKey || e.altKey) return false;
     const t = e.target instanceof Element ? e.target : null;
     // The Signal tab's knobs are sliders that leave Space alone (a dragged knob keeps the focus).
-    if (typingTarget(t) || (t && t.closest('a, [role="slider"]:not(.ak), .pg-capmenu'))) return false;
+    if (typingTarget(t) || (t?.closest('a, [role="slider"]:not(.ak), .pg-capmenu'))) return false;
     return !overlayOpen() && !(typing && keysShown());
   };
   document.addEventListener('keydown', (e) => {
@@ -3271,7 +3606,7 @@
 
   // Files dropped on the desktop app's window (the shell gives their paths): the first opens in the Audio tab.
   const dropPos = (payload) => {
-    const p = payload && payload.position;
+    const p = payload?.position;
     if (!p) return null;
     const scale = window.devicePixelRatio || 1;
     return { x: p.x / scale, y: p.y / scale };
@@ -3305,17 +3640,35 @@
 
   // ---------- section lifecycle ----------
 
+  function loadRequestedPlugin(want) {
+    if (want && want !== selectedId) {
+      const other = unavailableById(want);
+      if (pluginsState === 'ready' && !pluginById(want) && !canRetry(other)) {
+        V.toast(other ? `${other.name} can't be opened here: ${other.host_issue.reason}.`
+          : 'That plugin can\'t be opened in the Playground.', true);
+      } else {
+        selectPlugin(want);
+        return true;
+      }
+    } else if (want && phase() === 'closed') {
+      openSelected();
+      return true;
+    }
+    return false;
+  }
+
   async function load(el, params) {
-    document.getElementById('pg-tempo').hidden = false;
-    refreshTempo();
-    clearInterval(tempoTimer);
-    tempoTimer = setInterval(refreshTempo, 2000);
+    if (params?.refresh && el === root && els) {
+      await loadPlugins();
+      return; // catalog changes must not reset the playing file or continuous signal
+    }
     params = params || {};
     active = true;
     keepOn = false;              // back from the Analyzer (or first time): the section polls and ticks on its own again
     clearInterval(holdTimer);
     holdTimer = null;
     if (el !== root || !els || !el.contains(els.list)) build(el);
+    if (patcherComponent) patcherComponent.show();
     applyView();
     applyLayout();
     renderAll();
@@ -3330,19 +3683,7 @@
     pollCheck(); // a check started earlier (maybe before leaving) shows its progress
     await loadPlugins();
     if (!active) return;
-    if (want && want !== selectedId) {
-      const other = unavailableById(want);
-      if (pluginsState === 'ready' && !pluginById(want) && !canRetry(other)) {
-        V.toast(other ? `${other.name} can't be opened here: ${other.host_issue.reason}.`
-          : 'That plugin can\'t be opened in the Playground.', true);
-      } else {
-        selectPlugin(want);
-        return;
-      }
-    } else if (want && phase() === 'closed') {
-      openSelected();
-      return;
-    }
+    if (loadRequestedPlugin(want)) return;
     if (selectedId) schedulePoll(0);
   }
 
@@ -3350,11 +3691,9 @@
   // what plays here, so going there pauses nothing: the file, the page players and the browser recording
   // go on, and the host is still polled. Any other section: the file pauses and the recording stops.
   function unload(next) {
-    document.getElementById('pg-tempo').hidden = true;
-    clearInterval(tempoTimer);
-    tempoTimer = null;
     releaseAll(); // keys held while leaving would hang (the instrument keeps running)
     active = false;
+    if (patcherComponent && next !== 'analyzer') patcherComponent.hide();
     clearInterval(placeTimer);
     placeTimer = null;
     placeBrowser(); // hidden now, not on the next frame
@@ -3367,6 +3706,7 @@
 
   // The part of leaving that the Analyzer postpones.
   function awayFully() {
+    if (signal) signal.stop();
     if (!(phase() === 'starting' || awaitingEditor())) stopPolling();
     clearTimeout(audioTimer);
     audioTimer = null;
@@ -3375,6 +3715,7 @@
     stopRecEl();
     // Leaving pauses the file: nothing would be on screen to stop it from.
     // (A web page goes on playing, like a browser in the background.)
+    if (patcherActive() && patcherState.status?.playing && source==='file' && fileView==='audio') patcherTransport('pause','audio');
     if (selectedId && running()) {
       epoch++;
       hostRequest(selectedId, '/pause', 'POST').catch(() => {});
@@ -3429,7 +3770,7 @@
   // The file (through the plugin, not an instrument) plays now, by the host's last report.
   const hostPlaying = () => phase() === 'playing' && !host.is_instrument;
   // Something plays here now: in the page, or the file through the plugin.
-  const soundingHere = () => pagePlaying() || hostPlaying();
+  const soundingHere = () => !!(patcherActive() && patcherState.status?.playing) || pagePlaying() || hostPlaying() || !!(signal?.isPlaying());
 
   // The Analyzer asks while nothing polls the host: one poll, at most every KICK_MS, so its answer converges.
   function askHost() {
@@ -3456,84 +3797,117 @@
   }
 
   // What plays in the Audio tab / through the plugin, in words (V.audioBus' status can't name it).
-  function describe() {
-    askHost();
-    const live = hostFresh();
-    const plugin = selectedId && isOpen() && !host.editor_only ? pluginName(selectedId) : '';
-    if (plugin && host.is_instrument) return plugin;
-    const through = plugin ? ` through ${plugin}` : '';
-    if (source === 'browser' || (host && host.source_kind === 'browser')) return `the browser${through}`;
-    if (!file && !(audio && audio.status === 'decoding')) return 'the Audio tab';
+  function describePatcher() {
+    if (signalSource()) return 'the live signal through Patcher';
+    if (source === 'browser') return 'the browser through Patcher';
+    return file ? "the Audio tab's file through Patcher" : 'the Audio tab';
+  }
+
+  function describeAudioSource(through, live) {
+    if (signalSource()) return `the live signal${through}`;
+    if (source === 'browser' || (host?.source_kind === 'browser')) return `the browser${through}`;
+    if (!file && audio?.status !== 'decoding') return 'the Audio tab';
     const which = recElPlaying() || live ? playingWhich() : null;
     if (which === 'recording') return 'the recording';
-    if ((cmpEl && !cmpEl.paused) || (live && host && host.mix && audioActive())) return `the Audio tab's file and its recording${through}`;
+    if ((cmpEl && !cmpEl.paused) || (live && host?.mix && audioActive())) return `the Audio tab's file and its recording${through}`;
     return `the Audio tab's file${through}`;
+  }
+
+  function describe() {
+    if (patcherActive()) return describePatcher();
+    askHost();
+    const live = hostFresh();
+    const plugin = selectedId && isOpen() ? pluginName(selectedId) : '';
+    if (plugin && host.is_instrument) return plugin;
+    const through = plugin ? ` through ${plugin}` : '';
+    return describeAudioSource(through, live);
   }
 
   // Whether the file (or the page's sound) plays here now: what the Analyzer's button says.
   const isPlaying = () => {
+    if (patcherActive()) {
+      if (signalSource()) return !!liveSignalState.on;
+      if (source === 'browser') return !!(media?.playing);
+      return patcherAudioPlaying();
+    }
     askHost();
-    return pagePlaying() || (hostPlaying() && hostFresh());
+    return !!(patcherActive() && patcherState.status?.playing) || pagePlaying() || (hostPlaying() && hostFresh()) || !!(signalSource() && signal?.isPlaying());
   };
 
   // The Analyzer's Play / Pause and its timeline act on the tab shown here: the Audio tab's file, or the
   // browser's player.
   const browserTab = () => source === 'browser' && hasShell();
-  // The Audio tab's file plays or is paused through the plugin, or in the page.
-  const fileActive = () => recElPlaying() || audioActive() || !!pageHold || (!!cmpEl && !cmpEl.paused);
 
   // ---------- the Signal tab (js/playground-signal.js) ----------
-  // The backend renders the designed signal to a WAV and opens it as the Playground's file
-  // (POST /api/playground/signal), so it plays through the plugin, loops and records like any file.
-  // Rendered again while it plays, it goes on from the same place once decoded (a short gap).
+  // Continuous generation uses /signal/live. This separate, explicit action
+  // creates a finite WAV and opens Audio; control changes never call it.
   async function renderSignal(patch) {
-    if (host && host.recording) throw new Error('Stop recording before changing the signal.');
-    const playing = running() || (!!cmpEl && !cmpEl.paused);
-    const at = playing ? position() : 0;
-    await beforeNewFile();
+    if (fileRecording()) throw new Error('Stop recording before changing the signal.');
+    if (signal) await signal.stop();
+    if (!await beforeNewFile()) throw new Error('Could not stop the current audio source.');
     const r = await V.api('/api/playground/signal', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ patch }),
     });
-    audioWanted = playing;
-    resumeAt = at;
+    audioWanted = false;
+    resumeAt = 0;
     applyAudio(r.audio);
+    setSource('file');
     return r;
   }
 
   // What the designer may ask of the Playground.
   const signalHost = {
     render: renderSignal,
+    async live(patch, on) {
+      if (on && !liveSignalState.on) {
+        await pausePlayback();
+        pauseBrowserMedia();
+      }
+      return V.api('/api/playground/signal/live', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ on, patch, plugin_id: signalRoute() }),
+      });
+    },
+    liveStatus: () => V.api('/api/playground/signal/live?preview=true'),
+    liveChanged(state) { liveSignalState = state; renderDeck(); },
     // The loaded file is a rendered signal (rendering again replaces it without asking).
     fileIsSignal: () => !!(audio && /[\\/]signals[\\/]signal-[^\\/]+\.wav$/i.test(audio.path || '')),
-    fileName: () => (audio && audio.name) || null,
-    hasRecording: () => !!(audio && audio.recording && audio.recording.exists),
+    fileName: () => (audio?.name) || null,
+    hasRecording: () => !!(audio?.recording?.exists),
     // The Audio tab's file record, or a Signal Record running (the designer then only waits, see renderSignal).
-    recording: () => !!(host && host.recording) || (brec.on && brec.source === 'signal'),
+    recording: () => fileRecording() || (brec.on && brec.source === 'signal'),
     // The Audio tab's own file record only: a render waits for it, a signal Record doesn't.
-    fileRecording: () => !!(host && host.recording),
-    playing: () => running() || (!!cmpEl && !cmpEl.paused),
-    setLoop: (mode) => { if (file && !(audio && audio.status === 'decoding')) setLoopMode(mode); else pendingLoop = mode; },
+    fileRecording,
+    playing: () => patcherActive() ? patcherAudioPlaying() : running() || (!!cmpEl && !cmpEl.paused),
+    setLoop: (mode) => { if (file && audio?.status !== 'decoding') setLoopMode(mode); else pendingLoop = mode; },
     loopMode: () => loopMode(),
   };
 
   V.playground = {
+    isPatcher: () => !!patcherActive(),
     hasFile: () => !!file,
     isPlaying,
     tab: () => (browserTab() ? 'browser' : 'file'),
     // Something the Analyzer's Play can start: the file, or a player in the browser.
     canPlay() {
+      if (signalSource()) return !!signal;
       if (!browserTab()) return !!file;
       askMedia();
-      return !!(media && media.has);
+      return !!(media?.has);
     },
     // Whether what the tab shows plays now (the Analyzer's button says Pause then).
     playing() {
+      if (signalSource()) return !!(signal?.isPlaying());
       if (!browserTab()) return isPlaying();
       askMedia();
-      return !!(media && media.playing);
+      return !!(media?.playing);
     },
     // Play / Pause / Resume of the tab shown, like its own button (Space in the Audio tab).
     async playPause() {
+      if (signalSource() && signal) {
+        if (!active) holdHere();
+        return signal.toggle();
+      }
       if (browserTab()) {
         await mediaPost('/api/browser/media', { action: 'toggle' });
         return;
@@ -3548,6 +3922,8 @@
     },
     // The Analyzer's timeline: what it shows of the tab, and moving / selecting / looping it.
     timeline() {
+      if (signalSource()) return { kind: 'signal', has: false, playing: !!(signal?.isPlaying()),
+        duration: 0, position: liveSignalState.seconds || 0, title: 'Live signal', track: null, sel: null, loop: 'off' };
       if (browserTab()) {
         askMedia();
         const m = media || { has: false, playing: false, d: 0, title: '' };
@@ -3557,11 +3933,12 @@
       askHost();
       const ready = !!file && !!audio && !!audio.info;
       return { kind: 'file', has: !!file, duration: duration(), position: file ? position() : 0,
-        playing: running() || recElPlaying(), buffering: !!(host && host.buffering && audible()),
+        playing: patcherActive() ? !!(patcherState.status?.playing && !patcherState.status?.paused && patcherState.status?.source==='audio') : running() || recElPlaying(), buffering: !!(host?.buffering && audible()),
         sel, loop: loopMode(), title: file ? file.name : '',
         track: ready ? { ...audio.info, version: audio.version } : null };
     },
     seek(t) {
+      if (signalSource()) return undefined;
       if (browserTab()) {
         bsel = null;
         if (bLoop === 'sel' && bLoopAuto) { bLoop = 'off'; bLoopAuto = false; sendBrowserLoop(); }
@@ -3581,6 +3958,7 @@
     },
     // A selection (null: none), like dragging on the waveform: making one loops it unless Loop is set already.
     select(next) {
+      if (signalSource()) return undefined;
       const s2 = next && next.b - next.a >= 0.01 ? { a: next.a, b: next.b } : null;
       if (browserTab()) {
         const had = !!bsel;
@@ -3597,6 +3975,7 @@
     },
     // 'off' | 'sel' | 'all'
     setLoop(mode) {
+      if (signalSource()) return undefined;
       if (browserTab()) {
         bLoop = ['sel', 'all'].includes(mode) ? mode : 'off';
         bLoopAuto = false;
@@ -3609,6 +3988,10 @@
     // Play / Stop like the Audio tab's own button (and Space there). Without a file it does nothing.
     // Paused (the Analyzer's Scan pauses it), Play resumes it: from there, it is not a Stop.
     async toggle() {
+      if (signalSource() && signal) {
+        if (!active) holdHere();
+        return signal.toggle();
+      }
       if (!active) {
         holdHere();
         await refreshHost(); // decided on the host as it is now
@@ -3620,6 +4003,7 @@
     },
     // Stops whatever plays here, back to the start point.
     stop() {
+      if (signalSource() && signal) return signal.stop();
       if (!active) holdHere();
       return isPlaying() || audioActive() || pageHold ? stopPlayback(playFrom) : undefined;
     },

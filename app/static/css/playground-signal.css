@@ -135,6 +135,9 @@
 
 /* Render, and Live (a switch). */
 .pg-signal button.pgs-render { height: 26px; padding: 0 12px; font-size: 12.5px; }
+.pg-signal button.pgs-live-play { min-height: 32px; min-width: 100px; padding: 0 12px; font-size: 12px; font-weight: 600; }
+.pg-signal button.pgs-live-play.is-on { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent); }
+.pg-signal button.pgs-live-play[aria-busy="true"] { opacity: .75; }
 
 /* The info line from the last render (or what it waits for). */
 .pgs-info {
@@ -236,7 +239,7 @@
   white-space: nowrap;
 }
 .pgs-card-body { min-width: 0; }
-/* A source that is Off is dimmed but stays editable (its header, the On switch, is not dimmed). */
+/* A source that is Off is dimmed but stays editable; its power button stays clear. */
 .pgs-card.is-off > .pgs-card-body { opacity: 0.55; }
 
 .pgs-row {
@@ -265,6 +268,170 @@
 }
 .pg-signal .pgs-seg button:disabled { opacity: 0.45; }
 
+/* ---------- source instruments ---------- */
+.pgs-panel { padding: 14px; }
+.pgs-card {
+  container-type: inline-size;
+  padding: 16px;
+  border: 1px solid var(--separator);
+  border-radius: 14px;
+  box-shadow: 0 2px 12px color-mix(in srgb, var(--vext-black) 5%, transparent);
+}
+.pgs-card-head { gap: 12px; margin-bottom: 16px; }
+.pgs-heading { display: flex; flex-direction: column; gap: 3px; }
+.pgs-eyebrow, .pgs-section-title {
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .11em;
+  line-height: 1.4;
+  text-transform: uppercase;
+}
+.pgs-card-title { margin: 0; font-size: 20px; font-weight: 650; line-height: 1.2; letter-spacing: -.03em; }
+.pgs-source-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--fg-2);
+  font-size: 11px;
+}
+.pgs-source-state::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+.pgs-card.is-off .pgs-source-state::before { background: var(--fg-3); }
+.pgs-card.is-off > .pgs-card-body { opacity: .68; }
+.pgs-card-body { display: flex; flex-direction: column; gap: 12px; }
+.pg-signal button.pgs-press {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 32px;
+  height: auto;
+  padding: 5px 10px;
+  border: 1px solid var(--separator-strong);
+  border-radius: 7px;
+  background: var(--bg-control);
+  box-shadow: none;
+  color: var(--fg-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+.pgs-press svg { flex: none; width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.pg-signal button.pgs-press.is-on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
+.pg-signal button.pgs-press:hover { background: var(--bg-control-hover); }
+.pg-signal button.pgs-press.is-on:hover { background: color-mix(in srgb, var(--accent) 30%, var(--bg-control)); }
+.pg-signal button.pgs-power { display: grid; place-items: center; box-sizing: border-box; width: 42px; height: 42px; padding: 0; gap: 0; border-radius: 11px; }
+.pgs-power svg { display: block; width: 23px; height: 23px; }
+.pg-signal .pgs-card button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.pgs-section { padding-top: 12px; border-top: 1px solid var(--separator); }
+.pgs-section-title { margin-bottom: 10px; }
+.pgs-control-hint { margin: 1px 0 0; color: var(--fg-3); font-size: 10px; line-height: 1.6; }
+.pgs-card .pgs-row { gap: 8px; margin-top: 12px; }
+
+/* The shape selector is a set of keyboard-navigable cards. */
+.pgs-choices { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; }
+.pg-signal button.pgs-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  min-width: 0;
+  padding: 8px 5px;
+  overflow: hidden;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  box-shadow: none;
+  color: var(--fg-2);
+  font-size: 11px;
+  font-weight: 500;
+  transition: background .15s, border-color .15s;
+}
+.pg-signal button.pgs-choice:hover { border-color: var(--separator-strong); background: var(--bg-control-hover); }
+.pg-signal button.pgs-choice.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
+.pgs-choice-picture { display: block; width: 100%; height: 31px; overflow: hidden; }
+.pgs-choice-picture svg { display: block; width: 100%; height: 100%; }
+.pgs-choice-name { white-space: nowrap; }
+.pgs-choice-detail { color: var(--fg-3); font-size: 10px; font-weight: 400; }
+.pgs-stereo-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); flex: 1; }
+.pgs-polarity-choices { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+/* Schematics respond immediately to the patch; the scope remains the audio display. */
+.pgs-diagram {
+  min-width: 0;
+  padding: 10px 12px 8px;
+  overflow: hidden;
+  border: 1px solid var(--separator);
+  border-radius: 9px;
+  background-color: var(--bg-subtle);
+  background-image: linear-gradient(var(--separator) 1px, transparent 1px), linear-gradient(90deg, var(--separator) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+.pgs-diagram > svg { display: block; width: 100%; height: 72px; overflow: hidden; }
+.pgs-diagram-head, .pgs-diagram-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
+.pgs-diagram-head { margin-bottom: 2px; font-size: 10px; color: var(--fg-3); }
+.pgs-diagram-head strong { color: var(--fg-2); font-size: 12px; font-weight: 600; }
+.pgs-diagram-foot { color: var(--fg-3); font-size: 9px; }
+.pgs-axis { stroke: var(--separator-strong); stroke-width: 1; }
+.pgs-diagram path, .pgs-diagram line, .pgs-choice-picture path { vector-effect: non-scaling-stroke; }
+.pgs-wave-trace, .pgs-spectrum-line, .pgs-pulse { stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+.pgs-wave-trace { transform-box: fill-box; }
+.pgs-wave-preview, .pgs-noise-preview, .pgs-impulse-preview { color: var(--accent-text); }
+.pgs-spectrum-fill { fill: var(--accent); fill-opacity: .12; }
+.pgs-spectrum-line { stroke-width: 2; }
+.pgs-noise-preview > svg, .pgs-impulse-preview > svg { height: 100px; }
+.pgs-wave-preview .pgs-wave-trace { animation: pgs-wave-drift 5s linear infinite; }
+.pgs-wave-choices .pgs-choice:hover .pgs-wave-trace,
+.pgs-wave-choices .pgs-choice.active .pgs-wave-trace { animation: pgs-wave-drift 3s linear infinite; }
+.pgs-card.is-off .pgs-wave-trace { animation-play-state: paused !important; }
+@keyframes pgs-wave-drift { to { transform: translateX(-50%); } }
+
+/* Bigger dials with tick scales, readable values and local styling only. */
+.pgs-card .pgs-knobs { justify-content: space-between; gap: 10px 6px; margin-top: 0; }
+.pgs-card .ak { flex: 1 0 60px; width: 70px; max-width: 90px; gap: 3px; padding: 2px 0; }
+.pgs-card .ak-svg { width: 54px; height: 54px; }
+.pgs-knob-marks { stroke: var(--fg-3); stroke-width: .35; opacity: .65; }
+.pgs-card .ak-body { fill: var(--bg-control); stroke: var(--separator-strong); stroke-width: .65; filter: drop-shadow(0 1px 1px color-mix(in srgb, var(--vext-black) 25%, transparent)); }
+.pgs-card .ak-track { stroke-width: 1.1; }
+.pgs-card .ak-arc { stroke: var(--accent-text); stroke-width: 1.25; }
+.pgs-card .ak-tick { stroke-width: 1.1; }
+.pgs-card .ak-label { order: -1; color: var(--fg-3); font-size: 10px; line-height: 15px; }
+.pgs-card .ak-val, .pgs-card .ak-edit { width: 100%; height: 21px; color: var(--fg); font-size: 12px; font-weight: 600; line-height: 21px; text-align: center; }
+.pgs-card .ak-val { border-radius: 4px; background: var(--bg-subtle); font-variant-numeric: tabular-nums; }
+.pgs-card .ak-edit { box-sizing: border-box; }
+.pgs-card .ak:hover .ak-val { background: var(--accent-soft); }
+.pgs-card .ak:hover .ak-body { fill: var(--bg-control-hover); }
+.pgs-unison { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
+.pgs-unison-display { flex: 1 1 150px; }
+.pgs-unison-display > svg { height: 77px; }
+.pgs-unison > .pgs-knobs { flex: 1 1 220px; justify-content: space-between; }
+.pgs-voice { stroke: var(--accent-text); stroke-width: 2.5; }
+.pgs-voice.is-center { stroke: var(--fg); stroke-width: 3; }
+.pgs-noise-output { display: flex; align-items: center; gap: 20px; }
+.pgs-noise-output > .ak { flex: 0 0 80px; }
+
+@container (max-width: 380px) {
+  .pgs-card-head { gap: 8px; }
+  .pgs-choices:not(.pgs-stereo-choices):not(.pgs-polarity-choices) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .pgs-source-state { font-size: 10px; }
+  .pgs-noise-output { gap: 10px; }
+  .pgs-card .ak { flex-basis: 65px; }
+  .pgs-card .pgs-knobs { justify-content: flex-start; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pg-signal .pgs-wave-trace { animation: none !important; }
+  .pg-signal .pgs-choice { transition: none; }
+}
+
 /* The confirmation about a recording (the app's modal, with a tick). */
 .pgs-ask { max-width: 360px; }
 .pgs-ask-again { margin: 2px 0 14px; font-size: 12px; }
+/* Keep the complete designer reachable when the source half is short. */
+.pg-signal { overflow-y:auto; overscroll-behavior:contain; }
+.pgs-body.no-scope { flex:1 0 360px; }
+.pgs-body.no-scope .pgs-main { min-height:360px; }

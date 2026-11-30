@@ -8,7 +8,7 @@
 // Layout: the title, the times and the Loop control on top; under them the lead (the Analyzer puts the
 // Play button there) and the strip, which takes the rest of the row.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   const BROWSER_COLS = 1200;   // the browser's waveform: one level per 1/1200 of the media
   const DRAG_PX = 3;           // a press that moves less than this is a click
 
@@ -41,6 +41,22 @@
       out[i] = Math.min(1, m);
     }
     return out;
+  }
+
+  // Pure given their own arguments (no `create()` closure state), so these two live at module
+  // scope instead of being redefined on every create() call.
+  function emptyMessageFor(state, has) {
+    if (!state || has) return '';
+    return state.kind === 'browser'
+      ? 'Play something in the Playground\'s browser: its timeline shows here.'
+      : 'Open an audio file in the Playground\'s Audio tab: its waveform shows here.';
+  }
+
+  // A drag in progress previews its own range; otherwise the transport's own selection (none
+  // while empty).
+  function resolveActiveSelection(dragState, has, state) {
+    if (dragState?.moved) return { a: dragState.a, b: dragState.b };
+    return has ? state.sel : null;
   }
 
   function create(box) {
@@ -82,6 +98,11 @@
     let drag = null;         // {id, x0, t0, moved, a, b} while the pointer is down
     let drawnKey = '';       // what the canvas shows (redrawn only when it changes)
     let file = { key: '', cols: null, busy: false };          // the file's levels
+    let fileCtl = null;      // the levels fetch in flight (aborted on destroy)
+    let paintStyle = null;   // the canvas's computed style, resolved again after a theme change
+    let trackW = 0, trackH = 0;   // the strip's size, read when the ResizeObserver says it changed
+    let sizeStale = true;
+    let trackObserver = null;
     let web = { key: '', cols: new Float32Array(BROWSER_COLS), version: 0, drawnAt: 0 }; // the browser's
     let last = {};           // text / style last written, to skip identical writes
 
@@ -89,21 +110,26 @@
     const set = (key, value, write) => { if (last[key] !== value) { last[key] = value; write(value); } };
 
     function readState() {
-      try { return pg() && pg().timeline ? pg().timeline() : null; } catch { return null; }
+      try { return pg()?.timeline ? pg().timeline() : null; } catch { return null; }
     }
 
     async function fetchFile(track, cols) {
       const key = `${track.version}:${track.frames}:${cols}`;
       if (file.key === key || file.busy) return;
       file.busy = true;
+      const ctl = new AbortController();
+      fileCtl = ctl;
       try {
         const q2 = new URLSearchParams({ which: 'source', start: 0, end: track.frames, width: cols });
-        const res = await fetch(`${V.API_BASE || ''}/api/playground/audio/peaks?${q2}`);
+        const res = await fetch(`${V.API_BASE || ''}/api/playground/audio/peaks?${q2}`, { signal: ctl.signal });
         if (!res.ok) throw new Error(res.statusText);
         const got = levels(await res.arrayBuffer());
         if (alive && got) file = { key, cols: got, busy: false };
-      } catch { /* backend busy: asked again on the next frame */ }
-      finally { file.busy = false; }
+      } catch { /* backend busy or the timeline went away: asked again on the next frame */ }
+      finally {
+        file.busy = false;
+        if (fileCtl === ctl) fileCtl = null;
+      }
     }
 
     function paint(cols, W, H) {
@@ -114,10 +140,10 @@
       if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
       const g = c.getContext('2d');
       g.clearRect(0, 0, w, h);
-      const style = getComputedStyle(c);
+      const style = paintStyle || (paintStyle = getComputedStyle(c));
       g.fillStyle = style.outlineColor || style.color;
       g.fillRect(0, Math.round(h / 2), w, Math.max(1, Math.round(dpr)));   // the centre line
-      if (!cols || !cols.length) return;
+      if (!cols?.length) return;
       g.fillStyle = style.color;
       const n = cols.length;
       // An overview: scaled to its loudest part, so a quiet file shows its shape too.
@@ -136,14 +162,41 @@
       }
     }
 
+    // The waveform columns to paint and a cache key for them: the file's levels (fetched from
+    // the backend, keeping the last page while a new one is on its way) or the browser's own
+    // (filled in live as `feed` sees audio).
+    function resolveWaveformCols(has, state, d, W, H) {
+      let cols = null, key = `${W}x${H}`;
+      if (has && state.kind === 'file' && state.track?.frames) {
+        const want = Math.max(2, Math.min(4000, Math.round(W * (window.devicePixelRatio || 1))));
+        fetchFile(state.track, want);
+        cols = file.cols;
+        key += `|file|${file.key}`;
+      } else if (has && state.kind === 'browser') {
+        const id = `${state.title}|${Math.round(d)}`;
+        if (web.key !== id) { web = { key: id, cols: new Float32Array(BROWSER_COLS), version: 0, drawnAt: 0 }; }
+        cols = web.cols;
+        // Grows as it plays: redrawn at most 8 times a second.
+        const now = performance.now();
+        if (now - web.drawnAt > 125) web.drawnAt = now;
+        key += `|web|${web.key}|${web.drawnAt}`;
+      }
+      return { cols, key };
+    }
+
     function draw() {
-      const W = els.track.clientWidth;
-      const H = els.track.clientHeight;
-      const has = !!(st && st.has && st.duration > 0);
+      // The track's size is measured when it can have changed (a ResizeObserver says so), not on every
+      // frame: reading clientWidth here would force a layout 60 times a second.
+      if (sizeStale) {
+        trackW = els.track.clientWidth;
+        trackH = els.track.clientHeight;
+        sizeStale = false;
+      }
+      const W = trackW;
+      const H = trackH;
+      const has = !!(st?.has && st.duration > 0);
       const d = has ? st.duration : 0;
-      const msg = !st ? '' : has ? '' : st.kind === 'browser'
-        ? 'Play something in the Playground\'s browser: its timeline shows here.'
-        : 'Open an audio file in the Playground\'s Audio tab: its waveform shows here.';
+      const msg = emptyMessageFor(st, has);
       set('msg', msg, (v) => { els.msg.textContent = v; els.msg.hidden = !v; });
       set('title', has ? st.title : '', (v) => { els.title.textContent = v; els.title.title = v; });
       els.track.classList.toggle('is-empty', !has);
@@ -156,30 +209,13 @@
       const pos = has ? Math.min(Math.max(0, st.position), d) : 0;
       set('cur', has ? fmt(pos) : '–:––', (v) => { els.cur.textContent = v; });
 
-      // The waveform: the file's levels, or the browser's as heard so far.
-      let cols = null;
-      let key = `${W}x${H}`;
-      if (has && st.kind === 'file' && st.track && st.track.frames) {
-        const want = Math.max(2, Math.min(4000, Math.round(W * (window.devicePixelRatio || 1))));
-        fetchFile(st.track, want);
-        cols = file.cols;
-        key += `|file|${file.key}`;
-      } else if (has && st.kind === 'browser') {
-        const id = `${st.title}|${Math.round(d)}`;
-        if (web.key !== id) { web = { key: id, cols: new Float32Array(BROWSER_COLS), version: 0, drawnAt: 0 }; }
-        cols = web.cols;
-        // Grows as it plays: redrawn at most 8 times a second.
-        const now = performance.now();
-        if (now - web.drawnAt > 125) web.drawnAt = now;
-        key += `|web|${web.key}|${web.drawnAt}`;
-      }
+      const { cols, key } = resolveWaveformCols(has, st, d, W, H);
       if (key !== drawnKey) {
         drawnKey = key;
         paint(cols, W, H);
       }
 
-      // The selection (the one being dragged wins) and the playhead.
-      const s = drag && drag.moved ? { a: drag.a, b: drag.b } : has ? st.sel : null;
+      const s = resolveActiveSelection(drag, has, st);
       const selCss = s && d ? `${(s.a / d) * 100}%|${((s.b - s.a) / d) * 100}%` : '';
       set('sel', selCss, (v) => {
         els.sel.hidden = !v;
@@ -187,8 +223,8 @@
       });
       const head = has ? `${(pos / d) * 100}%` : '';
       set('head', head, (v) => { els.head.hidden = !v; if (v) els.head.style.left = v; });
-      els.head.classList.toggle('is-waiting', !!(st && st.buffering));
-      els.head.classList.toggle('is-playing', !!(st && st.playing));
+      els.head.classList.toggle('is-waiting', !!(st?.buffering));
+      els.head.classList.toggle('is-playing', !!(st?.playing));
     }
 
     function frame() {
@@ -206,7 +242,8 @@
     };
 
     function onDown(e) {
-      if (e.button !== 0 || !st || !st.has || !(st.duration > 0)) return;
+      const hasDuration = st?.duration > 0;
+      if (e.button !== 0 || !st?.has || !hasDuration) return;
       els.track.setPointerCapture(e.pointerId);
       const t = timeAt(e);
       drag = { id: e.pointerId, x0: e.clientX, t0: t, moved: false, a: t, b: t };
@@ -243,6 +280,11 @@
     els.track.addEventListener('pointerup', onUp);
     els.track.addEventListener('pointercancel', onCancel);
     box.addEventListener('click', onLoop);
+    // The strip's size is read when the observer says it changed (without one, on every frame).
+    if (typeof ResizeObserver === 'function') {
+      trackObserver = new ResizeObserver(() => { sizeStale = true; });
+      trackObserver.observe(els.track);
+    }
     raf = requestAnimationFrame(frame);
 
     return {
@@ -251,22 +293,27 @@
       // A block the Analyzer received (VEXT.audioBus): while the browser plays, its level goes into the
       // browser's waveform at the player's position.
       feed(f) {
-        if (!st || st.kind !== 'browser' || !st.playing || !(st.duration > 0)) return;
+        const hasDuration = st?.duration > 0;
+        if (st?.kind !== 'browser' || !st.playing || !hasDuration) return;
         const frames = f.after || f.before;
         if (!frames) return;
         let m = 0;
-        for (let i = 0; i < frames.length; i++) {
-          const v = frames[i] < 0 ? -frames[i] : frames[i];
+        for (const sample of frames) {
+          const v = sample < 0 ? -sample : sample;
           if (v > m) m = v;
         }
         const i = Math.min(BROWSER_COLS - 1, Math.floor((st.position / st.duration) * BROWSER_COLS));
         if (i >= 0 && m > web.cols[i]) web.cols[i] = Math.min(1, m);
       },
       // The theme changed: the canvas reads its colours again.
-      recolor() { drawnKey = ''; },
+      recolor() { drawnKey = ''; paintStyle = null; },
       destroy() {
         alive = false;
         cancelAnimationFrame(raf);
+        fileCtl?.abort();
+        fileCtl = null;
+        trackObserver?.disconnect();
+        trackObserver = null;
         box.removeEventListener('click', onLoop);
         box.innerHTML = '';
       },

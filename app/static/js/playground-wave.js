@@ -18,7 +18,11 @@
 // Colours come from the theme (css/playground.css sets them on the canvases);
 // a theme switch redraws. Visual effects off: zoom buttons jump instead of glide.
 (function () {
-  const V = window.VEXT;
+  function completeSnapshot(resolve, reject, blob) {
+    if (blob) resolve(blob);
+    else reject(new Error('the picture could not be made'));
+  }
+  const V = globalThis.VEXT;
   if (!V || V.WaveView) return;
 
   const PANES = ['source', 'recording'];
@@ -34,14 +38,28 @@
 
   function fmtRuler(t, step) {
     const neg = t < 0 ? '-' : '';
-    const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : step >= 0.001 ? 3 : 4;
-    // Rounded first: 299.99999 is 5:00.0000, not 4:60.0000.
+    let timeDecimals;
+
+    if (step >= 1) {
+      timeDecimals = 0;
+    } else if (step >= 0.1) {
+      timeDecimals = 1;
+    } else if (step >= 0.01) {
+      timeDecimals = 2;
+    } else if (step >= 0.001) {
+      timeDecimals = 3;
+    } else {
+      timeDecimals = 4;
+    }
+
+    const decimals = timeDecimals;
     const units = Math.round(Math.abs(t) * 10 ** decimals);
     const per = 60 * 10 ** decimals;
     const m = Math.floor(units / per);
     const sec = ((units % per) / 10 ** decimals).toFixed(decimals);
     const [whole, frac] = sec.split('.');
-    return `${neg}${m}:${whole.padStart(2, '0')}${frac ? `.${frac}` : ''}`;
+    const fractionSuffix = frac ? `.${frac}` : '';
+    return `${neg}${m}:${whole.padStart(2, '0')}${fractionSuffix}`;
   }
 
   // Any CSS colour (color-mix included) as something a canvas takes: drawn once into a 1x1 canvas.
@@ -68,11 +86,34 @@
     return { kind, channels, count, arr };
   }
 
+  function clampSample(v) {
+    if (v > 1) return 1;
+    if (v < -1) return -1;
+    return v;
+  }
+
+  // Zoomed out: min/max per pixel from the peak pyramid. Pure given its arguments (no
+  // create() closure state), so it lives at module scope instead of being redefined on every
+  // pane's create().
+  function drawPeakColumns(ctx, d, toX, amp, laneH, W) {
+    const per = (d.end - d.start) / d.count;
+    for (let lane = 0; lane < d.channels; lane++) {
+      const cy = laneH * (lane + 0.5);
+      for (let i = 0; i < d.count; i++) {
+        const x0 = toX(d.start + i * per);
+        const x1 = toX(d.start + (i + 1) * per);
+        if (x1 < 0 || x0 > W) continue;
+        const k = (i * d.channels + lane) * 2;
+        const top = cy - clampSample(d.arr[k + 1]) * amp;
+        const bottom = cy - clampSample(d.arr[k]) * amp;
+        const x = Math.floor(x0);
+        ctx.fillRect(x, top, Math.max(1, Math.ceil(x1) - x), Math.max(1, bottom - top));
+      }
+    }
+  }
+
   function create(box, hooks = {}) {
-    box.innerHTML = `
-      <div class="pg-wv" tabindex="0" aria-label="Waveform: click to move the playhead, drag to select, wheel to zoom">
-        <div class="pg-wv-ruler"><canvas aria-hidden="true"></canvas></div>
-        ${PANES.map(p => `
+    const paneMarkup = PANES.map(p => `
           <section class="pg-wv-pane" data-pane="${p}">
             <div class="pg-wv-head">
               <span class="pg-wv-label"></span>
@@ -85,7 +126,12 @@
               <div class="pg-wv-cursor" hidden></div>
               <div class="pg-wv-msg" hidden></div>
             </div>
-          </section>`).join('')}
+          </section>`).join('');
+
+    box.innerHTML = `
+      <div class="pg-wv" tabindex="0" aria-label="Waveform: click to move the playhead, drag to select, wheel to zoom">
+        <div class="pg-wv-ruler"><canvas aria-hidden="true"></canvas></div>
+        ${paneMarkup}
         <div class="pg-wv-scroll" aria-hidden="true"><div class="pg-wv-thumb"></div></div>
       </div>`;
     const root = box.querySelector('.pg-wv');
@@ -103,21 +149,21 @@
       };
     }
 
-    const view = { start: 0, span: 0 };      // seconds
-    let duration = 0;                        // the time axis (the loaded file's length)
-    const tracks = { source: null, recording: null };   // {rate, channels, frames, version}
-    const data = { source: null, recording: null };     // the last peaks: {key, start, end, rate, kind, channels, count, arr}
+    const view = { start: 0, span: 0 };
+    let duration = 0;
+    const tracks = { source: null, recording: null };
+    const data = { source: null, recording: null };
     const busy = { source: false, recording: false };
     const again = { source: false, recording: false };
-    let sel = null;                          // {a, b} seconds
+    let sel = null;
     let playhead = null;
     let looping = false;
     let colors = null;
     let drawRaf = 0;
     let anim = 0;
+    let destroyed = false;
+    const requests = { source: null, recording: null };
     let dpr = window.devicePixelRatio || 1;
-
-    // ---------- geometry ----------
 
     const cssWidth = () => pane.source.body.clientWidth || pane.recording.body.clientWidth || 0;
     const rateMax = () => Math.max(1, ...PANES.map(p => (tracks[p] ? tracks[p].rate : 0)));
@@ -137,8 +183,6 @@
     };
     const pct = (t) => ((t - view.start) / (view.span || 1)) * 100;
 
-    // ---------- colours ----------
-
     function readColors() {
       const src = getComputedStyle(pane.source.canvas);
       const rec = getComputedStyle(pane.recording.canvas);
@@ -153,44 +197,79 @@
       };
     }
 
-    // ---------- fetching ----------
-
     async function fetchPane(p) {
+      if (destroyed) return;
       const tr = tracks[p];
-      if (!tr || !tr.frames || !view.span) { data[p] = null; scheduleDraw(); return; }
+      if (!tr?.frames || !view.span) { data[p] = null; scheduleDraw(); return; }
       const width = Math.min(MAX_COLUMNS, Math.round(pane[p].body.clientWidth * dpr));
       if (width < 2) return;
       const start = Math.max(0, Math.floor(view.start * tr.rate));
       const end = Math.min(tr.frames, Math.ceil((view.start + view.span) * tr.rate) + 1);
       const key = `${tr.version}:${start}:${end}:${width}`;
-      if (data[p] && data[p].key === key) return;
+      if (data[p]?.key === key) return;
       if (busy[p]) { again[p] = true; return; }
       busy[p] = true;
+      const controller = new AbortController();
+      requests[p] = controller;
       try {
         const q = new URLSearchParams({ which: p, start, end, width });
-        const res = await fetch(`${V.API_BASE || ''}/api/playground/audio/peaks?${q}`);
+        const res = await fetch(`${V.API_BASE || ''}/api/playground/audio/peaks?${q}`, { signal: controller.signal });
         if (!res.ok) throw new Error(res.statusText);
         const got = parsePeaks(await res.arrayBuffer());
-        if (got && tracks[p] === tr) {
+        if (!destroyed && got && tracks[p] === tr) {
           data[p] = { key, start, end, rate: tr.rate, ...got };
           scheduleDraw();
         }
       } catch { /* backend busy: the next view change asks again */ }
       finally {
         busy[p] = false;
-        if (again[p]) { again[p] = false; fetchPane(p); }
+        requests[p] = null;
+        if (!destroyed && again[p]) { again[p] = false; fetchPane(p); }
       }
     }
 
     function fetchAll() { for (const p of PANES) fetchPane(p); }
-
-    // ---------- drawing ----------
 
     function sizeCanvas(c, el) {
       const w = Math.max(1, Math.round(el.clientWidth * dpr));
       const h = Math.max(1, Math.round(el.clientHeight * dpr));
       if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
       return [w, h];
+    }
+
+    // Lanes and their centre lines.
+    function drawLaneGuides(ctx, channels, laneH, W) {
+      ctx.fillStyle = colors.mid;
+      for (let lane = 0; lane < channels; lane++) ctx.fillRect(0, Math.round(laneH * (lane + 0.5)), W, Math.max(1, Math.round(dpr)));
+      ctx.fillStyle = colors.lane;
+      for (let lane = 1; lane < channels; lane++) ctx.fillRect(0, Math.round(laneH * lane), W, Math.max(1, Math.round(dpr)));
+    }
+
+    // Zoomed in past one sample per pixel: the samples themselves, as a line (with dots once
+    // they are far enough apart to tell apart).
+    function drawSampleLine(ctx, d, toX, amp, laneH, W, devicePxRatio) {
+      const step = W / ((view.span * d.rate) || 1);   // device px per sample
+      const dots = step >= DOT_PX * devicePxRatio;
+      ctx.lineWidth = Math.max(1, devicePxRatio);
+      for (let lane = 0; lane < d.channels; lane++) {
+        const cy = laneH * (lane + 0.5);
+        ctx.beginPath();
+        for (let i = 0; i < d.count; i++) {
+          const x = toX(d.start + i);
+          const y = cy - clampSample(d.arr[i * d.channels + lane]) * amp;
+          if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+        }
+        ctx.stroke();
+        if (!dots) continue;
+        const r = Math.min(3.5, step / 4);
+        for (let i = 0; i < d.count; i++) {
+          const x = toX(d.start + i);
+          if (x < -r || x > W + r) continue;
+          ctx.beginPath();
+          ctx.arc(x, cy - clampSample(d.arr[i * d.channels + lane]) * amp, Math.max(1.5 * devicePxRatio, r), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
     }
 
     function drawPane(p) {
@@ -201,60 +280,17 @@
       const d = data[p];
       const tr = tracks[p];
       if (!tr || !view.span) return;
-      const channels = (d && d.channels) || tr.channels || 1;
+      const channels = (d?.channels) || tr.channels || 1;
       const laneH = H / channels;
-      // Lanes and their centre lines.
-      ctx.fillStyle = colors.mid;
-      for (let lane = 0; lane < channels; lane++) ctx.fillRect(0, Math.round(laneH * (lane + 0.5)), W, Math.max(1, Math.round(dpr)));
-      ctx.fillStyle = colors.lane;
-      for (let lane = 1; lane < channels; lane++) ctx.fillRect(0, Math.round(laneH * lane), W, Math.max(1, Math.round(dpr)));
+      drawLaneGuides(ctx, channels, laneH, W);
       // Past the end of the track (a recording at another rate, rounding): nothing to draw there.
-      if (!d || !d.count || d.kind === KIND.EMPTY) return;
+      if (!d?.count || d.kind === KIND.EMPTY) return;
       const toX = (frame) => ((frame / d.rate - view.start) / view.span) * W;
       ctx.fillStyle = colors[p];
       ctx.strokeStyle = colors[p];
       const amp = (laneH / 2) * 0.92;
-      const clamp = (v) => (v > 1 ? 1 : v < -1 ? -1 : v);
-      if (d.kind === KIND.PEAKS) {
-        const per = (d.end - d.start) / d.count;
-        for (let lane = 0; lane < d.channels; lane++) {
-          const cy = laneH * (lane + 0.5);
-          for (let i = 0; i < d.count; i++) {
-            const x0 = toX(d.start + i * per);
-            const x1 = toX(d.start + (i + 1) * per);
-            if (x1 < 0 || x0 > W) continue;
-            const k = (i * d.channels + lane) * 2;
-            const top = cy - clamp(d.arr[k + 1]) * amp;
-            const bottom = cy - clamp(d.arr[k]) * amp;
-            const x = Math.floor(x0);
-            ctx.fillRect(x, top, Math.max(1, Math.ceil(x1) - x), Math.max(1, bottom - top));
-          }
-        }
-      } else {
-        const step = W / ((view.span * d.rate) || 1);   // device px per sample
-        const dots = step >= DOT_PX * dpr;
-        ctx.lineWidth = Math.max(1, dpr);
-        for (let lane = 0; lane < d.channels; lane++) {
-          const cy = laneH * (lane + 0.5);
-          ctx.beginPath();
-          for (let i = 0; i < d.count; i++) {
-            const x = toX(d.start + i);
-            const y = cy - clamp(d.arr[i * d.channels + lane]) * amp;
-            if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
-          }
-          ctx.stroke();
-          if (dots) {
-            const r = Math.min(3.5, step / 4) * 1;
-            for (let i = 0; i < d.count; i++) {
-              const x = toX(d.start + i);
-              if (x < -r || x > W + r) continue;
-              ctx.beginPath();
-              ctx.arc(x, cy - clamp(d.arr[i * d.channels + lane]) * amp, Math.max(1.5 * dpr, r), 0, Math.PI * 2);
-              ctx.fill();
-            }
-          }
-        }
-      }
+      if (d.kind === KIND.PEAKS) drawPeakColumns(ctx, d, toX, amp, laneH, W);
+      else drawSampleLine(ctx, d, toX, amp, laneH, W, dpr);
     }
 
     function drawRuler() {
@@ -264,7 +300,7 @@
       if (!duration || !view.span) return;
       const cssW = W / dpr;
       const want = view.span * (80 / Math.max(1, cssW));   // a label every ~80 px
-      const step = RULER_STEPS.find(s => s >= want) || RULER_STEPS[RULER_STEPS.length - 1];
+      const step = RULER_STEPS.find(s => s >= want) || RULER_STEPS.at(-1);
       const minor = step / 5;
       const toX = (t) => ((t - view.start) / view.span) * W;
       ctx.fillStyle = colors.tick;
@@ -319,6 +355,7 @@
 
     function draw() {
       drawRaf = 0;
+      if (destroyed) return;
       dpr = window.devicePixelRatio || 1;
       if (!colors) readColors();
       drawRuler();
@@ -326,7 +363,7 @@
       placeOverlays();
     }
 
-    function scheduleDraw() { if (!drawRaf) drawRaf = requestAnimationFrame(draw); }
+    function scheduleDraw() { if (!destroyed && !drawRaf) drawRaf = requestAnimationFrame(draw); }
 
     function viewChanged() {
       clampView();
@@ -335,17 +372,12 @@
       if (hooks.onView) hooks.onView({ ...view, duration });
     }
 
-    // The panes changed size (the observer): clamp, redraw, ask for peaks again.
     function resized() {
-      clampView();
-      scheduleDraw();
-      fetchAll();
-      if (hooks.onView) hooks.onView({ ...view, duration });
+      viewChanged();
     }
 
-    // ---------- zoom and scroll ----------
-
     function setView(start, span, animate = false) {
+      if (destroyed) return;
       const target = clampView({ start, span });
       cancelAnimationFrame(anim);
       anim = 0;
@@ -389,9 +421,7 @@
 
     function scrollBy(seconds) { setView(view.start + seconds, view.span); }
 
-    // ---------- pointer ----------
-
-    let drag = null;   // {x, t, moved, pointerId}
+    let drag = null;
     for (const p of PANES) {
       const body = pane[p].body;
       body.addEventListener('pointerdown', (e) => {
@@ -401,7 +431,19 @@
         try { body.setPointerCapture(e.pointerId); } catch { /* gone */ }
         const t = timeAt(e.clientX);
         if (e.shiftKey) {
-          const anchor = sel ? (Math.abs(t - sel.a) < Math.abs(t - sel.b) ? sel.b : sel.a) : (playhead || 0);
+          let selectionAnchor;
+
+          if (sel) {
+            if (Math.abs(t - sel.a) < Math.abs(t - sel.b)) {
+              selectionAnchor = sel.b;
+            } else {
+              selectionAnchor = sel.a;
+            }
+          } else {
+            selectionAnchor = playhead || 0;
+          }
+
+          const anchor = selectionAnchor;
           drag = { x: e.clientX, t: anchor, moved: true, pointerId: e.pointerId };
           setSelection({ a: Math.min(anchor, t), b: Math.max(anchor, t) }, true);
           return;
@@ -450,7 +492,6 @@
       }, { passive: false });
     }
 
-    // The scroll bar: drag the thumb, or click beside it to page.
     let thumbDrag = null;
     scroll.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 || !duration || scroll.classList.contains('is-idle')) return;
@@ -486,21 +527,19 @@
       e.stopPropagation();
     });
 
-    // ---------- size, theme ----------
-
     const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
       if (!root.isConnected || !root.clientWidth) return;
       resized();
     }) : null;
     if (ro) for (const p of PANES) ro.observe(pane[p].body);
     const recolor = () => { colors = null; scheduleDraw(); };
-    new MutationObserver(recolor).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    const themeObserver = new MutationObserver(recolor);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    let mq = null;
     if (window.matchMedia) {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq = window.matchMedia('(prefers-color-scheme: dark)');
       if (mq.addEventListener) mq.addEventListener('change', recolor);
     }
-
-    // ---------- the API ----------
 
     function setSelection(next, notify) {
       sel = next && next.b > next.a ? { a: Math.max(0, next.a), b: Math.min(duration, next.b) } : null;
@@ -509,8 +548,9 @@
     }
 
     function setTrack(p, info) {
+      if (destroyed) return;
       const prev = tracks[p];
-      tracks[p] = info && info.frames ? {
+      tracks[p] = info?.frames ? {
         rate: info.rate, channels: info.channels || 1, frames: info.frames, version: info.version || 0,
       } : null;
       if (p === 'source') {
@@ -529,18 +569,14 @@
       else scheduleDraw();
     }
 
-    // An opaque colour behind `el` (the first ancestor with a background), for a picture.
     function backdrop(el) {
-      for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      for (let n = el; n?.nodeType === 1; n = n.parentElement) {
         const c = getComputedStyle(n).backgroundColor;
         if (c && c !== 'transparent' && !/rgba\(.*,\s*0\)$/.test(c)) return c;
       }
       return getComputedStyle(document.body).backgroundColor || '#fff';
     }
 
-    // The view as a picture (PNG blob): the ruler, then each pane of `which` ('source',
-    // 'recording' or 'both') with its title and info line, the selection shaded. Same zoom
-    // and size as on screen (device pixels).
     function snapshot(which) {
       draw(); // current, not a frame behind
       const panes = which === 'both' ? PANES : [which];
@@ -578,11 +614,29 @@
         ctx.drawImage(canvas, 0, y);
         y += heights[i];
       });
-      return new Promise((resolve, reject) => out.toBlob(b => (b ? resolve(b) : reject(new Error('the picture could not be made'))), 'image/png'));
+      return new Promise((resolve, reject) => out.toBlob(completeSnapshot.bind(null, resolve, reject), 'image/png'));
     }
 
     return {
       el: root,
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        if (ro) ro.disconnect();
+        themeObserver.disconnect();
+        mq?.removeEventListener?.('change', recolor);
+        cancelAnimationFrame(drawRaf);
+        cancelAnimationFrame(anim);
+        drawRaf = anim = 0;
+        for (const p of PANES) {
+          if (requests[p]) requests[p].abort();
+          tracks[p] = data[p] = null;
+          again[p] = false;
+          pane[p].canvas.width = pane[p].canvas.height = 0;
+        }
+        ruler.width = ruler.height = 0;
+        root.remove();
+      },
       snapshot,
       head: (p) => ({ label: pane[p].label, info: pane[p].info, tools: pane[p].tools }),
       setSource: (info) => setTrack('source', info),
