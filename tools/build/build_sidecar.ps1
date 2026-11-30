@@ -14,7 +14,6 @@ if (-not (Test-Path "$root\.venv-native")) {
 }
 
 Write-Host "Building backend sidecar..."
-& "$root\tools\build\build_fl_native.ps1"
 Push-Location $root
 # Runs the checked-in vext-backend.spec (not the plain CLI-flags form) — it carries a
 # binaries filter that strips a stale, ABI-incompatible bundled MSVCP140.dll that used
@@ -24,13 +23,16 @@ Push-Location $root
 cmd /d /c "`"$root\.venv-native\Scripts\python.exe`" -m PyInstaller --noconfirm vext-backend.spec 2>&1"
 if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Backend PyInstaller failed (exit $LASTEXITCODE)" }
 # Never ship a private C++ runtime (it crashed every plugin once): the installer provides it.
-& "$root\.venv-native\Scripts\python.exe" tools\build\check_bundle.py dist\vext-backend.exe
+& "$root\.venv-native\Scripts\python.exe" tools\build\check_bundle.py dist\vext-backend
 if ($LASTEXITCODE -ne 0) { Pop-Location; throw "The bundle carries a private C++ runtime" }
 Pop-Location
 
 $dest = "$root\desktop\src-tauri\binaries"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-Copy-Item "$root\dist\vext-backend.exe" "$dest\vext-backend-x86_64-pc-windows-msvc.exe" -Force
+Copy-Item "$root\dist\vext-backend\vext-backend.exe" "$dest\vext-backend-x86_64-pc-windows-msvc.exe" -Force
+# The EXE runs from an unpacked folder: _internal\ ships beside it as a bundle resource.
+if (Test-Path "$dest\_internal") { Remove-Item "$dest\_internal" -Recurse -Force }
+Copy-Item "$root\dist\vext-backend\_internal" "$dest\_internal" -Recurse
 
 Write-Host "Done: $dest\vext-backend-x86_64-pc-windows-msvc.exe"
 

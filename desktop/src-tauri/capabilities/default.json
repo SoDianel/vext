@@ -2,12 +2,16 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "The main page (webview \"main\" only: the window \"main\" also holds the Playground's browser, which must get no IPC).",
-  "webviews": ["main"],
+  "webviews": [
+    "main"
+  ],
   "permissions": [
     "core:default",
-    "allow-fl-drag-preset",
-    "allow-fl-focus",
+    "allow-startup-complete",
+    "allow-startup-presented",
+    "allow-startup-failed",
     "allow-bubble-enter",
+    "allow-bubble-prepare",
     "opener:default",
     "opener:allow-reveal-item-in-dir",
     "dialog:allow-open",
@@ -20,6 +24,8 @@
     "allow-imgsearch-go",
     "allow-imgsearch-close",
     "allow-plugin-frame-open",
-    "allow-plugin-frame-close"
+    "allow-plugin-frame-close",
+    "allow-plugin-frame-toggle",
+    "allow-plugin-frame-minimized"
   ]
 }
