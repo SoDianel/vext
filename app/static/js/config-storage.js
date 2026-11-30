@@ -1,14 +1,14 @@
 // Configuration › Storage: what VEXT keeps that can go to free space (GET /api/storage), each item
 // measured, and clearing the ones picked (POST /api/storage/clear). Caches come back on their own when
-// needed; backups (VEXT's copies made before changing FL Studio's Plugin database) are gone for good, so
-// they ask first and say so. What the backend never touches is listed in app/storage.py.
+// needed; old backups (folders earlier VEXT versions left in FL Studio's Plugin database) are gone for good,
+// so they ask first and say so. What the backend never touches is listed in app/storage.py.
 (function () {
-  const V = window.VEXT;
+  const V = globalThis.VEXT;
   if (!V || V.configStorage) return;
 
   const GROUPS = [
     { kind: 'cache', title: 'Cache', hint: 'Made again when needed. Clearing it is safe.' },
-    { kind: 'backup', title: 'Backups', hint: 'Copies VEXT made before changing FL Studio\'s Plugin database. Deleting them can\'t be undone.' },
+    { kind: 'backup', title: 'Old VEXT backups (from earlier versions)', hint: 'Folders earlier VEXT versions left in FL Studio\'s Plugin database. Current versions make none; deleting these can\'t be undone.' },
   ];
 
   let root = null;
@@ -22,7 +22,15 @@
   const byKey = (k) => (data ? data.items.find((i) => i.key === k) : null);
 
   function row(item, max) {
-    const pct = max ? Math.max(item.size ? 2 : 0, Math.round((item.size / max) * 100)) : 0;
+    let barPercent;
+
+    if (max) {
+      barPercent = Math.max(item.size ? 2 : 0, Math.round((item.size / max) * 100));
+    } else {
+      barPercent = 0;
+    }
+
+    const pct = barPercent;
     const open = V.isTauri() && item.location
       ? `<button type="button" class="cs-btn" data-open="${esc(item.location)}" title="${esc(item.location)}">Open folder</button>` : '';
     return `<div class="cs-row${item.size ? '' : ' is-empty'}" data-key="${esc(item.key)}">
@@ -50,6 +58,17 @@
     const max = Math.max(1, ...data.items.map((i) => i.size));
     const sel = data.items.filter((i) => picked.has(i.key) && i.size);
     const selSize = sel.reduce((n, i) => n + i.size, 0);
+
+    const storageGroupsHtml = GROUPS.map((g) => {
+    const items = data.items.filter((i) => i.kind === g.kind);
+    const total = items.reduce((n, i) => n + i.size, 0);
+    return `<section class="cs-group">
+          <div class="cs-group-head"><h4>${esc(g.title)} <span class="cs-group-size">${esc(size(total))}</span></h4><span class="hint">${esc(g.hint)}</span></div>
+          <div class="cs-list">${items.map((i) => row(i, max)).join('')}</div>
+        </section>`;
+  }).join('');
+
+    const selectionLabel = sel.length ? `${sel.length} selected · ${esc(size(selSize))}` : 'Tick what to clear, or use a row\'s button.';
     root.innerHTML = `<div class="cs">
       <div class="cs-head">
         <div><h3>Storage</h3><p class="hint">Caches and backups VEXT can delete to free space. Your catalog, plugin pictures,
@@ -57,16 +76,9 @@
         <div class="cs-total"><span class="cs-total-num">${esc(size(data.total))}</span><span class="cs-total-label">can be freed</span>
           <button type="button" class="cs-btn" data-act="refresh"${busy ? ' disabled' : ''}>Measure again</button></div>
       </div>
-      ${GROUPS.map((g) => {
-    const items = data.items.filter((i) => i.kind === g.kind);
-    const total = items.reduce((n, i) => n + i.size, 0);
-    return `<section class="cs-group">
-          <div class="cs-group-head"><h4>${esc(g.title)} <span class="cs-group-size">${esc(size(total))}</span></h4><span class="hint">${esc(g.hint)}</span></div>
-          <div class="cs-list">${items.map((i) => row(i, max)).join('')}</div>
-        </section>`;
-  }).join('')}
+      ${storageGroupsHtml}
       <div class="cs-bar-actions">
-        <span>${sel.length ? `${sel.length} selected · ${esc(size(selSize))}` : 'Tick what to clear, or use a row\'s button.'}</span>
+        <span>${selectionLabel}</span>
         <span class="cs-spacer"></span>
         <button type="button" data-act="pick-cache"${busy ? ' disabled' : ''}>Select all cache</button>
         <button type="button" class="${sel.some((i) => i.kind === 'backup') ? 'danger' : 'primary'}" data-act="clear-picked"${sel.length && !busy ? '' : ' disabled'}>Clear selected</button>
@@ -79,7 +91,7 @@
     render();
     try {
       data = await V.api('/api/storage');
-      for (const k of [...picked]) { const i = byKey(k); if (!i || !i.size) picked.delete(k); }
+      for (const k of picked) { const i = byKey(k); if (!i?.size) picked.delete(k); }
     } catch (err) {
       V.handleActionError(err);
     } finally {
@@ -89,7 +101,7 @@
   }
 
   async function clear(keys) {
-    const items = keys.map(byKey).filter((i) => i && i.size);
+    const items = keys.map(byKey).filter((i) => i?.size);
     if (!items.length) return;
     const backups = items.filter((i) => i.kind === 'backup');
     const total = items.reduce((n, i) => n + i.size, 0);
@@ -106,7 +118,15 @@
       data = r.now || data;
       items.forEach((i) => picked.delete(i.key));
       const left = (r.results || []).reduce((n, x) => n + x.left, 0);
-      V.toast(`Freed ${size(r.freed)}.${left ? ` ${left} ${left === 1 ? 'file is' : 'files are'} in use and stayed (the web cache while VEXT is open, the sound playing now); they can go next time.` : ''}`);
+      let remainingFilesMessage;
+
+      if (left) {
+        remainingFilesMessage = ` ${left} ${left === 1 ? 'file is' : 'files are'} in use and stayed (the web cache while VEXT is open, the sound playing now); they can go next time.`;
+      } else {
+        remainingFilesMessage = '';
+      }
+
+      V.toast(`Freed ${size(r.freed)}.${remainingFilesMessage}`);
     } catch (err) {
       V.handleActionError(err);
     } finally {
@@ -133,7 +153,7 @@
 
   function onChange(ev) {
     const c = ev.target;
-    if (!c.matches || !c.matches('input[data-pick]')) return;
+    if (!c.matches?.('input[data-pick]')) return;
     if (c.checked) picked.add(c.dataset.pick); else picked.delete(c.dataset.pick);
     render();
   }
