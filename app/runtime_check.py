@@ -1,6 +1,6 @@
 """Is Microsoft's Visual C++ runtime on this PC good enough to host plugins?
 
-Every plugin VEXT opens loads into a worker process together with pedalboard,
+Every plugin VEXT opens loads into a worker process,
 and all of them share ONE msvcp140.dll per process: Windows' copy (VEXT
 deliberately carries none, tools/build/check_bundle.py). Newer copies run code
 built with older compilers, never the reverse: since 14.40 (Visual Studio

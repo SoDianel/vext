@@ -48,6 +48,65 @@ def _read_value(key, field: str) -> str | None:
         return None
 
 
+def _read_uninstall_values(base_key, subkey_name: str) -> dict | None:
+    try:
+        sk = winreg.OpenKey(base_key, subkey_name)
+    except OSError:
+        return None
+    with sk:
+        display_name = _read_value(sk, "DisplayName")
+        if not display_name:
+            return None
+        return {"display_name": display_name, "publisher": _read_value(sk, "Publisher"),
+                "install_location": _read_value(sk, "InstallLocation"),
+                "display_version": _read_value(sk, "DisplayVersion")}
+
+
+def _match_uninstall_entry(hive_label: str, base: str, subkey_name: str, values: dict, vendor_norm: str, name_norm: str) -> dict | None:
+    display_name = values["display_name"]
+    publisher = values["publisher"]
+    install_location = values["install_location"]
+    dn_norm = _norm(display_name)
+    pub_norm = _norm(publisher)
+    name_match = bool(name_norm) and name_norm in dn_norm
+    vendor_match = bool(vendor_norm) and (vendor_norm in pub_norm or vendor_norm in dn_norm)
+    if not (name_match or vendor_match):
+        return None
+    location_exists = None
+    if install_location:
+        try:
+            location_exists = Path(install_location).exists()
+        except OSError:
+            location_exists = None
+    return {"hive": hive_label, "key_path": f"{base}\\{subkey_name}",
+            "display_name": display_name, "publisher": publisher,
+            "install_location": install_location, "install_location_exists": location_exists,
+            "display_version": values["display_version"], "match_reason": "name" if name_match else "vendor"}
+
+
+def _uninstall_root_entries(hive_label: str, hive, base: str, vendor_norm: str, name_norm: str) -> list[dict]:
+    results = []
+    try:
+        base_key = winreg.OpenKey(hive, base)
+    except OSError:
+        return results
+    with base_key:
+        i = 0
+        while True:
+            try:
+                subkey_name = winreg.EnumKey(base_key, i)
+            except OSError:
+                break
+            i += 1
+            values = _read_uninstall_values(base_key, subkey_name)
+            if values is None:
+                continue
+            entry = _match_uninstall_entry(hive_label, base, subkey_name, values, vendor_norm, name_norm)
+            if entry is not None:
+                results.append(entry)
+    return results
+
+
 def find_uninstall_entries(vendor: str | None, name: str | None) -> list[dict]:
     """Substring-matches DisplayName/Publisher against the given vendor/name
     (either may be blank; at least one non-empty match term is expected from
@@ -58,54 +117,7 @@ def find_uninstall_entries(vendor: str | None, name: str | None) -> list[dict]:
     results = []
 
     for hive_label, hive, base in _UNINSTALL_ROOTS:
-        try:
-            base_key = winreg.OpenKey(hive, base)
-        except OSError:
-            continue
-        with base_key:
-            i = 0
-            while True:
-                try:
-                    subkey_name = winreg.EnumKey(base_key, i)
-                except OSError:
-                    break
-                i += 1
-                try:
-                    sk = winreg.OpenKey(base_key, subkey_name)
-                except OSError:
-                    continue
-                with sk:
-                    display_name = _read_value(sk, "DisplayName")
-                    if not display_name:
-                        continue
-                    publisher = _read_value(sk, "Publisher")
-                    install_location = _read_value(sk, "InstallLocation")
-                    display_version = _read_value(sk, "DisplayVersion")
-
-                dn_norm = _norm(display_name)
-                pub_norm = _norm(publisher)
-                name_match = bool(name_norm) and name_norm in dn_norm
-                vendor_match = bool(vendor_norm) and (vendor_norm in pub_norm or vendor_norm in dn_norm)
-                if not (name_match or vendor_match):
-                    continue
-
-                location_exists = None
-                if install_location:
-                    try:
-                        location_exists = Path(install_location).exists()
-                    except OSError:
-                        location_exists = None
-
-                results.append({
-                    "hive": hive_label,
-                    "key_path": f"{base}\\{subkey_name}",
-                    "display_name": display_name,
-                    "publisher": publisher,
-                    "install_location": install_location,
-                    "install_location_exists": location_exists,
-                    "display_version": display_version,
-                    "match_reason": "name" if name_match else "vendor",
-                })
+        results.extend(_uninstall_root_entries(hive_label, hive, base, vendor_norm, name_norm))
 
     return results
 

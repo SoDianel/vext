@@ -16,6 +16,12 @@ so it's distinguishable from the moduleinfo/heuristic sources in the UI, and onl
 fills gaps (never overwrites a moduleinfo.json-sourced category).
 """
 
+FL_SYNTH_DESCRIPTION = "Sintetizador nativo de FL Studio."
+TAPE_SATURATION_DESCRIPTION = "Emulación de saturación de cinta de la serie T-RackS de IK Multimedia."
+OZONE_ELEMENTS_DESCRIPTION = "Suite de mastering (versión reducida) de iZotope."
+U_HE_FREE_SYNTH_DESCRIPTION = "Sintetizador virtual-analógico gratuito de u-he."
+
+
 # name -> (categories: list[slug], description_es: str)
 WAVES: dict[str, tuple[list[str], str]] = {
     "AudioTrack": (["channel-strip", "dynamics", "eq"], "Franja de canal todo en uno con puerta de ruido, compresor y ecualizador, ideal para voces e instrumentos en la mezcla."),
@@ -175,13 +181,13 @@ FL_NATIVE: dict[str, tuple[list[str], str]] = {
     "Fruity X-Y Controller": (["tools"], "Controlador de automatización XY de FL Studio."),
     "Fruity X-Y-Z Controller": (["tools"], "Controlador de automatización XYZ (3 ejes) de FL Studio."),
     "Fruity dB Meter": (["analyzer"], "Medidor de nivel en decibelios de FL Studio."),
-    "GMS": (["instrument-synth"], "Sintetizador nativo de FL Studio."),
+    "GMS": (["instrument-synth"], FL_SYNTH_DESCRIPTION),
     "Gross Beat": (["tools", "modulation"], "Herramienta de manipulación rítmica y de tiempo (tartamudeo, reversa) de FL Studio."),
     "Hardcore": (["distortion"], "Distorsión agresiva de FL Studio."),
     "Harmless": (["instrument-synth"], "Sintetizador aditivo/wavetable de FL Studio."),
     "Harmor": (["instrument-synth"], "Sintetizador aditivo/espectral avanzado de FL Studio."),
     "Hyper Chorus": (["modulation"], "Chorus de alta calidad de FL Studio."),
-    "Kepler": (["instrument-synth"], "Sintetizador nativo de FL Studio."),
+    "Kepler": (["instrument-synth"], FL_SYNTH_DESCRIPTION),
     "Kepler Exo": (["instrument-synth"], "Expansión/versión del sintetizador Kepler de FL Studio."),
     "Low Lifter": (["tools"], "Realzador de graves de FL Studio."),
     "Luxeverb": (["reverb"], "Reverberación algorítmica de alta calidad de FL Studio."),
@@ -192,7 +198,7 @@ FL_NATIVE: dict[str, tuple[list[str], str]] = {
     "Multiband Delay": (["delay"], "Delay multibanda de FL Studio."),
     "Newtime": (["tools"], "Herramienta de estiramiento de tiempo (time-stretch) de FL Studio."),
     "Newtone": (["pitch-shift", "vocals"], "Editor de afinación (pitch correction) monofónico de FL Studio."),
-    "Ogun": (["instrument-synth"], "Sintetizador nativo de FL Studio."),
+    "Ogun": (["instrument-synth"], FL_SYNTH_DESCRIPTION),
     "Patcher": (["tools"], "Contenedor modular de FL Studio para combinar varios plugins/instrumentos en uno."),
     "Pitch Shifter": (["pitch-shift"], "Desplazador de tono nativo de FL Studio."),
     "Pitcher": (["pitch-shift", "vocals"], "Corrector de afinación en tiempo real (estilo autotune) de FL Studio."),
@@ -296,10 +302,10 @@ OTHER: dict[str, tuple[list[str], str]] = {
     "Tascam388": (["distortion", "channel-strip"], "Emulación de la mesa/grabadora Tascam 388 de la serie T-RackS de IK Multimedia."),
     "TascamPortaOne": (["distortion"], "Emulación del grabador de casete Tascam Porta One de la serie T-RackS de IK Multimedia."),
     "TapeEcho": (["delay"], "Delay de cinta (tape echo) de la serie T-RackS de IK Multimedia."),
-    "TapeMachine24": (["distortion"], "Emulación de saturación de cinta de la serie T-RackS de IK Multimedia."),
-    "TapeMachine440": (["distortion"], "Emulación de saturación de cinta de la serie T-RackS de IK Multimedia."),
-    "TapeMachine80": (["distortion"], "Emulación de saturación de cinta de la serie T-RackS de IK Multimedia."),
-    "TapeMachine99": (["distortion"], "Emulación de saturación de cinta de la serie T-RackS de IK Multimedia."),
+    "TapeMachine24": (["distortion"], TAPE_SATURATION_DESCRIPTION),
+    "TapeMachine440": (["distortion"], TAPE_SATURATION_DESCRIPTION),
+    "TapeMachine80": (["distortion"], TAPE_SATURATION_DESCRIPTION),
+    "TapeMachine99": (["distortion"], TAPE_SATURATION_DESCRIPTION),
     "TeacA3340S": (["distortion"], "Emulación de grabadora de cinta Teac A-3340S de la serie T-RackS de IK Multimedia."),
     "TeacA6100MKII": (["distortion"], "Emulación de grabadora de cinta Teac A-6100 MKII de la serie T-RackS de IK Multimedia."),
     "T-RackS 5": (["mastering", "tools"], "Suite de mastering principal de IK Multimedia, contenedor de todos los módulos T-RackS."),
@@ -333,9 +339,9 @@ OTHER: dict[str, tuple[list[str], str]] = {
     "Nectar 3 Elements": (["vocals", "dynamics", "eq"], "Suite de producción vocal (versión reducida) de iZotope."),
     "Neutron 3 Elements": (["dynamics", "eq", "mastering"], "Suite de mezcla asistida por IA (versión reducida) de iZotope."),
     "Ozone": (["spatial"], "Módulo de imagen estéreo (Ozone Imager) de la suite de mastering Ozone de iZotope."),
-    "Ozone 9 Elements": (["mastering", "dynamics", "eq"], "Suite de mastering (versión reducida) de iZotope."),
-    "Ozone 11 Elements": (["mastering", "dynamics", "eq"], "Suite de mastering (versión reducida) de iZotope."),
-    "Ozone 12 Elements": (["mastering", "dynamics", "eq"], "Suite de mastering (versión reducida) de iZotope."),
+    "Ozone 9 Elements": (["mastering", "dynamics", "eq"], OZONE_ELEMENTS_DESCRIPTION),
+    "Ozone 11 Elements": (["mastering", "dynamics", "eq"], OZONE_ELEMENTS_DESCRIPTION),
+    "Ozone 12 Elements": (["mastering", "dynamics", "eq"], OZONE_ELEMENTS_DESCRIPTION),
     "Relay": (["tools"], "Plugin de comunicación de nivel entre herramientas de iZotope."),
     "RX 8 De-click": (["restoration"], "Eliminador de clics de la suite de restauración RX de iZotope."),
     "RX 8 De-clip": (["restoration"], "Reparador de audio con clipping de la suite RX de iZotope."),
@@ -379,12 +385,12 @@ OTHER: dict[str, tuple[list[str], str]] = {
     # u-he
     "BazilleCM": (["instrument-synth"], "Sintetizador modular de u-he (versión de demostración)."),
     "BazilleCM(x64)": (["instrument-synth"], "Sintetizador modular de u-he (versión de demostración)."),
-    "Podolski": (["instrument-synth"], "Sintetizador virtual-analógico gratuito de u-he."),
-    "Podolski(x64)": (["instrument-synth"], "Sintetizador virtual-analógico gratuito de u-he."),
-    "TripleCheese": (["instrument-synth"], "Sintetizador virtual-analógico gratuito de u-he."),
-    "TripleCheese(x64)": (["instrument-synth"], "Sintetizador virtual-analógico gratuito de u-he."),
-    "TyrellN6": (["instrument-synth"], "Sintetizador virtual-analógico gratuito de u-he."),
-    "TyrellN6(x64)": (["instrument-synth"], "Sintetizador virtual-analógico gratuito de u-he."),
+    "Podolski": (["instrument-synth"], U_HE_FREE_SYNTH_DESCRIPTION),
+    "Podolski(x64)": (["instrument-synth"], U_HE_FREE_SYNTH_DESCRIPTION),
+    "TripleCheese": (["instrument-synth"], U_HE_FREE_SYNTH_DESCRIPTION),
+    "TripleCheese(x64)": (["instrument-synth"], U_HE_FREE_SYNTH_DESCRIPTION),
+    "TyrellN6": (["instrument-synth"], U_HE_FREE_SYNTH_DESCRIPTION),
+    "TyrellN6(x64)": (["instrument-synth"], U_HE_FREE_SYNTH_DESCRIPTION),
     "ZebraHZ": (["instrument-synth"], "Sintetizador wavetable/virtual-analógico de u-he."),
     "ZebraHZ(x64)": (["instrument-synth"], "Sintetizador wavetable/virtual-analógico de u-he."),
 

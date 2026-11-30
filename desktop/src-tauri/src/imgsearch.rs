@@ -32,6 +32,8 @@ use webview2_com::{
 };
 use windows::core::{BOOL, PWSTR};
 
+use crate::allowed_web_navigation;
+
 pub const LABEL: &str = "imgsearch";
 const SEARCH: &str = "https://www.google.com/search";
 const PICK_JS: &str = include_str!("imgsearch_pick.js");
@@ -65,18 +67,6 @@ pub struct ImgSearch {
     place: tauri::async_runtime::Mutex<()>,
 }
 
-// Web pages only: not VEXT's own pages (*.localhost, Tauri's IPC treats them as
-// local), not file: or other schemes that hand off to another app.
-fn allowed_navigation(url: &Url) -> bool {
-    match url.scheme() {
-        "http" | "https" => !url
-            .host_str()
-            .is_some_and(|h| h.to_ascii_lowercase().ends_with(".localhost")),
-        "about" => true,
-        _ => false,
-    }
-}
-
 // Google Images for the text, or the address itself when the owner typed a
 // web address. (tbm=isch now redirects to udm=2, Google's Images tab.)
 fn search_url(text: &str) -> Result<Url, String> {
@@ -88,7 +78,7 @@ fn search_url(text: &str) -> Result<Url, String> {
         && (text.starts_with("https://") || text.starts_with("http://"))
     {
         if let Ok(url) = Url::parse(text) {
-            if allowed_navigation(&url) {
+            if allowed_web_navigation(&url) {
                 return Ok(url);
             }
         }
@@ -187,10 +177,10 @@ fn create(
         .initialization_script(PICK_JS)
         // Identical to every other webview's (see crate::WEBVIEW_ARGS): one WebView2 environment.
         .additional_browser_args(crate::WEBVIEW_ARGS)
-        .on_navigation(allowed_navigation)
+        .on_navigation(allowed_web_navigation)
         // "Open in a new tab" links open here: one view, with Back to return.
         .on_new_window(move |url, _features| {
-            if allowed_navigation(&url) {
+            if allowed_web_navigation(&url) {
                 let nav = nav.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(wv) = nav.get_webview(LABEL) {
@@ -302,7 +292,7 @@ pub async fn imgsearch_close(app: AppHandle) -> Result<(), String> {
 
 fn web_url(text: &str) -> Option<String> {
     let url = Url::parse(text).ok()?;
-    (text.len() <= MAX_URL && matches!(url.scheme(), "http" | "https") && allowed_navigation(&url))
+    (text.len() <= MAX_URL && matches!(url.scheme(), "http" | "https") && allowed_web_navigation(&url))
         .then(|| url.to_string())
 }
 

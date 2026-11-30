@@ -63,6 +63,44 @@ def _dir_size(path: Path) -> int:
     return total
 
 
+def _scan_child_directories(dirpath: str, dirnames: list[str], known_root_paths: set[str], ignored_folder_paths: set[str]) -> tuple[list[str], list[dict]]:
+    host_dir = str(dirpath)
+    keep, found = [], []
+    for d in dirnames:
+        child_host = host_dir + "\\" + d
+        child_lower = child_host.lower()
+        if d.lower() in _SKIP_DIR_NAMES or child_lower in known_root_paths:
+            continue
+        if any(child_lower == f or child_lower.startswith(f + "\\") for f in ignored_folder_paths):
+            continue
+        if Path(d).suffix.lower() in _PLUGIN_EXTENSIONS:
+            found.append({
+                "host_path": child_host,
+                "name": Path(d).stem,
+                "format_guess": Path(d).suffix.lstrip(".").upper(),
+                "size_bytes": _dir_size(Path(dirpath) / d),
+            })
+            continue
+        keep.append(d)
+    return keep, found
+
+
+def _scan_loose_file(dirpath: str, filename: str) -> dict | None:
+    ext = Path(filename).suffix.lower()
+    host_path = str(dirpath) + "\\" + filename
+    if ext in _PLUGIN_EXTENSIONS:
+        format_guess = ext.lstrip(".").upper()
+    elif ext == ".dll" and _looks_like_vst_folder(Path(dirpath).name):
+        format_guess = "VST2?"
+    else:
+        return None
+    try:
+        size = (Path(dirpath) / filename).stat().st_size
+    except OSError:
+        size = 0
+    return {"host_path": host_path, "name": Path(filename).stem, "format_guess": format_guess, "size_bytes": size}
+
+
 def scan_full_c(known_root_paths: set[str] = frozenset(), ignored_folder_paths: set[str] = frozenset()) -> list[dict]:
     """Returns [{"host_path", "name", "format_guess", "size_bytes"}, ...] for
     everything found outside the known scan roots. Does not touch the
@@ -81,44 +119,12 @@ def scan_full_c(known_root_paths: set[str] = frozenset(), ignored_folder_paths: 
 
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        # os.walk on a native Windows root already yields real Windows paths —
-        # no container/host translation needed anymore (see AGENTS.md's
-        # Docker-to-native migration).
-        host_dir = str(dirpath)
-
-        keep = []
-        for d in dirnames:
-            child_host = host_dir + "\\" + d
-            child_lower = child_host.lower()
-            if d.lower() in _SKIP_DIR_NAMES or child_lower in known_root_paths:
-                continue
-            if any(child_lower == f or child_lower.startswith(f + "\\") for f in ignored_folder_paths):
-                continue
-            if Path(d).suffix.lower() in _PLUGIN_EXTENSIONS:
-                found.append({
-                    "host_path": child_host,
-                    "name": Path(d).stem,
-                    "format_guess": Path(d).suffix.lstrip(".").upper(),
-                    "size_bytes": _dir_size(Path(dirpath) / d),
-                })
-                continue  # a bundle's insides aren't separately interesting
-            keep.append(d)
-        dirnames[:] = keep
-
+        kept, bundles = _scan_child_directories(dirpath, dirnames, known_root_paths, ignored_folder_paths)
+        dirnames[:] = kept
+        found.extend(bundles)
         for f in filenames:
-            ext = Path(f).suffix.lower()
-            host_path = host_dir + "\\" + f
-            if ext in _PLUGIN_EXTENSIONS:
-                try:
-                    size = (Path(dirpath) / f).stat().st_size
-                except OSError:
-                    size = 0
-                found.append({"host_path": host_path, "name": Path(f).stem, "format_guess": ext.lstrip(".").upper(), "size_bytes": size})
-            elif ext == ".dll" and _looks_like_vst_folder(Path(dirpath).name):
-                try:
-                    size = (Path(dirpath) / f).stat().st_size
-                except OSError:
-                    size = 0
-                found.append({"host_path": host_path, "name": Path(f).stem, "format_guess": "VST2?", "size_bytes": size})
+            finding = _scan_loose_file(dirpath, f)
+            if finding is not None:
+                found.append(finding)
 
     return found

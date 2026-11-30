@@ -24,32 +24,39 @@ rather than guessed at — a wrong "deprecated" flag on someone's still-active
 one-person shop is worse than no flag at all.
 """
 
+IK_MULTIMEDIA_VENDOR = "IK Multimedia"
+VALHALLA_VENDOR = "Valhalla DSP"
+WAVES_VENDOR = "Waves Audio"
+XFER_VENDOR = "Xfer Records"
+TAL_VENDOR = "TAL Software"
+
+
 # raw vendor string (as scanned) -> canonical name
 ALIASES: dict[str, str] = {
     "soundspot": "SoundSpot",
     "izotope": "iZotope",
     "izotope, inc.": "iZotope",
     "izotope inc.": "iZotope",
-    "ik multimedia production": "IK Multimedia",
-    "ik multimedia productions": "IK Multimedia",
+    "ik multimedia production": IK_MULTIMEDIA_VENDOR,
+    "ik multimedia productions": IK_MULTIMEDIA_VENDOR,
     "image line nv": "Image-Line",
     "image-line": "Image-Line",
-    "valhalla": "Valhalla DSP",
-    "valhalla dsp, llc": "Valhalla DSP",
-    "valhalla dsp": "Valhalla DSP",
+    "valhalla": VALHALLA_VENDOR,
+    "valhalla dsp, llc": VALHALLA_VENDOR,
+    "valhalla dsp": VALHALLA_VENDOR,
     "accusonus": "accusonus",
     "unplugred": "Unplugred",
-    "waves audio": "Waves Audio",
-    "waves audio ltd.": "Waves Audio",
+    "waves audio": WAVES_VENDOR,
+    "waves audio ltd.": WAVES_VENDOR,
     "wave arts, inc.": "Wave Arts",
     "wave arts": "Wave Arts",
-    "xfer  / support@xferrecords.com ": "Xfer Records",
-    "xfer records": "Xfer Records",
-    "xfer  / support@xferrecords.com": "Xfer Records",
-    "bsod  / steve@xferrecords.com": "Xfer Records",
-    "xferrecords.com": "Xfer Records",
-    "tal software": "TAL Software",
-    "tal-togu audio line": "TAL Software",
+    "xfer  / support@xferrecords.com ": XFER_VENDOR,
+    "xfer records": XFER_VENDOR,
+    "xfer  / support@xferrecords.com": XFER_VENDOR,
+    "bsod  / steve@xferrecords.com": XFER_VENDOR,
+    "xferrecords.com": XFER_VENDOR,
+    "tal software": TAL_VENDOR,
+    "tal-togu audio line": TAL_VENDOR,
     "vienna symphonic library gmbh": "Vienna Symphonic Library",
     "native instruments gmbh": "Native Instruments",
     "kazrog inc": "Kazrog",
@@ -77,9 +84,9 @@ VENDORS: dict[str, tuple[str | None, str | None, str | None]] = {
                           "Active freeware developer (WordPress blog is the de facto site); their older epicVerb was discontinued but the developer keeps shipping new plugins."),
 
     # --- major/stable companies (long-established, well-known domains) ---
-    "IK Multimedia": ("https://www.ikmultimedia.com", "active", None),
+    IK_MULTIMEDIA_VENDOR: ("https://www.ikmultimedia.com", "active", None),
     "Image-Line": ("https://www.image-line.com", "active", None),
-    "Waves Audio": ("https://www.waves.com", "active", None),
+    WAVES_VENDOR: ("https://www.waves.com", "active", None),
     "Arturia": ("https://www.arturia.com", "active", None),
     "Native Instruments": ("https://www.native-instruments.com", "active",
                             "iZotope was acquired by Native Instruments' parent group in 2023, but iZotope continues operating under its own brand — see the separate iZotope entry."),
@@ -88,9 +95,9 @@ VENDORS: dict[str, tuple[str | None, str | None, str | None]] = {
     "iZotope": ("https://www.izotope.com", "active",
                 "Acquired by Native Instruments in 2023; products continue to be developed and sold under the iZotope brand."),
     "u-he": ("https://u-he.com", "active", None),
-    "Valhalla DSP": ("https://valhalladsp.com", "active", None),
+    VALHALLA_VENDOR: ("https://valhalladsp.com", "active", None),
     "SoundToys": ("https://www.soundtoys.com", "active", None),
-    "Xfer Records": ("https://xferrecords.com", "active", None),
+    XFER_VENDOR: ("https://xferrecords.com", "active", None),
     "Spitfire Audio": ("https://www.spitfireaudio.com", "active", None),
     "Vienna Symphonic Library": ("https://www.vsl.co.at", "active", None),
     "Eventide": ("https://www.eventideaudio.com", "active", None),
@@ -104,7 +111,7 @@ VENDORS: dict[str, tuple[str | None, str | None, str | None]] = {
     "Steven Slate Drums": ("https://www.stevenslatedrums.com", "active", None),
     "Cherry Audio": ("https://cherryaudio.com", "active", None),
     "Vital Audio": ("https://vital.audio", "active", None),
-    "TAL Software": ("https://tal-software.com", "active", None),
+    TAL_VENDOR: ("https://tal-software.com", "active", None),
     "Tokyo Dawn Labs": ("https://www.tokyodawn.net", "active", None),
     "Polyverse Music": ("https://polyversemusic.com", "active", None),
     "Cableguys": ("https://www.cableguys.com", "active", None),

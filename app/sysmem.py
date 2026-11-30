@@ -31,7 +31,7 @@ class _PROCESSENTRY32W(ctypes.Structure):
                 ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
 
 
-class _PMC_EX(ctypes.Structure):
+class _PmcEx(ctypes.Structure):
     _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
                 ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
                 ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
@@ -47,7 +47,7 @@ _k32.Process32FirstW.argtypes = _k32.Process32NextW.argtypes = [wintypes.HANDLE,
 _k32.CloseHandle.argtypes = [wintypes.HANDLE]
 _k32.OpenProcess.restype = wintypes.HANDLE
 _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-_k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC_EX), wintypes.DWORD]
+_k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PmcEx), wintypes.DWORD]
 _k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
 _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
 _k32.GetProcessTimes.restype = wintypes.BOOL
@@ -89,7 +89,7 @@ def _private_bytes(pid: int) -> int:
     if not h:
         return 0
     try:
-        pmc = _PMC_EX(cb=ctypes.sizeof(_PMC_EX))
+        pmc = _PmcEx(cb=ctypes.sizeof(_PmcEx))
         return int(pmc.PrivateUsage) if _k32.K32GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb) else 0
     finally:
         _k32.CloseHandle(h)
@@ -115,6 +115,16 @@ def _root(procs: dict, me: int) -> int:
     return root
 
 
+def _subtree(children, top: int) -> list[int]:
+    out, queue = [top], [top]
+    while queue:
+        for c in children.get(queue.pop(), []):
+            if c not in out and c != top:
+                out.append(c)
+                queue.append(c)
+    return out
+
+
 def _measure() -> dict:
     procs = _processes()
     me = os.getpid()
@@ -123,17 +133,8 @@ def _measure() -> dict:
     for pid, (parent, _name) in procs.items():
         children.setdefault(parent, []).append(pid)
 
-    def subtree(top: int) -> list[int]:
-        out, queue = [top], [top]
-        while queue:
-            for c in children.get(queue.pop(), []):
-                if c not in out and c != top:
-                    out.append(c)
-                    queue.append(c)
-        return out
-
-    tree = subtree(root)
-    backend_tree = set(subtree(me))
+    tree = _subtree(children, root)
+    backend_tree = set(_subtree(children, me))
     # The backend: this process and the sidecar's bootloader between it and the shell.
     backend = {me}
     pid = me
@@ -144,7 +145,10 @@ def _measure() -> dict:
     counts = {"app": 0, "backend": 0, "plugins": 0}
     for pid in tree:
         size = _private_bytes(pid)
-        group = "backend" if pid in backend else "plugins" if pid in backend_tree else "app"
+        if pid in backend:
+            group = "backend"
+        else:
+            group = "plugins" if pid in backend_tree else "app"
         groups[group] += size
         counts[group] += 1
     return {"total": sum(groups.values()), "measure": "private_bytes", "root_pid": root,
