@@ -89,7 +89,7 @@ pub fn status() -> NativeStatus;                     // {state: idle|capturing|f
 
 ## 5. Work package W — browser environment, RAM, JS slimming, backend roles (Sonnet agent W)
 
-Owns: `desktop/src-tauri/src/browser.rs`, `desktop/src-tauri/src/browser_capture.js`, `app/browser_audio.py`, `tools/tests/test_browser_audio.py`, `tools/tests/test_browser_capture.js`, the settings plumbing for the two new settings (§5.4: `app/web.py` `_SETTINGS_DEFAULTS/_SETTING_CHOICES`, and the Configuration UI only if a toggle is needed — prefer none), `tools/browser_ram/measure.ps1` (new).
+Owns: `desktop/src-tauri/src/browser.rs`, `desktop/src-tauri/src/browser_capture.js`, `app/browser_audio.py`, `tools/tests/test_browser_audio.py`, `tools/tests/test_browser_capture.js`, the settings plumbing for the two new settings (§5.4: `app/web.py` `_SETTINGS_DEFAULTS/_SETTING_CHOICES`, and the Configuration UI only if a toggle is needed — prefer none).
 Must not touch: `native_capture.rs`, `Cargo.toml`, `lib.rs` (ask the coordinator if needed — N owns them).
 
 Use **Context7** (`/tauri-apps/tauri-docs`, `/websites/learn_microsoft_en-us_microsoft-edge_webview2`, `/wravery/webview2-rs`).
@@ -104,7 +104,6 @@ Use **Context7** (`/tauri-apps/tauri-docs`, `/websites/learn_microsoft_en-us_mic
 1. **No idle close (removed).** The browser is never closed, destroyed, or paused automatically for inactivity: the idle close cut the user's audio. Only the activity-gated trim below remains.
 2. **Hidden trim**: `MemoryUsageTargetLevel_LOW` only when the backend explicitly reports no audio activity; **never call `TrySuspend`** (it pauses the page).
 3. **Slim page script**: in native mode `browser_capture.js` (placeholder `__VEXT_NATIVE__` replaced by `true/false` in `create`) skips every audio hook (see §2) and only keeps media events/control/loop and the control WS: on open send `{"role":"control"}`, never frames. Script mode (fallback) keeps today's behaviour unchanged. The switch is `native_capture::supported()` and a runtime message `{"native":"failed"}` from the backend → script re-enables itself.
-4. **Measure** (`tools/browser_ram/measure.ps1`): sums WorkingSet and PrivateBytes of all `msedgewebview2.exe` processes whose command line contains the given user-data folder, for states: A browser never opened; B open on about:blank; C YouTube playing visible; D YouTube playing hidden (LOW); E closed by idle. Output a table; the agent runs states it can without opening VEXT's GUI (A/E from process lists; the rest are for the user — the script must be runnable by the user: `pwsh tools\browser_ram\measure.ps1 -Folder <path>`).
 
 ### 5.3 Backend (`app/browser_audio.py`), additive
 - Text messages `{"role":"native"}` / `{"role":"control"}` set `conn.role` (default `"page"` = today's all-in-one JS client, so the fallback keeps working unchanged).

@@ -1,4 +1,4 @@
-"""Host tempo for hosted plugins (docs/specs/spec_host_tempo.md, Parts 1 and 2): whether a plugin says it
+"""Host tempo for hosted plugins: whether a plugin says it
 follows the host's tempo, and the tempo (BPM) the host sends it.
 
 Pure functions, no ctypes or numpy beyond the VST3 flag names, so the 32-bit worker and the backend import

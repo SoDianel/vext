@@ -1,7 +1,7 @@
 """Wave 6 extraction guards for app/plugin_host.py: synchronous fakes, no worker, plugin or device.
 
-These pin the CURRENT behavior of the functions tools/sonarqube/wave6-plan-plugin-host.md plans to
-extract from (_Session._audio_event, _Session._after_load, _host_issue, _PictureJob.add, _finish_item,
+These pin the CURRENT behavior of the functions planned for
+extraction from (_Session._audio_event, _Session._after_load, _host_issue, _PictureJob.add, _finish_item,
 _after_capture, pictures_start). They characterize what the code does today, including odd corners;
 they do not prescribe new behavior. Everything runs in a temporary VEXT_ROOT.
 

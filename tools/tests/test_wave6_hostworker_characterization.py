@@ -1,7 +1,7 @@
 """Wave 6 extraction guards for app/host_worker.py: synchronous fakes, no device, plugin DLL or worker.
 
 These tests pin the CURRENT behaviour (call order, lock/generation checks, emitted events, error text)
-of the functions tools/sonarqube/wave6-plan-host-worker.md plans to split by pure extract-method. A pure
+of the functions planned for a pure extract-method split. A pure
 extraction must leave every assertion here unchanged; a reordering, a changed exception path or a moved
 generation check should fail one of them.
 

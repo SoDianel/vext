@@ -1,4 +1,4 @@
-"""Host tempo (docs/specs/spec_host_tempo.md, Parts 1-2): the tempo hint heuristics (app/hosting/tempo_hint.py),
+"""Host tempo: the tempo hint heuristics (app/hosting/tempo_hint.py),
 the BPM clamp, the worker's transport routing with fake plugins and players (app/host_worker.py), and the
 per-plugin tempo memory in app/plugin_host.py. No plugin DLL, no worker process, no device.
 

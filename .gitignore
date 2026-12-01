@@ -116,3 +116,19 @@ sources/Gemini_Generated_Image_*
 
 # Third-party app unpacked for analysis (Plugindex, T-038): never commit
 /$app/
+
+# Internal research, diagnosis reports, worker briefs and the ticket log: never public
+/MEMORY_INVESTIGATION.md
+/docs/TICKETS.md
+/docs/specs/
+/docs/*_ANALYSIS.md
+/docs/*_DIAGNOSIS.md
+/docs/*_WORKPACKAGES.md
+/docs/BROWSER_MEMORY_LIMIT.md
+/docs/BROWSER_BACKGROUND_AUDIO.md
+/docs/GRAPHICS_ENVIRONMENT.md
+/tools/browser_ram/
+/tools/browser_ram_lab/
+/tools/audio_lab/out/
+/tools/sonarqube/*plan*.md
+/tools/sonarqube/sonar-goal-completion.md

@@ -8,7 +8,7 @@ const { element, statement, digest } = require('./test_wave6_jsmisc_support');
 const file = 'app/static/app.js';
 const PRINT = !!process.env.WAVE6_PRINT;
 const pin = (label, actual, expected) => { if (PRINT) console.log(`${label}: '${actual}'`); else assert.equal(actual, expected, label); };
-// Planned helpers (optional until they exist; see tools/sonarqube/wave6-plan-js-misc.md).
+// Planned helpers (optional until they exist).
 const helpers = ['pluginModalLinkedHtml', 'pluginModalHeroFactsHtml', 'pluginModalGeneralFactsHtml', 'pluginModalFlCloudAction',
   'pluginModalSubHtml', 'pluginModalUnsetTypeHtml', 'pluginModalTypeOptionsHtml', 'pluginModalActionsHtml',
   'hostControlButtonsHtml', 'hostPictureNote', 'hostPlayableHtml', 'wireHostPictureButtons',

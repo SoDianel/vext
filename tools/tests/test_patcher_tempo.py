@@ -1,4 +1,4 @@
-"""Patcher master tempo (docs/specs/spec_host_tempo.md, Patcher follow-up): one BPM for the whole graph, sent to
+"""Patcher master tempo: one BPM for the whole graph, sent to
 every graph instance (now, when an instance becomes ready, and per block), and the play/stop flag sent to the
 graph workers when the Patcher stops, plays, or a file ends. Pure tests: fake graph instances, a fake player and
 fake worker plugins; no plugin DLL, no worker process, no device.

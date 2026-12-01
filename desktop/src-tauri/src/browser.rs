@@ -181,7 +181,7 @@ fn parse_prefs(value: &serde_json::Value) -> Prefs {
 // The browser's own WebView2 arguments: the shared ones (crate::WEBVIEW_ARGS: the page keeps
 // running while hidden, which the capture needs). Nothing else: no --mute-audio (muting is
 // ICoreWebView2_8::SetIsMuted, set by native_capture's routing) and no memory flags until
-// measured (tools/browser_ram/measure.ps1) to help.
+// measured to help.
 fn browser_args() -> &'static str {
     crate::WEBVIEW_ARGS
 }
