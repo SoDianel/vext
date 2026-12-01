@@ -1,6 +1,5 @@
 # VEXT virtual MIDI port: user-mode WinMM driver + host + elevated installer.
-# Isolated workspace: NOT referenced by desktop/src-tauri. See docs/VIRTUAL_MIDI_DESIGN.md and
-# docs/VIRTUAL_MIDI_WORKPACKAGES.md.
+# Isolated workspace: NOT referenced by desktop/src-tauri. See docs/VIRTUAL_MIDI_DESIGN.md.
 [workspace]
 resolver = "2"
 members = ["proto", "host", "driver", "installer"]
